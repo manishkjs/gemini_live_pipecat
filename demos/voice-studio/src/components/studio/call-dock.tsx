@@ -7,6 +7,7 @@ import {
   formatSessionCents,
   isFastTtfbSeconds,
   resolveVoiceBubbleState,
+  shouldShowDockSessionStats,
 } from "@/lib/call-console";
 import { formatTokens } from "@/lib/pricing";
 import { isAvatarActive } from "@/lib/voice-session";
@@ -312,7 +313,7 @@ export default function CallDock({
       </div>
 
       <div className="dock-right" id="dock-right">
-        {active && !consoleOpen ? (
+        {shouldShowDockSessionStats(active, isPostCall, consoleOpen) ? (
           <>
             <div className="dock-stat">
               <span className="k">Tokens</span>

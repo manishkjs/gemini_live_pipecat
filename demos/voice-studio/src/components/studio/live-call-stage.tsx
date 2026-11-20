@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { VoiceStudio } from "@/hooks/use-voice-session";
 import {
+  buildPostCallSummary,
   computeTurnTtfbSeconds,
   formatCents,
   formatLatencySeconds,
@@ -17,6 +18,7 @@ import { ArrowLeftIcon, SlidersIcon } from "./console-icons";
 
 interface LiveCallStageProps {
   readonly studio: VoiceStudio;
+  readonly onOpenObservability?: () => void;
 }
 
 function TurnMetricChips({
@@ -132,7 +134,7 @@ function TurnMetricChips({
 }
 
 /** Active and post-call conversation stage with SOP progress pills, optional 9:16 Avatar split, and smooth bubbles. */
-export default function LiveCallStage({ studio }: LiveCallStageProps) {
+export default function LiveCallStage({ studio, onOpenObservability }: LiveCallStageProps) {
   const {
     active,
     phase,
@@ -144,6 +146,16 @@ export default function LiveCallStage({ studio }: LiveCallStageProps) {
     partialUser,
     copied,
     turnCount,
+    duration,
+    tokenCount,
+    tokenSplit,
+    sessionCostUSD,
+    sessionCostBounds,
+    cascadeCost,
+    lastTTFB,
+    interruptCount,
+    gateStats,
+    engineName,
     currentPhase,
     visitedPhases,
     confirmedBooking,
@@ -211,6 +223,25 @@ export default function LiveCallStage({ studio }: LiveCallStageProps) {
     active,
     phase,
   );
+
+  const postCallSummary =
+    !active && messages.length > 0
+      ? buildPostCallSummary({
+          engine: settings.engine,
+          engineLabel: isCascade ? `Cascade · ${settings.sttModel}` : settings.model || engineName,
+          duration,
+          turnCount,
+          messages,
+          tokenCount,
+          tokenSplit,
+          sessionCostUSD,
+          sessionCostBounds,
+          cascadeCost,
+          lastTTFB,
+          interruptCount,
+          gateStats,
+        })
+      : null;
 
   return (
     <div className={`live-wrap${showAvatarSplit ? " is-split" : ""}`}>
@@ -375,6 +406,68 @@ export default function LiveCallStage({ studio }: LiveCallStageProps) {
                   .join(" · ")}
               </div>
             </div>
+          )}
+
+          {postCallSummary && (
+            <section
+              className="post-call-summary"
+              id="post-call-summary"
+              aria-label="Post-call summary"
+            >
+              <div className="pcs-head">
+                <div className="pcs-title-group">
+                  <span className="pcs-title">Call summary</span>
+                  <span className="pcs-engine">{postCallSummary.engineLabel}</span>
+                </div>
+                {onOpenObservability && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={onOpenObservability}
+                  >
+                    Inspect details
+                  </button>
+                )}
+              </div>
+              <div className="pcs-grid">
+                <div className="pcs-stat">
+                  <span className="k">Final cost</span>
+                  <span className="v is-cost">{postCallSummary.costLabel}</span>
+                </div>
+                <div className="pcs-stat">
+                  <span className="k">Tokens</span>
+                  <span className="v">{postCallSummary.tokensLabel}</span>
+                  {postCallSummary.tokensDetail && (
+                    <span className="sub">{postCallSummary.tokensDetail}</span>
+                  )}
+                </div>
+                <div className="pcs-stat">
+                  <span className="k">Duration</span>
+                  <span className="v">{postCallSummary.durationLabel}</span>
+                  <span className="sub">{postCallSummary.turnsLabel}</span>
+                </div>
+                <div className="pcs-stat">
+                  <span className="k">{postCallSummary.ttfbTitle}</span>
+                  <span
+                    className={`v${postCallSummary.ttfbTone ? ` ${postCallSummary.ttfbTone}` : ""}`}
+                  >
+                    {postCallSummary.ttfbLabel}
+                  </span>
+                </div>
+                {postCallSummary.interruptCount > 0 && (
+                  <div className="pcs-stat">
+                    <span className="k">Barge-ins</span>
+                    <span className="v">{postCallSummary.interruptCount}</span>
+                  </div>
+                )}
+                {postCallSummary.gateLabel && (
+                  <div className="pcs-stat">
+                    <span className="k">Noise gate</span>
+                    <span className="v">{postCallSummary.gateLabel}</span>
+                  </div>
+                )}
+              </div>
+            </section>
           )}
         </div>
       </div>
