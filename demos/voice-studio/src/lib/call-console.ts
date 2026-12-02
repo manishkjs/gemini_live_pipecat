@@ -1,6 +1,7 @@
 import type { CascadeCost } from "./cascade-cost.ts";
 import type { Persona, PersonaId } from "./personas.ts";
-import type { Phase } from "./studio-types.ts";
+import { formatTokens, totalIn, totalOut, type TokenSplit } from "./pricing.ts";
+import type { Message, Phase } from "./studio-types.ts";
 import { isAvatarActive, isClonedVoice, isGeminiClonedVoice, isLibraryVoice, isLiveCustomVoice, type SessionSettings } from "./voice-session.ts";
 
 export interface ScenarioStage {
@@ -209,8 +210,12 @@ export function getPipelineNodes(
         : "Silero + Gemini VAD";
 
   if (settings.engine === "cascade") {
-    const sttTitle = settings.skipStt ? "Direct audio to LLM" : settings.sttModel.replace(/-aistudio$/, "");
-    const sttMeta = settings.skipStt ? `Skip STT · ${settings.language}` : `${settings.language} · ${vadLabel}`;
+    const sttTitle = settings.skipStt
+      ? "Direct audio to LLM"
+      : settings.sttModel.replace(/-aistudio$/, "");
+    const sttMeta = settings.skipStt
+      ? `Skip STT · ${settings.language}`
+      : `${settings.language} · ${vadLabel}`;
     const llmTitle = settings.llmModel.replace(/-aistudio$/, "");
     const ttsTitle = settings.ttsModel === "google-tts" ? "Chirp 3 HD TTS" : settings.ttsModel;
     const ttsMeta = `${formatVoiceShortLabel(settings.voice)} · ${settings.ttsStyle || "Natural"}`;
@@ -222,15 +227,23 @@ export function getPipelineNodes(
   }
 
   const avatarOn = isAvatarActive(settings);
-  const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : settings.model.replace(/-aistudio$/, "");
+  const cleanLiveModel = settings.model.replace(/-aistudio$/, "");
+  const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : cleanLiveModel;
   const thinkingMeta =
     settings.thinkingLevel && settings.thinkingLevel !== "off"
       ? `Thinking: ${settings.thinkingLevel}`
-      : "Duplex native audio";
+      : cleanLiveModel === "gemini-4-live"
+        ? "Talker-only (thinking optional)"
+        : "Duplex native audio";
+  const voiceMeta = settings.voiceStyle?.trim()
+    ? `${vadLabel} · Styled`
+    : settings.proactiveAudio && cleanLiveModel === "gemini-4-live"
+      ? `${vadLabel} · Proactive`
+      : vadLabel;
   return [
     { kind: "Transport", title: "Pipecat WebSocket", meta: "16 kHz PCM in · 24 kHz out" },
     { kind: "Model", title: modelTitle, meta: thinkingMeta },
-    { kind: "Voice & VAD", title: formatVoiceShortLabel(settings.voice), meta: vadLabel },
+    { kind: "Voice & VAD", title: formatVoiceShortLabel(settings.voice), meta: voiceMeta },
   ];
 }
 
@@ -494,4 +507,113 @@ export function isFastTtfbSeconds(
   }
   const displayedTenths = Math.round(seconds * 10) / 10;
   return displayedTenths < (engine === "cascade" ? 1.5 : 0.5);
+}
+
+/**
+ * Returns `true` when the bottom dock should show session telemetry (`Tokens`, `Cost`, `Last TTFB`)
+ * instead of the pre-call `Engine` / `Audio` defaults.
+ */
+export function shouldShowDockSessionStats(
+  active: boolean,
+  isPostCall: boolean,
+  consoleOpen: boolean,
+): boolean {
+  return (active || isPostCall) && !consoleOpen;
+}
+
+export interface PostCallSummaryInput {
+  readonly engine: "live" | "cascade";
+  readonly engineLabel: string;
+  readonly duration: string;
+  readonly turnCount: number;
+  readonly messages: readonly Pick<Message, "role" | "metrics">[];
+  readonly tokenCount: number;
+  readonly tokenSplit: TokenSplit;
+  readonly sessionCostUSD: number;
+  readonly sessionCostBounds: {
+    readonly estimated: boolean;
+    readonly incomplete: boolean;
+  };
+  readonly cascadeCost: CascadeCost | null;
+  readonly lastTTFB: number | null;
+  readonly interruptCount: number;
+  readonly gateStats: {
+    readonly count: number;
+    readonly ignoredCount: number;
+  };
+}
+
+export interface PostCallSummaryView {
+  readonly engineLabel: string;
+  readonly costLabel: string;
+  readonly tokensLabel: string;
+  readonly tokensDetail: string | null;
+  readonly durationLabel: string;
+  readonly turnsLabel: string;
+  readonly ttfbTitle: string;
+  readonly ttfbLabel: string;
+  readonly ttfbTone: "fast" | "warn" | "";
+  readonly interruptCount: number;
+  readonly gateLabel: string | null;
+}
+
+/** Builds structured post-call summary metrics (final cost, tokens, duration, TTFB, and gate stats). */
+export function buildPostCallSummary(input: PostCallSummaryInput): PostCallSummaryView {
+  const costLabel = formatSessionCents({
+    engine: input.engine,
+    model: input.engineLabel,
+    cascadeCost: input.cascadeCost,
+    sessionCostUSD: input.sessionCostUSD,
+    incomplete: input.sessionCostBounds.incomplete,
+    estimated: input.sessionCostBounds.estimated,
+  });
+
+  const inTok = totalIn(input.tokenSplit);
+  const outTok = totalOut(input.tokenSplit);
+  const hasSplit = inTok > 0 || outTok > 0;
+  const tokensDetail = hasSplit
+    ? `${inTok.toLocaleString()} in · ${outTok.toLocaleString()} out`
+    : null;
+
+  const ttfbSamples = input.messages
+    .filter((msg) => msg.role === "assistant")
+    .map((msg) => computeTurnTtfbSeconds(msg.metrics, input.engine))
+    .filter((sec): sec is number => sec !== null)
+    .sort((a, b) => a - b);
+
+  let ttfbSec: number | null = null;
+  let ttfbTitle = "Last TTFB";
+  if (ttfbSamples.length > 0) {
+    const mid = Math.floor(ttfbSamples.length / 2);
+    ttfbSec =
+      ttfbSamples.length % 2 === 1
+        ? ttfbSamples[mid]
+        : (ttfbSamples[mid - 1] + ttfbSamples[mid]) / 2;
+    ttfbTitle = ttfbSamples.length > 1 ? "Median TTFB" : "TTFB";
+  } else if (input.lastTTFB !== null && Number.isFinite(input.lastTTFB)) {
+    ttfbSec = input.lastTTFB / 1000;
+  }
+
+  const ttfbTone: "fast" | "warn" | "" =
+    ttfbSec === null ? "" : isFastTtfbSeconds(ttfbSec, input.engine) ? "fast" : "warn";
+
+  const turns = input.turnCount || input.messages.length;
+  const gateLabel =
+    input.gateStats.count > 0
+      ? `${input.gateStats.ignoredCount} / ${input.gateStats.count} ignored`
+      : null;
+
+  return {
+    engineLabel: input.engineLabel,
+    costLabel,
+    tokensLabel: formatTokens(input.tokenCount),
+    tokensDetail,
+    durationLabel: input.duration || "00:00",
+    turnsLabel: `${turns} ${turns === 1 ? "turn" : "turns"}`,
+    ttfbTitle,
+    ttfbLabel: formatLatencySeconds(ttfbSec),
+    ttfbTone,
+    interruptCount: input.interruptCount,
+    gateLabel,
+  };
 }

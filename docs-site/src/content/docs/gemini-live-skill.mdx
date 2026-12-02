@@ -55,7 +55,7 @@ The 25 sections below render the complete, unabridged contents of `SKILL.md` dir
 | **WebSocket Path** | `/ws/google.ai.generativelanguage.{ver}.GenerativeService.BidiGenerateContent` | `/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent` |
 | **Auth Method** | `?key=$GEMINI_API_KEY` | `Authorization: Bearer $(gcloud auth print-access-token)` (Application Default Credentials) |
 | **Headers** | `Content-Type: application/json` | `Content-Type: application/json` |
-| **Supported Models** | `models/gemini-3.1-flash-live-preview` | `projects/{PROJECT_ID}/locations/us-central1/publishers/google/models/gemini-live-2.5-flash-native-audio` |
+| **Supported Models** | `models/gemini-4-live` (merged Talker-Only + optional Thinker-Talker, extended voice library)<br />`models/gemini-3.8-live`<br />`models/gemini-3.8-live-extended-thinking` | `projects/{PROJECT_ID}/locations/us-central1/publishers/google/models/gemini-3.8-live`<br />`.../models/gemini-3.8-live-extended-thinking` |
 | **Usage Metadata Fidelity** | Includes a per-turn unattributed `prompt_token_count` residual (`93 to 221 tok/turn`) and omits `thoughts_token_count` from `total_token_count` | Exact reconciliation (`prompt_token_count == Prompt_TEXT + Prompt_AUDIO`, `residual = 0`) and includes `thoughts_token_count` in `total_token_count` |
 
 ### Protocol, Framing & Model Compatibility Invariants (Gemini 2.5 vs. Gemini 3.1 Live)
@@ -70,10 +70,12 @@ When building or migrating between `gemini-live-2.5-flash-native-audio` and `gem
 3. **Wire Format Changes (`realtime_input` vs. `client_content`)**:
    - On Gemini 3.1 Live, `send_realtime_input(media=...)` is deprecated in favor of `send_realtime_input(audio=Blob(data=pcm, mime_type="audio/pcm;rate=16000"))` and `send_realtime_input(text=...)`.
    - `send_client_content` on Gemini 3.1 Live only supports **appending** turns (`turn_complete=True` or `turn_complete=False`) and cannot replace prior conversation history mid-session.
-4. **Thinking Configuration (`thinking_level` vs. `thinking_budget`)**:
-   - **Gemini 2.5 Flash Native Audio**: Accepts `ThinkingConfig(thinking_budget=0, include_thoughts=False)` to disable thinking completely.
-   - **Gemini 3.1 Flash Live**: Uses discrete `ThinkingLevel` (`"MINIMAL"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`). Never pass `thinking_budget=0` to Gemini 3.1 Live; it degrades multi-step tool parameter copying and slot accuracy in multi-turn tool workflows. Always configure `ThinkingConfig(thinking_level="MINIMAL", include_thoughts=False)`.
-   - **Base Gemini 3.8 Live (`gemini-3.8-live`)**: A non-thinking endpoint. Omit `thinking_config` entirely; reasoning is served by the separate `-thinking` model variants.
+4. **Thinking Configuration (`gemini-4-live` merged vs. `gemini-3.8-live` vs. legacy)**:
+   - **Gemini 4 Live (`models/gemini-4-live`, AI Studio)**: A single merged model that routes dynamically by `thinking_level`: leaving `thinking_config` unset or setting `thinking_level="minimal"` routes to fast **Talker-Only** mode (`BLOCKING` tools allowed), while `low`, `medium`, or `high` routes to **Thinker-Talker** background reasoning mode (emits `serverContent.interactionStatus`, runs all tools `NON_BLOCKING`, and rejects both `behavior="BLOCKING"` and `FunctionResponse.scheduling` with `1007`). Always gate client history inference kicks (`send_realtime_input(text=" ")` after `send_client_content` with `HistoryConfig`) on `major_version >= 3` (not `== 3`) so Gemini 4 Live initial greetings never stay silent.
+   - **Gemini 4 Live Voices & Proactivity**: Supports 40 new preset voices (`Fola`, `Arlo`, `Cleo`, `Zuri`, ...) + 30 classic voices + regional Extended Voice Library IDs from `client.voices.list(language_code=[...])` (`en-in-concierge-2`, `hi-in-advisor-1`, etc.) directly inside `PrebuiltVoiceConfig(voice_name=...)`, plus `proactivity=ProactivityConfig(proactive_audio=True)`. Omit `enable_affective_dialog` (`1007`).
+   - **Base Gemini 3.8 Live (`gemini-3.8-live`)**: A non-thinking endpoint. Omit `thinking_config` entirely; reasoning is served by `gemini-3.8-live-extended-thinking`.
+   - **Gemini 3.1 Flash Live**: Uses discrete `ThinkingLevel` (`"MINIMAL"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`). Never pass `thinking_budget=0` to Gemini 3.x/4.x Live.
+   - **Gemini 2.5 Flash Native Audio**: Legacy numeric `ThinkingConfig(thinking_budget=0, include_thoughts=False)`.
 5. **S2ST Interpreter Mode vs. Conversational Agent Mode**:
    - Do not combine `TranslationConfig` (continuous speech-to-speech simultaneous interpretation) with conversational system instructions or function calling. Keep unidirectional S2ST interpreter pipelines and interactive bidirectional voice agents strictly separate.
 6. **Session Lifecycle Rotation (10 to 15 min)**:

@@ -128,6 +128,7 @@ Leave `temperature` unset (default `1.0`) or between `0.7` and `1.0`, and leave 
 
 | Model | What to send | Why |
 | --- | --- | --- |
+| `gemini-4-live` (AI Studio merged) | Omit `thinkingConfig` or set `thinkingLevel: "minimal"` for fast Talker-Only; set `"low"`, `"medium"`, or `"high"` for Thinker-Talker async reasoning | Single model dynamically routes by thinking effort. When `low`/`medium`/`high` is active, track `interactionStatus` (`IN_PROGRESS` -> `IDLE`), declare tools `NON_BLOCKING`, and omit `FunctionResponse.scheduling` (`1007` if set). Also supports 40 new preset voices (`Fola`, `Arlo`, ...), regional Extended Voice Library IDs (`en-in-*`, `hi-in-*`), and `proactivity: { proactiveAudio: true }` |
 | `gemini-3.8-live` (base) | Omit `thinkingConfig` | The base model does not take `thinkingLevel`. Reasoning is served by the separate `-thinking` model variants |
 | `gemini-3.1-flash-live-preview` and other 3.1 thinking models | `thinkingConfig: { "thinkingLevel": "minimal" }` | Lowest reasoning overhead and the fastest first audio byte |
 | Gemini 2.5 native audio | `thinkingConfig: { "thinkingBudget": 0 }` to turn reasoning off | 2.5 uses a numeric budget |

@@ -54,6 +54,15 @@ test('rate card resolution matches 3.1 and 3.8 Live models (AI Studio & Vertex A
     assert.equal(card.textInPerMillion, 0.75);
     assert.equal(card.textOutPerMillion, 4.50);
   }
+
+  const card4 = getLiveRateCard('gemini-4-live');
+  assert.ok(card4, 'Should find rate card for gemini-4-live');
+  assert.equal(card4.tier, 'gemini-4');
+  assert.equal(card4.audioInPerMillion, 3.00);
+  assert.equal(card4.audioOutPerMillion, 12.00);
+  assert.equal(card4.textInPerMillion, 0.75);
+  assert.equal(card4.textOutPerMillion, 4.50);
+  assert.equal(isLivePricingEligible('live', 'gemini-4-live'), true);
 });
 
 test('strictly NO pricing data for 3.5 models per user requirement', () => {
