@@ -150,6 +150,49 @@ class TestTranscribeLiveFinals(unittest.IsolatedAsyncioTestCase):
         # Checked right after the worker returns: no debounce delay, nothing overwritten.
         self.assertEqual(self.finals, ["I want a test drive.", "Tomorrow at five."])
 
+    async def test_clipper_usage_metadata_preserves_audio_seconds_and_completes_cost(self):
+        from google.genai import types
+        from cascade_pricing import CascadeCostLedger
+
+        def factory(service):
+            calls = {"n": 0}
+
+            async def receive():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    yield types.LiveServerMessage(
+                        usage_metadata=types.UsageMetadata(
+                            prompt_token_count=122,
+                            response_token_count=15,
+                            total_token_count=137,
+                        ),
+                        server_content=types.LiveServerContent(
+                            input_transcription=types.Transcription(text="Hello from Clipper.")
+                        ),
+                    )
+                else:
+                    service._stopping = True
+
+            return receive
+
+        service = self._service(factory)
+        service.model_name = "clipper"
+        service.is_ai_studio = False
+        service.location = "us"
+        meter = CascadeCostLedger("clipper-usage-test")
+        service._cascade_meter = meter
+
+        await asyncio.wait_for(service._streaming_worker(), timeout=2)
+        self.assertEqual(self.finals, ["Hello from Clipper."])
+        snap = meter.snapshot()
+        stt_stage = next(s for s in snap["stages"] if s["stage"] == "stt")
+        self.assertTrue(stt_stage["complete"])
+        self.assertEqual(stt_stage["issues"], [])
+        self.assertEqual(stt_stage["known_usd"], "0")
+        rec = next(iter(meter.records.values()))
+        self.assertIn("audio_seconds", rec["usage"])
+        self.assertEqual(rec["usage"]["prompt_token_count"], 122)
+
     async def test_cancelling_worker_cancels_its_child_tasks(self):
         def factory(service):
             async def receive():

@@ -79,17 +79,6 @@ def rate_card(stage, model, provider, region="global", at=None):
     elif stage == "stt" and model == "clipper" and provider == "vertex":
         # Free during Vertex AI EAP evaluation window.
         card.update(audio_in="0", text_out="0", source=SOURCES["vertex"])
-    elif stage == "live" and model.replace("-aistudio", "") == "gemini-4-live" and provider == "gemini":
-        card["model"] = "gemini-4-live"
-        card.update(
-            text_in="0.75",
-            text_out="4.50",
-            audio_in="3.00",
-            audio_out="12.00",
-            image_in="1.00",
-            video_in="1.00",
-            source=SOURCES["gemini"],
-        )
     elif stage == "stt" and provider == "cloud-speech-v2" and model in ("chirp_3", "chirp_2", "latest_long", "latest_short", "telephony"):
         # Standard recognition, first monthly tier. Invoice tiers are account-wide.
         card.update(audio_minute="0.016", source=SOURCES["speech"])

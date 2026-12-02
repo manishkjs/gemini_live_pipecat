@@ -109,6 +109,7 @@ class TestModelRouting(unittest.TestCase):
         self.assertEqual(resolve_live_model_gateway("gemini-4-live"), (True, "gemini-4-live"))
         self.assertEqual(resolve_live_model_gateway("gemini-4-live-aistudio"), (True, "gemini-4-live"))
         self.assertEqual(build_thinking_config("gemini-4-live", False, None), {})
+        self.assertEqual(build_thinking_config("gemini-4-live", True, "off"), {})
         self.assertEqual(build_thinking_config("gemini-4-live", True, "minimal"), {"thinking_level": "minimal"})
         self.assertEqual(build_thinking_config("gemini-4-live", True, "low"), {"thinking_level": "low"})
         self.assertEqual(build_thinking_config("gemini-4-live", True, "medium"), {"thinking_level": "medium"})
@@ -129,12 +130,18 @@ class TestModelRouting(unittest.TestCase):
 
         # Talker-only modes (unset / minimal) keep standard blocking tool support
         svc_off = make_svc("models/gemini-4-live", {})
+        self.assertTrue(svc_off._is_gemini_3)
         self.assertFalse(svc_off._expects_interaction_status)
         self.assertTrue(svc_off._supports_blocking_tools)
 
         svc_min = make_svc("models/gemini-4-live", {"thinking_level": "minimal"})
+        self.assertTrue(svc_min._is_gemini_3)
         self.assertFalse(svc_min._expects_interaction_status)
         self.assertTrue(svc_min._supports_blocking_tools)
+
+        # Legacy 2.5 remains non-Gemini-3
+        svc_25 = make_svc("models/gemini-2.5-flash-native-audio-latest", {})
+        self.assertFalse(svc_25._is_gemini_3)
 
         # Thinker-talker modes (low / medium / high) enable interaction_status and disable BLOCKING
         for lvl in ("low", "medium", "high"):
@@ -180,8 +187,24 @@ class TestModelRouting(unittest.TestCase):
         self.assertEqual(sent_resp.name, "get_weather")
         self.assertEqual(sent_resp.id, "call-1")
         self.assertIsNone(sent_resp.scheduling)
+        self.assertIsNone(sent_resp.will_continue)
         self.assertNotIn("scheduling", sent_resp.response)
         self.assertEqual(sent_resp.response, {"temp_c": 31})
+
+        # Intermediate non-final result preserves will_continue=True while still omitting scheduling
+        svc._session.send_tool_response.reset_mock()
+        asyncio.run(
+            svc._tool_result(
+                "call-2",
+                "get_weather",
+                {"status": "loading"},
+                is_final=False,
+                spoken=False,
+            )
+        )
+        sent_partial = svc._session.send_tool_response.call_args.kwargs["function_responses"]
+        self.assertIsNone(sent_partial.scheduling)
+        self.assertTrue(sent_partial.will_continue)
 
     def test_live_vad_modes(self):
         from agent_live import (

@@ -458,20 +458,30 @@ def test_gemma_4_maas_pricing_and_llm_cache_hit_rate_summary():
     assert "does not list audio input rates" in (ai_audio_issue or "")
 
 
-def test_clipper_eap_and_gemini_4_live_rate_cards():
+def test_clipper_eap_rate_card_and_quote():
     clipper_card = rate_card("stt", "clipper", "vertex", "us")
     assert clipper_card is not None
     assert clipper_card["audio_in"] == "0"
     assert clipper_card["text_out"] == "0"
+    assert rate_card("stt", "clipper", "gemini", "us") is None
 
-    live4_card = rate_card("live", "gemini-4-live", "gemini", "global")
-    assert live4_card is not None
-    assert live4_card["text_in"] == "0.75"
-    assert live4_card["text_out"] == "4.50"
-    assert live4_card["audio_in"] == "3.00"
-    assert live4_card["audio_out"] == "12.00"
-    assert live4_card["image_in"] == "1.00"
-    assert live4_card["video_in"] == "1.00"
+    # Clipper stays $0 and complete even after real usage_metadata merges with audio_seconds.
+    ledger = CascadeCostLedger("clipper-call")
+    key = ledger.begin(
+        "stt",
+        "clipper",
+        "vertex",
+        "us",
+        complete=True,
+        estimated=True,
+        usage={"audio_seconds": 3.5, "transcript_chars": 42, "prompt_token_count": 122, "response_token_count": 15, "total_token_count": 137},
+    )
+    snap = ledger.snapshot()
+    stt_stage = next(s for s in snap["stages"] if s["stage"] == "stt")
+    assert stt_stage["complete"] is True
+    assert stt_stage["issues"] == []
+    assert stt_stage["known_usd"] == "0"
+    assert key in ledger.records
 
 
 

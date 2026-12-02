@@ -421,8 +421,22 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                         while not self._stopping:
                             async for response in session.receive():
                                 if meter and getattr(response, "usage_metadata", None):
-                                    observe_tokens(meter, cost_key, response.usage_metadata)
-                                    await publish_cost(self)
+                                    from cascade_pricing import metadata_dict
+                                    provider_usage = metadata_dict(response.usage_metadata)
+                                    if provider_usage:
+                                        # Merge provider token counters into stream_usage without
+                                        # clobbering audio_seconds / transcript_chars required while
+                                        # estimated=True (e.g. Vertex AI EAP Clipper emits usage_metadata).
+                                        stream_usage.update(provider_usage)
+                                        record_stt_usage()
+                                        logger.info(
+                                            "Cascade usage session={} request={} stage=stt model={} usage={}",
+                                            meter.session_id,
+                                            cost_key,
+                                            self.model_name,
+                                            provider_usage,
+                                        )
+                                        await publish_cost(self)
                                 server_content = getattr(response, "server_content", None)
                                 if not server_content:
                                     continue

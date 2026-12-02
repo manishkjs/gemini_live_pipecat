@@ -1701,6 +1701,19 @@ class CustomGeminiLiveVertexLLMService(GeminiSessionLoggerMixin, GeminiLiveVerte
 
 
 class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService):
+    @property
+    def _is_gemini_3(self) -> bool:
+        """Treat Gemini 3.x and 4.x Live identically for Pipecat 1.16 wire kicks.
+
+        Pipecat 1.16 checks ``version[0] == 3``, which returns False for
+        ``models/gemini-4-live`` (version ``(4, 0)``) and skips the
+        ``send_realtime_input(text=" ")`` inference kick after ``send_client_content``
+        with ``HistoryConfig(initial_history_in_client_content=True)``, leaving
+        initial greetings and idle triggers silent.
+        """
+        version = self._gemini_version
+        return version is not None and version[0] >= 3
+
     def _is_gemini_4_thinker_talker(self) -> bool:
         """Return True when `gemini-4-live` routes to Thinker-Talker (`low`/`medium`/`high`)."""
         model = (getattr(self._settings, "model", "") or "").lower()
@@ -1766,6 +1779,8 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
             id=tool_call_id,
             response=clean_payload,
         )
+        if not is_final:
+            response.will_continue = True
         try:
             await self._session.send_tool_response(function_responses=response)
         except Exception as e:
@@ -2067,6 +2082,8 @@ def build_thinking_config(model: str, thinking: bool, thinking_level: Optional[s
         return {}
 
     level = (thinking_level or "").strip().lower()
+    if level == "off":
+        return {}
     if level not in VALID_THINKING_LEVELS:
         # Lite and 3.1-class models are latency sensitive, so bias them low.
         level = "minimal" if ("3.1" in model or "flash-lite" in model) else "medium"

@@ -1005,7 +1005,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 </select>
                 {settings.sttModel === "clipper" && !settings.skipStt && (
                   <div className="cfg-help">
-                    Vertex AI EAP (`location="us"` · BidiGenerateContent · 8 kHz / 16 kHz telephony ·
+                    Vertex AI EAP (location=&quot;us&quot; · BidiGenerateContent · 8 kHz / 16 kHz telephony ·
                     auto language &amp; code-switching · free during EAP).
                   </div>
                 )}
