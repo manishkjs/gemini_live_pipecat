@@ -105,6 +105,142 @@ class TestModelRouting(unittest.TestCase):
             {"thinking_level": "medium"},
         )
 
+        # AI Studio Gemini 4 Live (merged Talker-Only + Thinker-Talker)
+        self.assertEqual(resolve_live_model_gateway("gemini-4-live"), (True, "gemini-4-live"))
+        self.assertEqual(resolve_live_model_gateway("gemini-4-live-aistudio"), (True, "gemini-4-live"))
+        self.assertEqual(build_thinking_config("gemini-4-live", False, None), {})
+        self.assertEqual(build_thinking_config("gemini-4-live", True, "off"), {})
+        self.assertEqual(build_thinking_config("gemini-4-live", True, "minimal"), {"thinking_level": "minimal"})
+        self.assertEqual(build_thinking_config("gemini-4-live", True, "low"), {"thinking_level": "low"})
+        self.assertEqual(build_thinking_config("gemini-4-live", True, "medium"), {"thinking_level": "medium"})
+        self.assertEqual(build_thinking_config("gemini-4-live", True, "high"), {"thinking_level": "high"})
+
+    def test_gemini_4_live_merged_thinking_tool_behavior(self):
+        from types import SimpleNamespace
+        from agent_live import CustomGeminiLiveLLMService
+
+        def make_svc(model: str, thinking: dict):
+            svc = CustomGeminiLiveLLMService.__new__(CustomGeminiLiveLLMService)
+            svc._settings = SimpleNamespace(model=model, thinking=thinking)
+            return svc
+
+        # Talker-only modes (unset / minimal) keep standard blocking tool support
+        svc_off = make_svc("models/gemini-4-live", {})
+        self.assertTrue(svc_off._is_gemini_3)
+        self.assertFalse(svc_off._expects_interaction_status)
+        self.assertTrue(svc_off._supports_blocking_tools)
+
+        svc_min = make_svc("models/gemini-4-live", {"thinking_level": "minimal"})
+        self.assertTrue(svc_min._is_gemini_3)
+        self.assertFalse(svc_min._expects_interaction_status)
+        self.assertTrue(svc_min._supports_blocking_tools)
+
+        # Legacy 2.5 remains non-Gemini-3
+        svc_25 = make_svc("models/gemini-2.5-flash-native-audio-latest", {})
+        self.assertFalse(svc_25._is_gemini_3)
+
+        # Thinker-talker modes (low / medium / high) enable interaction_status and disable BLOCKING
+        for lvl in ("low", "medium", "high"):
+            svc_tt = make_svc("models/gemini-4-live", {"thinking_level": lvl})
+            self.assertTrue(svc_tt._expects_interaction_status, f"Expected Thinker-Talker for {lvl}")
+            self.assertFalse(svc_tt._supports_blocking_tools, f"Must disable BLOCKING tools for {lvl}")
+
+        # Enum-typed ThinkingConfig (google.genai.types.ThinkingLevel.MEDIUM) must also resolve
+        from google.genai import types as genai_types
+        svc_enum = make_svc(
+            "models/gemini-4-live",
+            genai_types.ThinkingConfig(thinking_level=genai_types.ThinkingLevel.MEDIUM),
+        )
+        self.assertTrue(svc_enum._expects_interaction_status)
+        self.assertFalse(svc_enum._supports_blocking_tools)
+
+    def test_gemini_4_live_thinker_talker_omits_function_response_scheduling(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from agent_live import CustomGeminiLiveLLMService
+
+        svc = CustomGeminiLiveLLMService.__new__(CustomGeminiLiveLLMService)
+        svc._settings = SimpleNamespace(
+            model="models/gemini-4-live",
+            thinking={"thinking_level": "medium"},
+        )
+        svc._disconnecting = False
+        svc._session = SimpleNamespace(send_tool_response=AsyncMock())
+
+        asyncio.run(
+            svc._tool_result(
+                "call-1",
+                "get_weather",
+                {"temp_c": 31, "scheduling": "WHEN_IDLE"},
+                is_final=True,
+                spoken=True,
+            )
+        )
+
+        svc._session.send_tool_response.assert_awaited_once()
+        sent_resp = svc._session.send_tool_response.call_args.kwargs["function_responses"]
+        self.assertEqual(sent_resp.name, "get_weather")
+        self.assertEqual(sent_resp.id, "call-1")
+        self.assertIsNone(sent_resp.scheduling)
+        self.assertIsNone(sent_resp.will_continue)
+        self.assertNotIn("scheduling", sent_resp.response)
+        self.assertEqual(sent_resp.response, {"temp_c": 31})
+
+        # Intermediate non-final result preserves will_continue=True while still omitting scheduling
+        svc._session.send_tool_response.reset_mock()
+        asyncio.run(
+            svc._tool_result(
+                "call-2",
+                "get_weather",
+                {"status": "loading"},
+                is_final=False,
+                spoken=False,
+            )
+        )
+        sent_partial = svc._session.send_tool_response.call_args.kwargs["function_responses"]
+        self.assertIsNone(sent_partial.scheduling)
+        self.assertTrue(sent_partial.will_continue)
+
+    def test_gemini_4_live_daikon_and_library_voices_and_style(self):
+        from agent_live import compose_live_system_prompt, resolve_live_voice_name
+        import voice_profiles
+
+        self.assertEqual(len(voice_profiles.GEMINI_4_DAIKON_VOICES), 40)
+        self.assertEqual(voice_profiles.voice_gender("Fola"), "female")
+        self.assertEqual(voice_profiles.voice_gender("Arlo"), "male")
+
+        # Gemini 4 Live preserves Daikon & Extended Voice Library IDs natively
+        self.assertEqual(resolve_live_voice_name("Fola", "female", "gemini-4-live"), "Fola")
+        self.assertEqual(resolve_live_voice_name("Arlo", "male", "gemini-4-live"), "Arlo")
+        self.assertEqual(
+            resolve_live_voice_name("en-in-csagent-4", "male", "gemini-4-live"),
+            "en-in-csagent-4",
+        )
+        self.assertEqual(
+            resolve_live_voice_name("hi-in-advisor-1", "female", "gemini-4-live"),
+            "hi-in-advisor-1",
+        )
+
+        # Earlier Live models safely fall back to gender-matched classic voices
+        self.assertEqual(resolve_live_voice_name("Fola", "female", "gemini-3.8-live"), "Aoede")
+        self.assertEqual(resolve_live_voice_name("Arlo", "male", "gemini-3.8-live"), "Puck")
+        self.assertEqual(
+            resolve_live_voice_name("en-in-csagent-4", "male", "gemini-3.8-live"),
+            "Puck",
+        )
+
+        # Live voice style strips square brackets so native audio never speaks brackets aloud
+        prompt = compose_live_system_prompt(
+            "You are a concise helper.",
+            "female",
+            "en-IN",
+            voice="Fola",
+            voice_style="[Warm] friendly delivery with gentle pauses",
+        )
+        self.assertIn("VOICE DELIVERY STYLE: Deliver your speech with this vocal style: Warm friendly delivery with gentle pauses.", prompt)
+        self.assertNotIn("[Warm]", prompt)
+
     def test_live_vad_modes(self):
         from agent_live import (
             resolve_live_vad_mode,

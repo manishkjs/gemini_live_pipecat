@@ -190,6 +190,23 @@ _MALE_VOICES = frozenset({
     "orus", "puck", "rasalgethi", "sadachbia", "sadaltager", "schedar", "umbriel", "zubenelgenubi",
 })
 
+# 40 Daikon preset voices supported natively on AI Studio `gemini-4-live`.
+GEMINI_4_DAIKON_VOICES: dict[str, str] = {
+    "arlo": "male", "bodi": "male", "brio": "male", "cleo": "female", "cruz": "male",
+    "daro": "male", "elio": "male", "enya": "female", "enzo": "male", "finn": "male",
+    "fola": "female", "gero": "male", "hali": "female", "jett": "male", "jori": "female",
+    "kira": "female", "knox": "male", "koda": "male", "lora": "female", "ludo": "male",
+    "lumi": "female", "mako": "male", "milo": "male", "neno": "male", "nika": "female",
+    "nyla": "female", "olin": "male", "rami": "male", "riko": "male", "rina": "female",
+    "sami": "female", "sola": "female", "tari": "female", "tavi": "female", "tova": "female",
+    "varo": "male", "veda": "female", "zali": "female", "zeno": "male", "zuri": "female",
+}
+
+
+def is_daikon_voice(voice: Optional[str]) -> bool:
+    """True when `voice` is one of the 40 Gemini 4 Live Daikon preset voices."""
+    return bool(voice) and str(voice).strip().lower() in GEMINI_4_DAIKON_VOICES
+
 # Indian English (Hinglish) voices from the Gemini 3.8 TTS Extended Voice Library
 # (`client.voices.list(language_code=["en-IN"])`). The accent lives in the voice, so
 # speech_metadata.style never has to ask for it (3.8 guide: accent text in style drifts).
@@ -270,6 +287,8 @@ def voice_gender(voice: Optional[str]) -> Optional[str]:
     if v in GEMINI_38_LIBRARY_VOICES:
         return GEMINI_38_LIBRARY_VOICES[v]
     name = v.rsplit("-", 1)[-1].lower()  # "hi-IN-Chirp3-HD-Charon" -> "charon"
+    if name in GEMINI_4_DAIKON_VOICES:
+        return GEMINI_4_DAIKON_VOICES[name]
     if name in _FEMALE_VOICES:
         return "female"
     if name in _MALE_VOICES:

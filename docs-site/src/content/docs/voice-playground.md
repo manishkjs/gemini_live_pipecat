@@ -16,7 +16,7 @@ description: Audition Gemini Live HD voices, test VAD sensitivity, and inspect r
   </dl>
 </aside>
 
-The **Gemini Voice Studio** lets you audition prebuilt HD voices (`Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, and 25+ regional voices), experiment with system instructions, and watch per-turn latency and token telemetry in real time.
+The **Gemini Voice Studio** lets you audition Gemini 4 Live (40 new AI Studio Voice Library presets like `Fola`, `Arlo`, `Cleo`, and `Zuri`, regional Extended Voice Library voices via `client.voices.list()`, vocal delivery style presets, optional thinking, and Proactive Audio), classic HD voices (`Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, and 25+ others), custom system instructions, and real-time per-turn latency and token telemetry.
 
 <div class="hero-card" style="display: flex; flex-direction: column; gap: 1rem; margin: 1.5rem 0;">
   <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem;">

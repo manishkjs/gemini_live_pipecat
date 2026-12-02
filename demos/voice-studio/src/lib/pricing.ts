@@ -8,7 +8,7 @@
  * Unsupported Live models show an unavailable rate; Cascade uses cascade-cost.ts.
  */
 
-export type LivePricingTier = "gemini-2.5" | "gemini-3.1" | "gemini-3.8";
+export type LivePricingTier = "gemini-2.5" | "gemini-3.1" | "gemini-3.8" | "gemini-4";
 
 export interface LiveRateCard {
   tier: LivePricingTier;
@@ -56,11 +56,22 @@ export const LIVE_RATE_CARDS: Record<LivePricingTier, LiveRateCard> = {
     estHourlyUSD: "$3.00/1M audio in · $12.00/1M audio out",
     description: "Paid Tier: $3.00/1M audio in ($0.005/min), $12.00/1M audio out ($0.018/min) · $0.75/1M text in, $4.50/1M text out",
   },
+  "gemini-4": {
+    tier: "gemini-4",
+    displayName: "Gemini 4 Live",
+    badge: "4 Live",
+    audioInPerMillion: 3.00,
+    audioOutPerMillion: 12.00,
+    textInPerMillion: 0.75,
+    textOutPerMillion: 4.50,
+    estHourlyUSD: "$3.00/1M audio in · $12.00/1M audio out",
+    description: "Paid Tier: $3.00/1M audio in ($0.005/min), $12.00/1M audio out ($0.018/min) · $0.75/1M text in, $4.50/1M text out",
+  },
 };
 
 /**
  * Resolves the rate card for a given Gemini Live model identifier.
- * Returns null if the model is 3.5 or any non-2.5/non-3.1/non-3.8 model.
+ * Returns null if the model is 3.5 or any unsupported Live model.
  */
 export function getLiveRateCard(model: string): LiveRateCard | null {
   if (!model) return null;
@@ -69,6 +80,11 @@ export function getLiveRateCard(model: string): LiveRateCard | null {
   // No verified 3.5 Live rate card is configured here.
   if (clean.includes("3.5")) {
     return null;
+  }
+
+  // Gemini 4 Live (AI Studio merged Talker-Only + Thinker-Talker)
+  if (clean === "gemini-4-live") {
+    return LIVE_RATE_CARDS["gemini-4"];
   }
 
   // Gemini 3.8 Live (AI Studio & Vertex AI mirror)

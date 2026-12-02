@@ -372,3 +372,144 @@ test('computeTurnTtfbSeconds sums STT + LLM + TTS in Cascade and formats TTFB in
   assert.equal(cc.formatLatencySeconds(undefined), '--');
   assert.equal(cc.formatLatencySeconds(-1), '--');
 });
+
+test('getPipelineNodes reflects Gemini 4 Live merged thinking and voice library options', () => {
+  const cc = loadLib('lib/call-console.ts');
+  const vs = loadLib('lib/voice-session.ts');
+
+  const live4Off = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-4-live',
+    thinkingLevel: 'off',
+  });
+  assert.equal(live4Off[1].title, 'gemini-4-live');
+  assert.equal(live4Off[1].meta, 'Talker-only (thinking optional)');
+
+  const live4Med = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-4-live',
+    thinkingLevel: 'medium',
+  });
+  assert.equal(live4Med[1].title, 'gemini-4-live');
+  assert.equal(live4Med[1].meta, 'Thinking: medium');
+
+  // Gemini 4 Live voice library & style options
+  assert.equal(vs.GEMINI_4_DAIKON_VOICES.length, 40);
+  assert.equal(vs.isGemini4DaikonVoice('Fola'), true);
+  assert.equal(vs.isGemini4DaikonVoice('Aoede'), false);
+  assert.equal(vs.isLibraryVoice('hi-in-advisor-1'), true);
+  assert.equal(vs.isLibraryVoice('en-in-csagent-4'), true);
+
+  const styledG4Url = vs.buildConnectUrl({
+    ...vs.DEFAULT_SETTINGS,
+    backendUrl: 'https://voice.example.com',
+    engine: 'live',
+    model: 'gemini-4-live',
+    voice: 'Fola',
+    voiceStyle: 'Warm and neutral delivery',
+    proactiveAudio: true,
+  });
+  const styledParams = new URL(styledG4Url).searchParams;
+  assert.equal(styledParams.get('voice'), 'Fola');
+  assert.equal(styledParams.get('voice_style'), 'Warm and neutral delivery');
+  assert.equal(styledParams.get('proactive_audio'), 'true');
+
+  const live38Url = vs.buildConnectUrl({
+    ...vs.DEFAULT_SETTINGS,
+    backendUrl: 'https://voice.example.com',
+    engine: 'live',
+    model: 'gemini-3.8-live',
+    voice: 'Aoede',
+    proactiveAudio: true,
+  });
+  assert.equal(new URL(live38Url).searchParams.get('proactive_audio'), null);
+
+  const styledNodes = cc.getPipelineNodes({
+    ...vs.DEFAULT_SETTINGS,
+    engine: 'live',
+    model: 'gemini-4-live',
+    voice: 'Fola',
+    voiceStyle: 'Warm and neutral delivery',
+  });
+  assert.equal(styledNodes[2].title, 'Fola');
+  assert.ok(styledNodes[2].meta.includes('Styled'));
+});
+
+test('shouldShowDockSessionStats keeps Tokens, Cost, and Last TTFB visible post-call', () => {
+  const cc = loadLib('lib/call-console.ts');
+
+  assert.equal(cc.shouldShowDockSessionStats(false, false, false), false);
+  assert.equal(cc.shouldShowDockSessionStats(true, false, false), true);
+  assert.equal(cc.shouldShowDockSessionStats(false, true, false), true);
+  assert.equal(cc.shouldShowDockSessionStats(true, false, true), false);
+  assert.equal(cc.shouldShowDockSessionStats(false, true, true), false);
+});
+
+test('buildPostCallSummary formats final cost, tokens, duration, median TTFB, and gate stats', () => {
+  const cc = loadLib('lib/call-console.ts');
+  const pricing = loadLib('lib/pricing.ts');
+
+  const liveSummary = cc.buildPostCallSummary({
+    engine: 'live',
+    engineLabel: 'gemini-3.8-live',
+    duration: '00:24',
+    turnCount: 2,
+    messages: [
+      { role: 'assistant', metrics: { llmLatency: 0.5 } },
+      { role: 'user', metrics: {} },
+      { role: 'assistant', metrics: { llmLatency: 0.3 } },
+    ],
+    tokenCount: 641,
+    tokenSplit: {
+      ...pricing.EMPTY_TOKEN_SPLIT,
+      audioIn: 300,
+      textIn: 200,
+      audioOut: 100,
+      textOut: 41,
+    },
+    sessionCostUSD: 0.0014,
+    sessionCostBounds: { estimated: false, incomplete: false },
+    cascadeCost: null,
+    lastTTFB: 300,
+    interruptCount: 2,
+    gateStats: { count: 3, ignoredCount: 2 },
+  });
+
+  assert.equal(liveSummary.engineLabel, 'gemini-3.8-live');
+  assert.equal(liveSummary.costLabel, '0.14¢');
+  assert.equal(liveSummary.tokensLabel, '641');
+  assert.equal(liveSummary.tokensDetail, '500 in · 141 out');
+  assert.equal(liveSummary.durationLabel, '00:24');
+  assert.equal(liveSummary.turnsLabel, '2 turns');
+  assert.equal(liveSummary.ttfbTitle, 'Median TTFB');
+  assert.equal(liveSummary.ttfbLabel, '0.4s');
+  assert.equal(liveSummary.ttfbTone, 'fast');
+  assert.equal(liveSummary.interruptCount, 2);
+  assert.equal(liveSummary.gateLabel, '2 / 3 ignored');
+
+  const cascadeSummary = cc.buildPostCallSummary({
+    engine: 'cascade',
+    engineLabel: 'Cascade · chirp_3',
+    duration: '00:11',
+    turnCount: 1,
+    messages: [{ role: 'assistant', metrics: {} }],
+    tokenCount: 0,
+    tokenSplit: pricing.EMPTY_TOKEN_SPLIT,
+    sessionCostUSD: 0,
+    sessionCostBounds: { estimated: false, incomplete: false },
+    cascadeCost: { known_usd: '0.0042', complete: false, stages: {} },
+    lastTTFB: 1800,
+    interruptCount: 0,
+    gateStats: { count: 0, ignoredCount: 0 },
+  });
+
+  assert.equal(cascadeSummary.costLabel, '~0.42¢');
+  assert.equal(cascadeSummary.tokensDetail, null);
+  assert.equal(cascadeSummary.turnsLabel, '1 turn');
+  assert.equal(cascadeSummary.ttfbTitle, 'Last TTFB');
+  assert.equal(cascadeSummary.ttfbLabel, '1.8s');
+  assert.equal(cascadeSummary.ttfbTone, 'warn');
+  assert.equal(cascadeSummary.gateLabel, null);
+});
