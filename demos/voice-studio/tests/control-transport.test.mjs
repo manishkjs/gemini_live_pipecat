@@ -78,6 +78,10 @@ const TRANSPORT = {
   // Pipecat 1.16 Google Decisions (`gemini-decision-1`) background speech & side-talk gate (default OFF)
   ignoreBackground:         { live: 'query:ignore_background',    cascade: 'query:ignore_background',     probe: true },
 
+  // Gemini 4 Live vocal delivery style & proactive audio controls
+  voiceStyle:               { live: 'query:voice_style',          cascade: null,                          probe: 'Warm and neutral delivery', requires: { model: 'gemini-4-live' } },
+  proactiveAudio:           { live: 'query:proactive_audio',      cascade: null,                          probe: true, requires: { model: 'gemini-4-live' } },
+
   // Cloned-voice credentials must never ride in a URL. Once the server-side
   // voice registry lands this becomes `voiceProfileId`.
   customVoiceKey:           { live: 'body:custom_voice_key',      cascade: 'body:custom_voice_key',       probe: 'secret-voice-key-abc123', requires: { voice: 'Custom-Key', customVoiceKey: 'old-dummy-key', ttsModel: 'google-tts' } },

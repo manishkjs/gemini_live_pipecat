@@ -407,6 +407,47 @@ test('getPipelineNodes reflects Gemini 4 Live merged thinking and Clipper EAP ST
   });
   assert.equal(clipperCascade[0].title, 'clipper (Vertex EAP)');
   assert.equal(clipperCascade[0].meta, 'Vertex us · Streaming · hi-IN');
+
+  // Gemini 4 Live voice library & style options
+  assert.equal(vs.GEMINI_4_DAIKON_VOICES.length, 40);
+  assert.equal(vs.isGemini4DaikonVoice('Fola'), true);
+  assert.equal(vs.isGemini4DaikonVoice('Aoede'), false);
+  assert.equal(vs.isLibraryVoice('hi-in-advisor-1'), true);
+  assert.equal(vs.isLibraryVoice('en-in-csagent-4'), true);
+
+  const styledG4Url = vs.buildConnectUrl({
+    ...vs.DEFAULT_SETTINGS,
+    backendUrl: 'https://voice.example.com',
+    engine: 'live',
+    model: 'gemini-4-live',
+    voice: 'Fola',
+    voiceStyle: 'Warm and neutral delivery',
+    proactiveAudio: true,
+  });
+  const styledParams = new URL(styledG4Url).searchParams;
+  assert.equal(styledParams.get('voice'), 'Fola');
+  assert.equal(styledParams.get('voice_style'), 'Warm and neutral delivery');
+  assert.equal(styledParams.get('proactive_audio'), 'true');
+
+  const live38Url = vs.buildConnectUrl({
+    ...vs.DEFAULT_SETTINGS,
+    backendUrl: 'https://voice.example.com',
+    engine: 'live',
+    model: 'gemini-3.8-live',
+    voice: 'Aoede',
+    proactiveAudio: true,
+  });
+  assert.equal(new URL(live38Url).searchParams.get('proactive_audio'), null);
+
+  const styledNodes = cc.getPipelineNodes({
+    ...vs.DEFAULT_SETTINGS,
+    engine: 'live',
+    model: 'gemini-4-live',
+    voice: 'Fola',
+    voiceStyle: 'Warm and neutral delivery',
+  });
+  assert.equal(styledNodes[2].title, 'Fola');
+  assert.ok(styledNodes[2].meta.includes('Styled'));
 });
 
 test('shouldShowDockSessionStats keeps Tokens, Cost, and Last TTFB visible post-call', () => {

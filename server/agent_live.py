@@ -2121,6 +2121,7 @@ def compose_live_system_prompt(
     language: str,
     voice: Optional[str] = None,
     language_directive: bool = True,
+    voice_style: Optional[str] = None,
 ) -> str:
     """Build the system prompt for a Live session.
 
@@ -2142,10 +2143,48 @@ def compose_live_system_prompt(
     gender_rule = tts_script.voice_gender_rule(voice)
     if gender_rule:
         base = f"{base}\n\n{gender_rule}"
+    if voice_style:
+        # Native audio models interpret bracketed text literally or theatrically;
+        # strip square brackets and normalize whitespace before appending style guidance.
+        cleaned_style = " ".join(str(voice_style).replace("[", " ").replace("]", " ").split())[:300]
+        if cleaned_style:
+            base = f"{base}\n\nVOICE DELIVERY STYLE: Deliver your speech with this vocal style: {cleaned_style}."
     if not language_directive:
         return base
     effective_language = normalize_language_code(language) or "en-US"
     return f"{base}\n\n{LIVE_LANGUAGE_RULE.format(language=effective_language)}"
+
+
+def resolve_live_voice_name(
+    voice: Optional[str],
+    gender: str,
+    clean_model: str,
+    use_external_tts: bool = False,
+) -> Optional[str]:
+    """Resolve the prebuilt or Extended Voice Library voice ID for a Live session.
+
+    `gemini-4-live` natively supports the 40 Daikon preset voices (`Fola`, `Arlo`, ...)
+    and regional Extended Voice Library IDs (`en-in-csagent-4`, `hi-in-advisor-1`, ...)
+    inside `PrebuiltVoiceConfig(voice_name=...)`. Earlier Live models only accept the
+    30 classic studio voices and fall back to a gender-matched classic preset.
+    """
+    if use_external_tts:
+        return None
+    voice_name = (voice or "").strip() or "Aoede"
+    supports_extended = (clean_model or "").strip().lower() == "gemini-4-live"
+    is_clone_or_custom = voice_name.startswith("Custom") or "clone" in voice_name.lower()
+    is_unsupported_extended = (
+        not supports_extended
+        and (voice_profiles.is_library_voice_id(voice_name) or voice_profiles.is_daikon_voice(voice_name))
+    )
+    if is_clone_or_custom or is_unsupported_extended:
+        voice_name = "Puck" if gender == "male" else "Aoede"
+    if voice_name.lower() == "callirhoe":
+        logger.warning(
+            f"⚠️ Voice '{voice_name}' is currently unmapped on the Vertex Live endpoint. Falling back to 'Aoede'."
+        )
+        voice_name = "Aoede"
+    return voice_name
 
 
 SUPPORTED_INDIC_SPEECH_CODES = frozenset({"en-IN", "hi-IN", "mr-IN", "ta-IN", "te-IN"})
@@ -2608,6 +2647,8 @@ async def run_agent_live(
     custom_voice_audio: Optional[str] = None,
     emotion_enabled: bool = True,
     ignore_background: bool = False,
+    voice_style: Optional[str] = None,
+    proactive_audio: bool = False,
 ):
     project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
     location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or "us-central1"
@@ -2641,6 +2682,7 @@ async def run_agent_live(
     prompt_text = compose_live_system_prompt(
         effective_instruction, gender, transcription_language, voice,
         language_directive=not getattr(persona_architecture, "owns_language_policy", False),
+        voice_style=voice_style,
     )
 
     initial_user_id = os.getenv("ACTIVE_USER_ID", "default_user")
@@ -2711,34 +2753,6 @@ async def run_agent_live(
             )
 
     llm_modalities = GeminiModalities.TEXT if use_external_tts else GeminiModalities.AUDIO
-    
-    voice_name = voice if not use_external_tts else None
-    if not voice_name and not use_external_tts:
-        voice_name = "Aoede"
-    if voice_name and (
-        voice_name.startswith("Custom")
-        or "clone" in voice_name.lower()
-        or voice_profiles.is_library_voice_id(voice_name)
-    ):
-        voice_name = "Puck" if gender == "male" else "Aoede"
-
-    # Voice compatibility guard:
-    # Most Gemini Live models (including 2.5 and 3.5) support the full voice library (Aoede, Despina, Puck, etc.).
-    # If a voice like 'Callirhoe' is unmapped on the Vertex Live gateway, fallback gracefully to Aoede.
-    if voice_name and voice_name.lower() == "callirhoe":
-        logger.warning(f"⚠️ Voice '{voice_name}' is currently unmapped on the Vertex Live endpoint. Falling back to 'Aoede'.")
-        voice_name = "Aoede"
-
-    cwc = {}
-    if context_compression:
-        cwc["enabled"] = True
-        trigger = 5000
-        if context_compression_trigger_tokens is not None:
-            # Google GenAI / Vertex Live API strictly validates trigger_tokens in [5000, 128000]
-            # (throws "1007 None. Context window trigger tokens must be within [5000, 128000]").
-            trigger = max(5000, min(128000, int(context_compression_trigger_tokens)))
-        cwc["trigger_tokens"] = trigger
-        cwc["sliding_window"] = {"target_tokens": int(trigger * 0.8)}
 
     is_ai_studio, clean_model = resolve_live_model_gateway(model)
     if avatar_enabled or is_live_voice_clone:
@@ -2757,6 +2771,19 @@ async def run_agent_live(
                 f"(voice='{voice}', sample_bytes={len(replicated_voice_bytes) if replicated_voice_bytes else 0})"
             )
     model = clean_model
+
+    voice_name = resolve_live_voice_name(voice, gender, clean_model, use_external_tts=use_external_tts)
+
+    cwc = {}
+    if context_compression:
+        cwc["enabled"] = True
+        trigger = 5000
+        if context_compression_trigger_tokens is not None:
+            # Google GenAI / Vertex Live API strictly validates trigger_tokens in [5000, 128000]
+            # (throws "1007 None. Context window trigger tokens must be within [5000, 128000]").
+            trigger = max(5000, min(128000, int(context_compression_trigger_tokens)))
+        cwc["trigger_tokens"] = trigger
+        cwc["sliding_window"] = {"target_tokens": int(trigger * 0.8)}
 
     # Per-step tool swapping (context_update) is model-specific; when supported, per-card tool
     # groups own the session's declarations and ignore any static client tools override.
@@ -2795,6 +2822,11 @@ async def run_agent_live(
             vad, vad_mode, ignore_background=ignore_background
         )
 
+        proactivity_cfg = (
+            {"proactive_audio": True}
+            if (proactive_audio and clean_model == "gemini-4-live")
+            else None
+        )
         settings = GeminiLiveLLMService.Settings(
             model=f"models/{clean_model}",
             system_instruction=prompt_text,
@@ -2804,6 +2836,7 @@ async def run_agent_live(
             context_window_compression=cwc,
             thinking=thinking_config,
             vad=gemini_vad_params,
+            proactivity=proactivity_cfg,
         )
         ai_studio_params = {
             "api_key": gemini_api_key,

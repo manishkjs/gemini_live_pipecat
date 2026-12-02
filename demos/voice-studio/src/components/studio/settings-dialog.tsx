@@ -23,18 +23,24 @@ import {
   CASCADE_TTS_MODEL_GROUPS,
   CHIRP_HD_VOICES,
   GEMINI_38_LIBRARY_VOICES,
+  GEMINI_4_DAIKON_VOICES,
+  GEMINI_4_VOICE_CONTEXTS,
   GEMINI_CLONE_VOICES,
   GEMINI_VOICES,
   LANGUAGE_OPTIONS,
   LIVE_MODEL_GROUPS,
+  LIVE_VOICE_STYLE_PRESETS,
   THINKING_LEVELS,
   TTS_ACCENT_OPTIONS,
   TTS_PACE_OPTIONS,
   TTS_PITCH_OPTIONS,
   TTS_STYLE_OPTIONS,
   VAD_MODES,
+  buildLiveVoicesUrl,
   buildPersonaPromptUrl,
   getDefaultBackendUrl,
+  isGemini4DaikonVoice,
+  isGemini4LiveModel,
   isGeminiClonedVoice,
   isLibraryVoice,
   isLiveCustomVoice,
@@ -42,6 +48,7 @@ import {
   supportsCascadeAudioInput,
   supportsGeminiClone,
   usesExternalTts,
+  type LiveLibraryVoiceOption,
   type VadMode,
 } from "@/lib/voice-session";
 import { ChevronRightIcon, CloseIcon, ExpandIcon, MicOnIcon, StopSampleIcon } from "./console-icons";
@@ -77,11 +84,44 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
 
   const isCascade = settings.engine === "cascade";
   const isLive = !isCascade;
+  const isGemini4Live = isLive && isGemini4LiveModel(settings.model);
   const [isWide, setIsWide] = useState(false);
   const [modeLockFlash, setModeLockFlash] = useState<string | null>(null);
   const [bodyOverflowing, setBodyOverflowing] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  // Gemini 4 Live Voice Library filters & dynamically loaded regional library voices
+  const [g4VoiceContext, setG4VoiceContext] = useState("All");
+  const [g4VoiceGender, setG4VoiceGender] = useState<"All" | "Feminine" | "Masculine">("All");
+  const [g4LibraryVoices, setG4LibraryVoices] = useState<readonly LiveLibraryVoiceOption[]>([]);
+  const [g4LibraryLoading, setG4LibraryLoading] = useState(false);
+
+  useEffect(() => {
+    if (!settingsOpen || !isGemini4Live) return;
+    let cancelled = false;
+    const url = buildLiveVoicesUrl(settings.backendUrl, settings.language);
+    setG4LibraryLoading(true);
+    fetch(url)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data && Array.isArray(data.voices)) {
+          setG4LibraryVoices(data.voices as LiveLibraryVoiceOption[]);
+        } else {
+          setG4LibraryVoices([]);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setG4LibraryVoices([]);
+      })
+      .finally(() => {
+        if (!cancelled) setG4LibraryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen, isGemini4Live, settings.backendUrl, settings.language]);
 
   // Webcam capture state for Custom Portrait (704×1280 9:16 RGB PNG)
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -574,7 +614,16 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     className="cfg-select"
                     value={settings.model}
                     disabled={active}
-                    onChange={(e) => update("model", e.target.value)}
+                    onChange={(e) => {
+                      const nextModel = e.target.value;
+                      update("model", nextModel);
+                      if (
+                        !isGemini4LiveModel(nextModel) &&
+                        (isGemini4DaikonVoice(settings.voice) || isLibraryVoice(settings.voice))
+                      ) {
+                        update("voice", "Aoede");
+                      }
+                    }}
                   >
                     {LIVE_MODEL_GROUPS.map((group) => (
                       <optgroup key={group.label} label={group.label}>
@@ -609,9 +658,48 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   </div>
                 )}
 
+                {isGemini4Live && (
+                  <div className="cfg-grid-2">
+                    <div className="cfg-field">
+                      <label htmlFor="cfg-g4-voice-context">Voice Use Case / Style Group</label>
+                      <select
+                        id="cfg-g4-voice-context"
+                        className="cfg-select"
+                        value={g4VoiceContext}
+                        disabled={active}
+                        onChange={(e) => setG4VoiceContext(e.target.value)}
+                      >
+                        {GEMINI_4_VOICE_CONTEXTS.map((ctx) => (
+                          <option key={ctx} value={ctx}>
+                            {ctx === "All" ? "All contexts (40 Daikon + Library)" : ctx}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="cfg-field">
+                      <label htmlFor="cfg-g4-voice-gender">Voice Gender Filter</label>
+                      <select
+                        id="cfg-g4-voice-gender"
+                        className="cfg-select"
+                        value={g4VoiceGender}
+                        disabled={active}
+                        onChange={(e) =>
+                          setG4VoiceGender(e.target.value as "All" | "Feminine" | "Masculine")
+                        }
+                      >
+                        <option value="All">All genders</option>
+                        <option value="Feminine">Feminine</option>
+                        <option value="Masculine">Masculine</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
                 <div className="cfg-grid-2">
                   <div className="cfg-field">
-                    <label htmlFor="cfg-live-voice">Voice</label>
+                    <label htmlFor="cfg-live-voice">
+                      {isGemini4Live ? "Voice (AI Studio Voice Library)" : "Voice"}
+                    </label>
                     <select
                       id="cfg-live-voice"
                       className="cfg-select"
@@ -625,11 +713,93 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                         }
                       }}
                     >
-                      {GEMINI_VOICES.map(([val, lbl]) => (
-                        <option key={val} value={val}>
-                          {lbl}
-                        </option>
-                      ))}
+                      {isGemini4Live ? (
+                        (() => {
+                          const filteredDaikon = GEMINI_4_DAIKON_VOICES.filter((v) => {
+                            if (g4VoiceContext !== "All" && v.context !== g4VoiceContext) return false;
+                            if (g4VoiceGender !== "All" && v.gender !== g4VoiceGender) return false;
+                            return true;
+                          });
+                          const filteredLibrary = g4LibraryVoices.filter((v) => {
+                            if (g4VoiceGender !== "All") {
+                              const want = g4VoiceGender === "Feminine" ? "female" : "male";
+                              if (v.gender.toLowerCase() !== want) return false;
+                            }
+                            if (
+                              g4VoiceContext !== "All" &&
+                              !v.context.toLowerCase().includes(g4VoiceContext.toLowerCase()) &&
+                              !v.persona.toLowerCase().includes(g4VoiceContext.toLowerCase())
+                            ) {
+                              return false;
+                            }
+                            return true;
+                          });
+                          const classicOptions = GEMINI_VOICES.filter(
+                            ([val]) =>
+                              !isGeminiClonedVoice(val) &&
+                              !isLiveCustomVoice(val) &&
+                              !val.startsWith("Custom"),
+                          );
+                          const hasSelected =
+                            filteredDaikon.some((v) => v.id === settings.voice) ||
+                            filteredLibrary.some((v) => v.id === settings.voice) ||
+                            GEMINI_38_LIBRARY_VOICES.some(([id]) => id === settings.voice) ||
+                            classicOptions.some(([id]) => id === settings.voice);
+                          return (
+                            <>
+                              {!hasSelected && settings.voice && (
+                                <option value={settings.voice}>{settings.voice} (Current)</option>
+                              )}
+                              <optgroup label={`Gemini 4 Daikon Voices (${filteredDaikon.length})`}>
+                                {filteredDaikon.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.id} · {v.gender} · {v.persona} · {v.context} ({v.pitch})
+                                  </option>
+                                ))}
+                              </optgroup>
+                              {filteredLibrary.length > 0 ? (
+                                <optgroup
+                                  label={`AI Studio Voice Library · ${settings.language} (${filteredLibrary.length})`}
+                                >
+                                  {filteredLibrary.map((v) => (
+                                    <option key={v.id} value={v.id}>
+                                      {v.name} ({v.id}) · {v.gender || "Voice"}
+                                      {v.pitch ? `, ${v.pitch}` : ""}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ) : (
+                                <optgroup
+                                  label={
+                                    g4LibraryLoading
+                                      ? `Extended Voice Library (loading ${settings.language}…)`
+                                      : "Indian English Extended Voice Library (10)"
+                                  }
+                                >
+                                  {GEMINI_38_LIBRARY_VOICES.map(([val, lbl]) => (
+                                    <option key={val} value={val}>
+                                      {lbl}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              <optgroup label={`Classic Gemini Voices (${classicOptions.length})`}>
+                                {classicOptions.map(([val, lbl]) => (
+                                  <option key={val} value={val}>
+                                    {lbl}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            </>
+                          );
+                        })()
+                      ) : (
+                        GEMINI_VOICES.map(([val, lbl]) => (
+                          <option key={val} value={val}>
+                            {lbl}
+                          </option>
+                        ))
+                      )}
                     </select>
                   </div>
 
@@ -650,6 +820,96 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     </select>
                   </div>
                 </div>
+
+                {isGemini4Live && (() => {
+                  const activeDaikon = GEMINI_4_DAIKON_VOICES.find((v) => v.id === settings.voice);
+                  const activeLib = g4LibraryVoices.find((v) => v.id === settings.voice);
+                  const matchedPreset = LIVE_VOICE_STYLE_PRESETS.find(
+                    (p) => p.value === (settings.voiceStyle ?? ""),
+                  );
+                  const styleSelectVal = matchedPreset
+                    ? matchedPreset.value
+                    : (settings.voiceStyle ?? "").trim()
+                      ? "__custom__"
+                      : "";
+                  return (
+                    <div className="cfg-subcard">
+                      <div className="cfg-subcard-head">
+                        <span className="cfg-subcard-title">Gemini 4 Live Voice &amp; Style</span>
+                        <span className="mono-pill">
+                          {activeDaikon
+                            ? `${activeDaikon.gender} · ${activeDaikon.accent} · ${activeDaikon.pitch}`
+                            : activeLib
+                              ? `${activeLib.language_code} · ${activeLib.context || activeLib.accent}`
+                              : "AI Studio Voice Library"}
+                        </span>
+                      </div>
+                      {(activeDaikon || activeLib?.description) && (
+                        <p className="cfg-help">
+                          {activeDaikon
+                            ? `${activeDaikon.id}: ${activeDaikon.traits} (${activeDaikon.persona} · ${activeDaikon.context}).`
+                            : activeLib?.description}
+                        </p>
+                      )}
+                      <div className="cfg-grid-2">
+                        <div className="cfg-field">
+                          <label htmlFor="cfg-g4-style-preset">Vocal Delivery Style</label>
+                          <select
+                            id="cfg-g4-style-preset"
+                            className="cfg-select"
+                            value={styleSelectVal}
+                            disabled={active}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === "__custom__") {
+                                if (!settings.voiceStyle?.trim()) {
+                                  update("voiceStyle", "Warm, energetic, conversational delivery");
+                                }
+                              } else {
+                                update("voiceStyle", val);
+                              }
+                            }}
+                          >
+                            {LIVE_VOICE_STYLE_PRESETS.map((p) => (
+                              <option key={p.label} value={p.value}>
+                                {p.label}
+                              </option>
+                            ))}
+                            <option value="__custom__">Custom natural-language style…</option>
+                          </select>
+                        </div>
+                        <div className="cfg-field">
+                          <label htmlFor="cfg-g4-style-custom">Custom Style Cue (optional)</label>
+                          <input
+                            type="text"
+                            id="cfg-g4-style-custom"
+                            className="cfg-input"
+                            placeholder="e.g. Warm, reassuring with gentle pauses"
+                            value={settings.voiceStyle ?? ""}
+                            disabled={active}
+                            onChange={(e) => update("voiceStyle", e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <label className="cfg-toggle-row" htmlFor="cfg-g4-proactive-audio">
+                        <span>
+                          <strong>Proactive Audio</strong>
+                          <small className="cfg-help">
+                            Lets Gemini 4 Live stay quiet on irrelevant background chatter instead of answering every sound.
+                          </small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          id="cfg-g4-proactive-audio"
+                          className="cfg-switch"
+                          checked={Boolean(settings.proactiveAudio)}
+                          disabled={active}
+                          onChange={(e) => updateBool("proactiveAudio", e.target.checked)}
+                        />
+                      </label>
+                    </div>
+                  );
+                })()}
 
                 {settings.voice === "Gemini-Clone-Male" && (
                   <div className="cfg-subcard">

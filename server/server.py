@@ -147,6 +147,8 @@ async def websocket_endpoint(
     avatar_name: str = "auto",
     emotion_enabled: bool = True,
     ignore_background: bool = False,
+    voice_style: Optional[str] = None,
+    proactive_audio: bool = False,
 ):
     await websocket.accept()
     _safe_print("WebSocket connection accepted")
@@ -241,6 +243,8 @@ async def websocket_endpoint(
                 custom_voice_audio=custom_voice_audio,
                 emotion_enabled=emotion_enabled,
                 ignore_background=ignore_background,
+                voice_style=voice_style,
+                proactive_audio=proactive_audio,
             )
         elif bot_type == "tts-llm-stt":
             run_agent = await asyncio.to_thread(load_pipeline, bot_type)
@@ -551,6 +555,7 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "avatar_enabled",
             "emotion_enabled",
             "ignore_background",
+            "proactive_audio",
         ):
             if field in body:
                 params_dict[field] = "true" if body[field] else "false"
@@ -567,7 +572,7 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             params_dict["vad_mode"] = body["vad_mode"]
         if "avatar_name" in body and body["avatar_name"]:
             params_dict["avatar_name"] = body["avatar_name"]
-        for field in ("tts_style", "tts_accent", "tts_pitch", "tts_pace_label", "tts_voice_prompt"):
+        for field in ("tts_style", "tts_accent", "tts_pitch", "tts_pace_label", "tts_voice_prompt", "voice_style"):
             if field in body and body[field]:
                 params_dict[field] = body[field]
     except (ValueError, TypeError) as exc:
@@ -633,6 +638,78 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
 @app.get("/connect/system-prompt")
 async def get_system_prompt():
     return {"system_prompt": SYSTEM_PROMPT}
+
+
+_LIVE_VOICES_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_LIVE_VOICES_CACHE_TTL_SECONDS = 900.0
+
+
+def _fetch_ai_studio_library_voices(language_code: str) -> tuple[list[dict], str]:
+    """Fetch regional Extended Voice Library entries from AI Studio Voices API with TTL cache."""
+    import time
+
+    lang = (language_code or "en-IN").strip() or "en-IN"
+    now = time.monotonic()
+    cached = _LIVE_VOICES_CACHE.get(lang)
+    if cached and (now - cached[0]) < _LIVE_VOICES_CACHE_TTL_SECONDS:
+        return cached[1], "cache"
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        try:
+            project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
+            from google.cloud import secretmanager
+            sm_client = secretmanager.SecretManagerServiceClient()
+            sm_res = sm_client.access_secret_version(
+                request={"name": f"projects/{project_id}/secrets/GEMINI_API_KEY/versions/latest"}
+            )
+            api_key = sm_res.payload.data.decode("UTF-8").strip()
+            if api_key:
+                os.environ["GEMINI_API_KEY"] = api_key
+        except Exception:
+            api_key = None
+
+    if not api_key:
+        return [], "unavailable"
+
+    try:
+        from google import genai
+        client = genai.Client(api_key=api_key, vertexai=False, http_options={"api_version": "v1beta"})
+        resp = client.voices.list(language_code=[lang], page_size=100)
+        raw_voices = getattr(resp, "voices", None) or []
+        items: list[dict] = []
+        for v in raw_voices:
+            vid = getattr(v, "id", None)
+            if not vid:
+                continue
+            # Keep regional Extended Voice Library IDs (e.g. en-in-csagent-4, hi-in-advisor-1);
+            # classic/Daikon names are bundled in the frontend catalog.
+            if not voice_profiles.is_library_voice_id(vid):
+                continue
+            items.append({
+                "id": vid,
+                "name": getattr(v, "display_name", None) or vid,
+                "gender": (getattr(v, "gender", None) or "").capitalize(),
+                "language_code": getattr(v, "language_code", None) or lang,
+                "accent": getattr(v, "accent", None) or "",
+                "context": getattr(v, "context", None) or "",
+                "persona": getattr(v, "persona", None) or "",
+                "pitch": (getattr(v, "pitch", None) or "").capitalize(),
+                "description": getattr(v, "description", None) or "",
+            })
+        items.sort(key=lambda item: (item["context"], item["name"], item["id"]))
+        _LIVE_VOICES_CACHE[lang] = (now, items)
+        return items, "api"
+    except Exception as exc:
+        _safe_print(f"Unable to fetch AI Studio Voice Library for {lang}: {type(exc).__name__}: {exc}")
+        return [], "error"
+
+
+@app.get("/api/live-voices")
+async def get_live_voices(language_code: str = Query(default="en-IN", min_length=2, max_length=24)):
+    """Return regional Extended Voice Library entries usable with AI Studio Gemini 4 Live."""
+    voices, source = await asyncio.to_thread(_fetch_ai_studio_library_voices, language_code)
+    return {"language_code": language_code, "voices": voices, "source": source}
 
 async def diagnostic_session(request: Request, session_id: str = Query(min_length=1, max_length=128)):
     from shared_session_store import SharedStoreError

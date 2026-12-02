@@ -240,10 +240,15 @@ export function getPipelineNodes(
       : cleanLiveModel === "gemini-4-live"
         ? "Talker-only (thinking optional)"
         : "Duplex native audio";
+  const voiceMeta = settings.voiceStyle?.trim()
+    ? `${vadLabel} · Styled`
+    : settings.proactiveAudio && cleanLiveModel === "gemini-4-live"
+      ? `${vadLabel} · Proactive`
+      : vadLabel;
   return [
     { kind: "Transport", title: "Pipecat WebSocket", meta: "16 kHz PCM in · 24 kHz out" },
     { kind: "Model", title: modelTitle, meta: thinkingMeta },
-    { kind: "Voice & VAD", title: formatVoiceShortLabel(settings.voice), meta: vadLabel },
+    { kind: "Voice & VAD", title: formatVoiceShortLabel(settings.voice), meta: voiceMeta },
   ];
 }
 

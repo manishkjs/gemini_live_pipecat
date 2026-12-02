@@ -206,6 +206,45 @@ class TestModelRouting(unittest.TestCase):
         self.assertIsNone(sent_partial.scheduling)
         self.assertTrue(sent_partial.will_continue)
 
+    def test_gemini_4_live_daikon_and_library_voices_and_style(self):
+        from agent_live import compose_live_system_prompt, resolve_live_voice_name
+        import voice_profiles
+
+        self.assertEqual(len(voice_profiles.GEMINI_4_DAIKON_VOICES), 40)
+        self.assertEqual(voice_profiles.voice_gender("Fola"), "female")
+        self.assertEqual(voice_profiles.voice_gender("Arlo"), "male")
+
+        # Gemini 4 Live preserves Daikon & Extended Voice Library IDs natively
+        self.assertEqual(resolve_live_voice_name("Fola", "female", "gemini-4-live"), "Fola")
+        self.assertEqual(resolve_live_voice_name("Arlo", "male", "gemini-4-live"), "Arlo")
+        self.assertEqual(
+            resolve_live_voice_name("en-in-csagent-4", "male", "gemini-4-live"),
+            "en-in-csagent-4",
+        )
+        self.assertEqual(
+            resolve_live_voice_name("hi-in-advisor-1", "female", "gemini-4-live"),
+            "hi-in-advisor-1",
+        )
+
+        # Earlier Live models safely fall back to gender-matched classic voices
+        self.assertEqual(resolve_live_voice_name("Fola", "female", "gemini-3.8-live"), "Aoede")
+        self.assertEqual(resolve_live_voice_name("Arlo", "male", "gemini-3.8-live"), "Puck")
+        self.assertEqual(
+            resolve_live_voice_name("en-in-csagent-4", "male", "gemini-3.8-live"),
+            "Puck",
+        )
+
+        # Live voice style strips square brackets so native audio never speaks brackets aloud
+        prompt = compose_live_system_prompt(
+            "You are a concise helper.",
+            "female",
+            "en-IN",
+            voice="Fola",
+            voice_style="[Warm] friendly delivery with gentle pauses",
+        )
+        self.assertIn("VOICE DELIVERY STYLE: Deliver your speech with this vocal style: Warm friendly delivery with gentle pauses.", prompt)
+        self.assertNotIn("[Warm]", prompt)
+
     def test_live_vad_modes(self):
         from agent_live import (
             resolve_live_vad_mode,

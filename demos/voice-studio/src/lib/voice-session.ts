@@ -160,6 +160,10 @@ export type SessionSettings = {
   emotionPerception?: boolean;
   /** Whether background speech & side-talk gating (`gemini-decision-1`) is active. Defaults to false. */
   ignoreBackground?: boolean;
+  /** Optional vocal delivery style prompt for Gemini 4 Live (preset or custom natural language). */
+  voiceStyle?: string;
+  /** Optional proactive audio flag (`proactivity.proactive_audio`) for Gemini 4 Live. */
+  proactiveAudio?: boolean;
   /**
    * Identifies this browser's session to the backend diagnostics buffer.
    *
@@ -225,6 +229,8 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   avatarCustomImage: "",
   emotionPerception: true,
   ignoreBackground: false,
+  voiceStyle: "",
+  proactiveAudio: false,
   sessionId: "",
 };
 
@@ -571,8 +577,126 @@ export const GEMINI_38_LIBRARY_VOICES: [string, string][] = [
   ["en-in-commercial-7", "Indian English · Commercial 7 (Male, medium)"],
 ];
 
+export interface Gemini4VoiceOption {
+  readonly id: string;
+  readonly gender: "Feminine" | "Masculine";
+  readonly accent: string;
+  readonly persona: string;
+  readonly context: string;
+  readonly pitch: string;
+  readonly traits: string;
+}
+
+export interface LiveLibraryVoiceOption {
+  readonly id: string;
+  readonly name: string;
+  readonly gender: string;
+  readonly language_code: string;
+  readonly accent: string;
+  readonly context: string;
+  readonly persona: string;
+  readonly pitch: string;
+  readonly description: string;
+}
+
+/** AI Studio Voice Library context groups in display order for Gemini 4 Live. */
+export const GEMINI_4_VOICE_CONTEXTS: readonly string[] = [
+  "All",
+  "Call Center",
+  "Concierge",
+  "Digital Assistant",
+  "Tech Support",
+  "Professional",
+  "Tutor",
+  "Podcast",
+  "Storyteller",
+  "Commercial Voiceover",
+  "Instructional",
+];
+
+/** All 40 Gemini 4 Live Daikon preset voices from Google AI Studio's Voice Library. */
+export const GEMINI_4_DAIKON_VOICES: readonly Gemini4VoiceOption[] = [
+  { id: "Fola", gender: "Feminine", accent: "American (Northwest)", persona: "Articulate", context: "Call Center", pitch: "Medium", traits: "Clear and friendly" },
+  { id: "Arlo", gender: "Masculine", accent: "American (Northwest)", persona: "Confident", context: "Concierge", pitch: "Deep", traits: "Confident and clear" },
+  { id: "Bodi", gender: "Masculine", accent: "American (West Coast)", persona: "Intimate", context: "Tutor", pitch: "Low", traits: "Quiet and intimate" },
+  { id: "Brio", gender: "Masculine", accent: "American (West Coast)", persona: "Intimate", context: "Podcast", pitch: "Medium-low", traits: "Quiet and intimate" },
+  { id: "Cleo", gender: "Feminine", accent: "American (East Coast)", persona: "Warm", context: "Concierge", pitch: "Medium-high", traits: "Warm and engaging" },
+  { id: "Cruz", gender: "Masculine", accent: "American (Northwest)", persona: "Authoritative", context: "Professional", pitch: "Deep", traits: "Poised and professional" },
+  { id: "Daro", gender: "Masculine", accent: "American (Northwest)", persona: "Confident", context: "Call Center", pitch: "Low", traits: "Confident and clear" },
+  { id: "Elio", gender: "Masculine", accent: "American (East Coast)", persona: "Soothing", context: "Professional", pitch: "Medium", traits: "Calm and comforting" },
+  { id: "Enya", gender: "Feminine", accent: "American (Gulf Coast)", persona: "Firm", context: "Tech Support", pitch: "Medium", traits: "Direct and professional" },
+  { id: "Enzo", gender: "Masculine", accent: "American (West Coast)", persona: "Crisp", context: "Storyteller", pitch: "Low", traits: "Crisp and eager" },
+  { id: "Finn", gender: "Masculine", accent: "American (Northwest)", persona: "Approachable", context: "Concierge", pitch: "Low", traits: "Warm and approachable" },
+  { id: "Gero", gender: "Masculine", accent: "American (Inland Southern)", persona: "Articulate", context: "Digital Assistant", pitch: "Low", traits: "Clear and friendly" },
+  { id: "Hali", gender: "Feminine", accent: "American (Midwest)", persona: "Soothing", context: "Call Center", pitch: "Medium-high", traits: "Calm and comforting" },
+  { id: "Jett", gender: "Masculine", accent: "American (East Coast)", persona: "Empathetic", context: "Tech Support", pitch: "Deep", traits: "Warm and empathetic" },
+  { id: "Jori", gender: "Feminine", accent: "American (Northwest)", persona: "Approachable", context: "Podcast", pitch: "Medium-low", traits: "Warm and approachable" },
+  { id: "Kira", gender: "Feminine", accent: "American (West Coast)", persona: "Confident", context: "Instructional", pitch: "Medium", traits: "Cool and confident" },
+  { id: "Knox", gender: "Masculine", accent: "American (East Coast)", persona: "Witty", context: "Tech Support", pitch: "Low", traits: "Warm and conversational" },
+  { id: "Koda", gender: "Masculine", accent: "American (Inland Southern)", persona: "Direct", context: "Commercial Voiceover", pitch: "Medium-low", traits: "Direct and helpful" },
+  { id: "Lora", gender: "Feminine", accent: "American (Inland Southern)", persona: "Articulate", context: "Concierge", pitch: "Medium", traits: "Clear and friendly" },
+  { id: "Ludo", gender: "Masculine", accent: "American (Northwest)", persona: "Confident", context: "Instructional", pitch: "Low", traits: "Confident and clear" },
+  { id: "Lumi", gender: "Feminine", accent: "American (Gulf Coast)", persona: "Approachable", context: "Tutor", pitch: "Low", traits: "Warm and approachable" },
+  { id: "Mako", gender: "Masculine", accent: "American (Northwest)", persona: "Energetic", context: "Instructional", pitch: "Low", traits: "Energetic and colorful" },
+  { id: "Milo", gender: "Masculine", accent: "American (East Coast)", persona: "Intimate", context: "Call Center", pitch: "Low", traits: "Quiet and intimate" },
+  { id: "Neno", gender: "Masculine", accent: "American (Inland Southern)", persona: "Resonant", context: "Digital Assistant", pitch: "Deep", traits: "Deep and velvety" },
+  { id: "Nika", gender: "Feminine", accent: "American (West Coast)", persona: "Approachable", context: "Commercial Voiceover", pitch: "Medium", traits: "Warm and approachable" },
+  { id: "Nyla", gender: "Feminine", accent: "American (Northwest)", persona: "Firm", context: "Tech Support", pitch: "Medium-high", traits: "Direct and professional" },
+  { id: "Olin", gender: "Masculine", accent: "American (Inland Southern)", persona: "Crisp", context: "Digital Assistant", pitch: "Low", traits: "Light and precise" },
+  { id: "Rami", gender: "Masculine", accent: "American (East Coast)", persona: "Approachable", context: "Podcast", pitch: "Low", traits: "Warm and approachable" },
+  { id: "Riko", gender: "Masculine", accent: "American (East Coast)", persona: "Confident", context: "Storyteller", pitch: "Deep", traits: "Confident and clear" },
+  { id: "Rina", gender: "Feminine", accent: "American (Inland Southern)", persona: "Calm", context: "Instructional", pitch: "Medium", traits: "Gentle and relaxed" },
+  { id: "Sami", gender: "Feminine", accent: "American (East Coast)", persona: "Confident", context: "Storyteller", pitch: "Low", traits: "Cool and confident" },
+  { id: "Sola", gender: "Feminine", accent: "American (West Coast)", persona: "Calm", context: "Tutor", pitch: "Very high", traits: "Gentle and relaxed" },
+  { id: "Tari", gender: "Feminine", accent: "American (Midwest)", persona: "Confident", context: "Digital Assistant", pitch: "Medium", traits: "Confident and clear" },
+  { id: "Tavi", gender: "Feminine", accent: "American (Gulf Coast)", persona: "Intimate", context: "Commercial Voiceover", pitch: "Medium-high", traits: "Quiet and intimate" },
+  { id: "Tova", gender: "Feminine", accent: "American (Northwest)", persona: "Soothing", context: "Professional", pitch: "Medium-low", traits: "Resonant and soothing" },
+  { id: "Varo", gender: "Masculine", accent: "American (Northwest)", persona: "Casual", context: "Tutor", pitch: "Low", traits: "Laid-back and chill" },
+  { id: "Veda", gender: "Feminine", accent: "American (Inland Southern)", persona: "Approachable", context: "Podcast", pitch: "High", traits: "Warm and approachable" },
+  { id: "Zali", gender: "Feminine", accent: "American (Northwest)", persona: "Empathetic", context: "Storyteller", pitch: "Medium", traits: "Warm and empathetic" },
+  { id: "Zeno", gender: "Masculine", accent: "American (Northwest)", persona: "Confident", context: "Commercial Voiceover", pitch: "Medium-high", traits: "Cool and confident" },
+  { id: "Zuri", gender: "Feminine", accent: "American (East Coast)", persona: "Articulate", context: "Professional", pitch: "Medium", traits: "Natural and clear" },
+];
+
+/** AI Studio Daikon + Gemini Live vocal delivery style presets. */
+export const LIVE_VOICE_STYLE_PRESETS: readonly { label: string; value: string }[] = [
+  { label: "Default (Persona natural)", value: "" },
+  { label: "Friendly", value: "Warm and neutral delivery with natural micro-pauses" },
+  { label: "Podcast", value: "Calm, measured conversational podcast delivery" },
+  { label: "Narration", value: "Commanding, rich vocal modulation with dramatic pauses" },
+  { label: "Whisper", value: "Whisper quietly with intimate, breathy close-to-mic tone" },
+  { label: "Promote / Hype", value: "High energy, punchy consonants, upbeat enthusiastic tone" },
+  { label: "Empathetic", value: "Warm, understanding, soft tone with gentle inflections" },
+  { label: "Newscaster", value: "Professional, authoritative, clear broadcast articulation" },
+  { label: "Vocal Smile", value: "Bright, sunny, explicitly inviting warm cadence" },
+  { label: "Deadpan", value: "Flat affect, minimal pitch variation, dry understated delivery" },
+];
+
+const EXTENDED_LIBRARY_VOICE_ID_RE = /^[a-z]{2,3}-[a-z]{2}-[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+
+export function isGemini4LiveModel(model: string): boolean {
+  return (model || "").trim().toLowerCase().replace(/-aistudio$/, "") === "gemini-4-live";
+}
+
+export function isGemini4DaikonVoice(voice: string): boolean {
+  const lower = (voice || "").trim().toLowerCase();
+  return GEMINI_4_DAIKON_VOICES.some((v) => v.id.toLowerCase() === lower);
+}
+
 export function isLibraryVoice(voice: string): boolean {
-  return GEMINI_38_LIBRARY_VOICES.some(([id]) => id === voice);
+  const trimmed = (voice || "").trim();
+  return (
+    GEMINI_38_LIBRARY_VOICES.some(([id]) => id === trimmed) ||
+    (EXTENDED_LIBRARY_VOICE_ID_RE.test(trimmed) && !trimmed.includes("chirp"))
+  );
+}
+
+export function buildLiveVoicesUrl(backendUrl: string, languageCode: string): string {
+  const url = validatedBackendUrl(backendUrl?.trim() || getDefaultBackendUrl());
+  const base = url.pathname.replace(/\/$/, "");
+  url.pathname = `${base}/api/live-voices`;
+  url.search = new URLSearchParams({ language_code: languageCode || "en-IN" }).toString();
+  return url.toString();
 }
 
 export const CHIRP_HD_VOICES: [string, string][] = [
@@ -861,6 +985,12 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (thinkingLevel) {
       params.thinking = "true";
       params.thinking_level = thinkingLevel;
+    }
+    if (settings.voiceStyle?.trim()) {
+      params.voice_style = settings.voiceStyle.trim();
+    }
+    if (settings.proactiveAudio && isGemini4LiveModel(params.model)) {
+      params.proactive_audio = "true";
     }
     url.search = new URLSearchParams(params).toString();
   } else if (settings.engine === "cascade") {
