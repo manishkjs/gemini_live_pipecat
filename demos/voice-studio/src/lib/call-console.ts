@@ -209,8 +209,17 @@ export function getPipelineNodes(
         : "Silero + Gemini VAD";
 
   if (settings.engine === "cascade") {
-    const sttTitle = settings.skipStt ? "Direct audio to LLM" : settings.sttModel.replace(/-aistudio$/, "");
-    const sttMeta = settings.skipStt ? `Skip STT · ${settings.language}` : `${settings.language} · ${vadLabel}`;
+    const isClipperStt = !settings.skipStt && settings.sttModel === "clipper";
+    const sttTitle = settings.skipStt
+      ? "Direct audio to LLM"
+      : isClipperStt
+        ? "clipper (Vertex EAP)"
+        : settings.sttModel.replace(/-aistudio$/, "");
+    const sttMeta = settings.skipStt
+      ? `Skip STT · ${settings.language}`
+      : isClipperStt
+        ? `Vertex us · Streaming · ${settings.language}`
+        : `${settings.language} · ${vadLabel}`;
     const llmTitle = settings.llmModel.replace(/-aistudio$/, "");
     const ttsTitle = settings.ttsModel === "google-tts" ? "Chirp 3 HD TTS" : settings.ttsModel;
     const ttsMeta = `${formatVoiceShortLabel(settings.voice)} · ${settings.ttsStyle || "Natural"}`;
@@ -222,11 +231,14 @@ export function getPipelineNodes(
   }
 
   const avatarOn = isAvatarActive(settings);
-  const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : settings.model.replace(/-aistudio$/, "");
+  const cleanLiveModel = settings.model.replace(/-aistudio$/, "");
+  const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : cleanLiveModel;
   const thinkingMeta =
     settings.thinkingLevel && settings.thinkingLevel !== "off"
       ? `Thinking: ${settings.thinkingLevel}`
-      : "Duplex native audio";
+      : cleanLiveModel === "gemini-4-live"
+        ? "Talker-only (thinking optional)"
+        : "Duplex native audio";
   return [
     { kind: "Transport", title: "Pipecat WebSocket", meta: "16 kHz PCM in · 24 kHz out" },
     { kind: "Model", title: modelTitle, meta: thinkingMeta },

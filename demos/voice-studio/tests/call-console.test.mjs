@@ -372,3 +372,39 @@ test('computeTurnTtfbSeconds sums STT + LLM + TTS in Cascade and formats TTFB in
   assert.equal(cc.formatLatencySeconds(undefined), '--');
   assert.equal(cc.formatLatencySeconds(-1), '--');
 });
+
+test('getPipelineNodes reflects Gemini 4 Live merged thinking and Clipper EAP STT', () => {
+  const cc = loadLib('lib/call-console.ts');
+  const vs = loadLib('lib/voice-session.ts');
+
+  const live4Off = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-4-live',
+    thinkingLevel: 'off',
+  });
+  assert.equal(live4Off[1].title, 'gemini-4-live');
+  assert.equal(live4Off[1].meta, 'Talker-only (thinking optional)');
+
+  const live4Med = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-4-live',
+    thinkingLevel: 'medium',
+  });
+  assert.equal(live4Med[1].title, 'gemini-4-live');
+  assert.equal(live4Med[1].meta, 'Thinking: medium');
+
+  const clipperCascade = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'cascade',
+    sttModel: 'clipper',
+    llmModel: 'gemini-3.5-flash-lite',
+    ttsModel: 'gemini-3.8-flash-tts',
+    voice: 'Gacrux',
+    skipStt: false,
+    language: 'hi-IN',
+  });
+  assert.equal(clipperCascade[0].title, 'clipper (Vertex EAP)');
+  assert.equal(clipperCascade[0].meta, 'Vertex us · Streaming · hi-IN');
+});

@@ -65,6 +65,7 @@ VALID_STT_MODELS = {
     "gemini-3.5-transcribe-live-preview",
     "gemini-3.5-transcribe-live-aistudio",
     "gemini-3.5-transcribe-live",
+    "clipper",
     "chirp_3",
     "chirp_2",
     "latest_long",
@@ -188,10 +189,12 @@ class CustomProtobufSerializer(ProtobufFrameSerializer):
 
 
 class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
-    """Speech-to-Text streaming service using Gemini 3.5 Transcribe Live.
-    
-    Supports both Vertex AI (Enterprise ADC) and Google AI Studio endpoints over WebSockets.
+    """Streaming STT service for Gemini 3.5 Transcribe Live and Vertex AI EAP Clipper.
+
+    Supports Vertex AI (Enterprise ADC) and Google AI Studio endpoints over WebSockets.
     """
+    _service_label = "Gemini 3.5 Transcribe Live"
+
     def __init__(
         self,
         *,
@@ -200,6 +203,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         api_key: Optional[str] = None,
         model: str = "gemini-3.5-transcribe-live-aistudio",
         languages: Optional[List[Language]] = None,
+        custom_vocabulary: Optional[List[str]] = None,
         is_ai_studio: bool = False,
         sample_rate: int = 16000,
         **kwargs
@@ -208,13 +212,23 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         self.project_id = project_id
         self.location = location
         self.languages = languages or [Language("en-US"), Language("hi-IN")]
-        
-        # Clean model naming
+        self.custom_vocabulary = list(custom_vocabulary) if custom_vocabulary else None
+
+        # Clean model naming: Vertex AI EAP `clipper` must stay exact `"clipper"`
+        # (never append `"-preview"`).
         clean_model = model.replace("-aistudio", "").strip()
-        if is_ai_studio:
+        self.is_clipper = clean_model == "clipper"
+        if self.is_clipper:
+            self.is_ai_studio = False
+            self.model_name = "clipper"
+        elif is_ai_studio:
             self.model_name = clean_model
         else:
             self.model_name = clean_model if clean_model.endswith("-preview") else f"{clean_model}-preview"
+
+        self._service_label = (
+            "Gemini Transcribe Clipper" if self.is_clipper else "Gemini 3.5 Transcribe Live"
+        )
 
         primary_lang = self.languages[0] if self.languages else Language("en-US")
         super().__init__(
@@ -225,10 +239,24 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
             settings=STTSettings(model=self.model_name, language=primary_lang),
             **kwargs,
         )
-        if is_ai_studio:
+        if self.is_ai_studio:
             self._client = genai.Client(
                 api_key=api_key, http_options={"api_version": "v1beta"}
             )
+        elif self.is_clipper:
+            if not project_id:
+                raise ValueError(
+                    "Vertex AI project_id is required for 'clipper' EAP Streaming STT "
+                    "(location='us'). Set GCP_PROJECT_ID or GOOGLE_CLOUD_PROJECT."
+                )
+            try:
+                self._client = genai.Client(
+                    enterprise=True, project=project_id, location=location
+                )
+            except TypeError:
+                self._client = genai.Client(
+                    vertexai=True, project=project_id, location=location
+                )
         else:
             self._client = genai.Client(vertexai=True, project=project_id, location=location)
 
@@ -246,7 +274,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         """STT latency = true end of user speech -> first transcript byte from Transcribe Live."""
         if latency is None:
             return
-        logger.info(f"STT Latency (Gemini 3.5 Transcribe Live, speech end -> first byte): {int(latency * 1000)}ms")
+        logger.info(f"STT Latency ({self._service_label}, speech end -> first byte): {int(latency * 1000)}ms")
         msg = OutputTransportMessageFrame(message={
             "label": "rtvi-ai",
             "type": "server-message",
@@ -297,14 +325,25 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                 stop_secs=frame.stop_secs or self._vad_stop_secs,
             ))
 
-    async def _streaming_worker(self):
+    def _build_transcription_config(self) -> types.AudioTranscriptionConfig:
         if self.is_ai_studio:
-            tx_config = types.AudioTranscriptionConfig()
-        else:
-            lang_codes = [language_to_google_stt_language(lang) for lang in self.languages] if self.languages else []
-            tx_config = types.AudioTranscriptionConfig(
-                language_codes=lang_codes if lang_codes else None
-            )
+            return types.AudioTranscriptionConfig()
+        lang_codes = [language_to_google_stt_language(lang) for lang in self.languages] if self.languages else []
+        tx_kwargs: dict = {"language_codes": lang_codes if lang_codes else None}
+        if self.custom_vocabulary:
+            fields = getattr(types.AudioTranscriptionConfig, "model_fields", {})
+            if "custom_vocabulary" in fields:
+                tx_kwargs["custom_vocabulary"] = self.custom_vocabulary
+            else:
+                logger.warning(
+                    "Installed google-genai SDK does not expose AudioTranscriptionConfig.custom_vocabulary; "
+                    "ignoring {} terms.",
+                    len(self.custom_vocabulary),
+                )
+        return types.AudioTranscriptionConfig(**tx_kwargs)
+
+    async def _streaming_worker(self):
+        tx_config = self._build_transcription_config()
 
         config = types.LiveConnectConfig(
             response_modalities=["TEXT"],
@@ -315,7 +354,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         while not self._stopping:
             try:
                 async with self._client.aio.live.connect(model=self.model_name, config=config) as session:
-                    logger.info(f"Gemini 3.5 Transcribe Live session connected ({'AI Studio' if self.is_ai_studio else 'Vertex AI'} - {self.model_name})")
+                    logger.info(f"{self._service_label} session connected ({'AI Studio' if self.is_ai_studio else 'Vertex AI'} - {self.model_name}, location={self.location})")
                     consecutive_failures = 0
                     meter = getattr(self, "_cascade_meter", None)
                     # Transcribe Live returns no usage_metadata, so the cost is estimated from
@@ -442,11 +481,11 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                 err_str = str(e)
                 is_rotation = any(code in err_str for code in ("1008", "1000", "1001", "operation was aborted", "ConnectionClosed"))
                 if is_rotation and consecutive_failures == 1:
-                    logger.debug(f"Gemini 3.5 Transcribe Live stream rotated ({err_str}); reconnecting")
+                    logger.debug(f"{self._service_label} stream rotated ({err_str}); reconnecting")
                 elif consecutive_failures >= 5:
-                    logger.error(f"Gemini 3.5 Transcribe Live failing repeatedly ({consecutive_failures}x): {e}")
+                    logger.error(f"{self._service_label} failing repeatedly ({consecutive_failures}x): {e}")
                 else:
-                    logger.warning(f"Gemini 3.5 Transcribe Live reconnect #{consecutive_failures}: {e}")
+                    logger.warning(f"{self._service_label} reconnect #{consecutive_failures}: {e}")
                 await asyncio.sleep(min(0.1 * (2 ** (consecutive_failures - 1)), 5.0))
 
 
@@ -1816,16 +1855,21 @@ async def run_agent(
     stt = None
     if not skip_stt:
         stt_languages = [Language(lang.strip()) for lang in stt_language.split(',')] if stt_language else [Language("en-US"), Language("hi-IN")]
-        if clean_stt_model.startswith("gemini-3.5-transcribe"):
-            is_ai_studio = False
-            if "aistudio" in clean_stt_model:
-                is_ai_studio = True
-            elif not clean_stt_model.endswith("-preview") and os.getenv("GEMINI_API_KEY"):
-                is_ai_studio = True
+        if clean_stt_model.startswith("gemini-3.5-transcribe") or clean_stt_model == "clipper":
+            if clean_stt_model == "clipper":
+                is_ai_studio = False
+                gemini_api_key = None
+                stt_loc = "us"
+            else:
+                is_ai_studio = False
+                if "aistudio" in clean_stt_model:
+                    is_ai_studio = True
+                elif not clean_stt_model.endswith("-preview") and os.getenv("GEMINI_API_KEY"):
+                    is_ai_studio = True
 
-            gemini_api_key = _resolve_gemini_api_key(project_id) if is_ai_studio else os.getenv("GEMINI_API_KEY")
+                gemini_api_key = _resolve_gemini_api_key(project_id) if is_ai_studio else os.getenv("GEMINI_API_KEY")
+                stt_loc = "global" if not is_ai_studio else location
 
-            stt_loc = "global" if not is_ai_studio else location
             stt = CustomGeminiTranscribeLiveService(
                 project_id=project_id,
                 location=stt_loc,

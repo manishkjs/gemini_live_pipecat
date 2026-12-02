@@ -59,6 +59,37 @@ class TestGeminiTranscribeLiveService(unittest.IsolatedAsyncioTestCase):
             api_key="test_api_key", http_options={"api_version": "v1beta"}
         )
 
+    def test_init_clipper_eap_vertex_us_exact_model_name(self):
+        service = CustomGeminiTranscribeLiveService(
+            project_id="example-gcp-project",
+            location="us",
+            model="clipper",
+            languages=[Language("hi-IN"), Language("en-IN")],
+            custom_vocabulary=["Sahaj Finance", "EMI"],
+            is_ai_studio=True,  # Clipper must force Vertex AI enterprise mode
+        )
+        self.assertTrue(service.is_clipper)
+        self.assertFalse(service.is_ai_studio)
+        self.assertEqual(service.model_name, "clipper")
+        self.assertEqual(service._service_label, "Gemini Transcribe Clipper")
+        self.client_factory.assert_called_once_with(
+            enterprise=True, project="example-gcp-project", location="us"
+        )
+        tx_cfg = service._build_transcription_config()
+        self.assertEqual(tx_cfg.language_codes, ["hi-IN", "en-IN"])
+        if hasattr(tx_cfg, "custom_vocabulary"):
+            self.assertEqual(tx_cfg.custom_vocabulary, ["Sahaj Finance", "EMI"])
+
+    def test_init_clipper_requires_project_id(self):
+        with self.assertRaises(ValueError):
+            CustomGeminiTranscribeLiveService(
+                project_id=None,
+                location="us",
+                model="clipper",
+                languages=[Language("en-US")],
+                is_ai_studio=False,
+            )
+
 
 class TestTranscribeLiveFinals(unittest.IsolatedAsyncioTestCase):
     """Live probe (2026-09-24): `input_transcription` is one FINAL per utterance, not a

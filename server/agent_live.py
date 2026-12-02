@@ -1701,6 +1701,76 @@ class CustomGeminiLiveVertexLLMService(GeminiSessionLoggerMixin, GeminiLiveVerte
 
 
 class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService):
+    def _is_gemini_4_thinker_talker(self) -> bool:
+        """Return True when `gemini-4-live` routes to Thinker-Talker (`low`/`medium`/`high`)."""
+        model = (getattr(self._settings, "model", "") or "").lower()
+        if "gemini-4-live" not in model:
+            return False
+        thinking = getattr(self._settings, "thinking", None)
+        raw_level = None
+        if isinstance(thinking, dict):
+            raw_level = thinking.get("thinking_level")
+        elif thinking is not None and hasattr(thinking, "thinking_level"):
+            raw_level = getattr(thinking, "thinking_level")
+        # Unwrap google.genai.types.ThinkingLevel enums so Python 3.11+ str(Enum)
+        # ("ThinkingLevel.MEDIUM") resolves to "medium".
+        raw_level = getattr(raw_level, "value", raw_level)
+        level = str(raw_level or "").strip().lower()
+        return level in ("low", "medium", "high")
+
+    @property
+    def _expects_interaction_status(self) -> bool:
+        """Recognize merged Gemini 4 Live as Thinker-Talker when thinking is active.
+
+        `gemini-4-live` routes `low`/`medium`/`high` thinking levels to Thinker-Talker
+        (`disable_blocking_function_call=true`, emits `interaction_status`), while
+        leaving unset/`minimal` on Talker-Only. Pipecat 1.16 only checks `"thinking" in model`,
+        which would otherwise declare `behavior="BLOCKING"` and trigger 1007 on tool setups.
+        """
+        if super()._expects_interaction_status:
+            return True
+        return self._is_gemini_4_thinker_talker()
+
+    async def _tool_result(
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        tool_result_message: dict,
+        *,
+        is_final: bool = True,
+        spoken: bool = True,
+    ):
+        """Omit `FunctionResponse.scheduling` on Gemini 4 Live Thinker-Talker sessions.
+
+        Gemini 4 Live's Thinker-Talker route sets `disable_function_response_scheduling=true`
+        and closes the WebSocket with 1007 if a tool response carries `scheduling`
+        (such as `WHEN_IDLE` added by Pipecat for `cancel_on_interruption=False` tools).
+        """
+        if not self._is_gemini_4_thinker_talker():
+            return await super()._tool_result(
+                tool_call_id,
+                tool_name,
+                tool_result_message,
+                is_final=is_final,
+                spoken=spoken,
+            )
+        if self._disconnecting or not self._session:
+            return
+        from google.genai.types import FunctionResponse
+
+        clean_payload = {
+            k: v for k, v in (tool_result_message or {}).items() if k != "scheduling"
+        }
+        response = FunctionResponse(
+            name=tool_name,
+            id=tool_call_id,
+            response=clean_payload,
+        )
+        try:
+            await self._session.send_tool_response(function_responses=response)
+        except Exception as e:
+            await self._handle_send_error(e)
+
     def create_client(self):
         """Create the Gemini API client instance forcing AI Studio mode."""
         from google.genai import Client
@@ -1925,6 +1995,7 @@ class StartTriggerProcessor(FrameProcessor):
 VALID_THINKING_LEVELS = ("minimal", "low", "medium", "high")
 
 AI_STUDIO_LIVE_MODELS = {
+    "gemini-4-live",
     "gemini-3.8-live-extended-thinking",
     "gemini-3.5-live-preview",
     "gemini-3.5-live-extended-thinking-preview",

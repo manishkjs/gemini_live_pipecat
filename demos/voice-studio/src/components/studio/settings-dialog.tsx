@@ -1003,6 +1003,12 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     </optgroup>
                   ))}
                 </select>
+                {settings.sttModel === "clipper" && !settings.skipStt && (
+                  <div className="cfg-help">
+                    Vertex AI EAP (`location="us"` · BidiGenerateContent · 8 kHz / 16 kHz telephony ·
+                    auto language &amp; code-switching · free during EAP).
+                  </div>
+                )}
               </div>
 
               <div className="cfg-switch-row">
@@ -1556,6 +1562,12 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       </option>
                     ))}
                   </select>
+                  {settings.model === "gemini-4-live" && (
+                    <div className="cfg-help">
+                      Gemini 4 Live is merged: Off / Minimal uses fast Talker-Only; Low / Medium /
+                      High routes to Thinker-Talker async reasoning.
+                    </div>
+                  )}
                 </div>
               </>
             )}

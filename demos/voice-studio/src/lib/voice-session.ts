@@ -395,6 +395,7 @@ export const LIVE_MODEL_GROUPS: { label: string; options: [string, string][] }[]
   {
     label: "AI Studio (Gemini Live)",
     options: [
+      ["gemini-4-live", "Gemini 4 Live (AI Studio · Optional Thinking)"],
       ["gemini-3.8-live-aistudio", "gemini-3.8-live (AI Studio)"],
       ["gemini-3.8-live-extended-thinking", "gemini-3.8-live-extended-thinking (AI Studio Thinking)"],
       ["gemini-3.1-flash-live-preview", "gemini-3.1-flash-live-preview (AI Studio)"],
@@ -409,6 +410,7 @@ export const CASCADE_STT_MODEL_GROUPS: { label: string; options: [string, string
   {
     label: "Vertex AI & Google Cloud (STT)",
     options: [
+      ["clipper", "Gemini Transcribe Clipper (Vertex EAP · Streaming)"],
       ["gemini-3.5-transcribe-live-preview", "gemini-3.5-transcribe-live-preview (Vertex AI Global)"],
       ["chirp_3", "chirp_3 (Vertex / Cloud Speech v2 Multilingual)"],
       ["chirp_2", "chirp_2 (Vertex / Cloud Speech v2 - us-central1)"],

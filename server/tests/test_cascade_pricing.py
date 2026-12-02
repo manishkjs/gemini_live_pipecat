@@ -458,4 +458,20 @@ def test_gemma_4_maas_pricing_and_llm_cache_hit_rate_summary():
     assert "does not list audio input rates" in (ai_audio_issue or "")
 
 
+def test_clipper_eap_and_gemini_4_live_rate_cards():
+    clipper_card = rate_card("stt", "clipper", "vertex", "us")
+    assert clipper_card is not None
+    assert clipper_card["audio_in"] == "0"
+    assert clipper_card["text_out"] == "0"
+
+    live4_card = rate_card("live", "gemini-4-live", "gemini", "global")
+    assert live4_card is not None
+    assert live4_card["text_in"] == "0.75"
+    assert live4_card["text_out"] == "4.50"
+    assert live4_card["audio_in"] == "3.00"
+    assert live4_card["audio_out"] == "12.00"
+    assert live4_card["image_in"] == "1.00"
+    assert live4_card["video_in"] == "1.00"
+
+
 
