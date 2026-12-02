@@ -408,3 +408,80 @@ test('getPipelineNodes reflects Gemini 4 Live merged thinking and Clipper EAP ST
   assert.equal(clipperCascade[0].title, 'clipper (Vertex EAP)');
   assert.equal(clipperCascade[0].meta, 'Vertex us · Streaming · hi-IN');
 });
+
+test('shouldShowDockSessionStats keeps Tokens, Cost, and Last TTFB visible post-call', () => {
+  const cc = loadLib('lib/call-console.ts');
+
+  assert.equal(cc.shouldShowDockSessionStats(false, false, false), false);
+  assert.equal(cc.shouldShowDockSessionStats(true, false, false), true);
+  assert.equal(cc.shouldShowDockSessionStats(false, true, false), true);
+  assert.equal(cc.shouldShowDockSessionStats(true, false, true), false);
+  assert.equal(cc.shouldShowDockSessionStats(false, true, true), false);
+});
+
+test('buildPostCallSummary formats final cost, tokens, duration, median TTFB, and gate stats', () => {
+  const cc = loadLib('lib/call-console.ts');
+  const pricing = loadLib('lib/pricing.ts');
+
+  const liveSummary = cc.buildPostCallSummary({
+    engine: 'live',
+    engineLabel: 'gemini-3.8-live',
+    duration: '00:24',
+    turnCount: 2,
+    messages: [
+      { role: 'assistant', metrics: { llmLatency: 0.5 } },
+      { role: 'user', metrics: {} },
+      { role: 'assistant', metrics: { llmLatency: 0.3 } },
+    ],
+    tokenCount: 641,
+    tokenSplit: {
+      ...pricing.EMPTY_TOKEN_SPLIT,
+      audioIn: 300,
+      textIn: 200,
+      audioOut: 100,
+      textOut: 41,
+    },
+    sessionCostUSD: 0.0014,
+    sessionCostBounds: { estimated: false, incomplete: false },
+    cascadeCost: null,
+    lastTTFB: 300,
+    interruptCount: 2,
+    gateStats: { count: 3, ignoredCount: 2 },
+  });
+
+  assert.equal(liveSummary.engineLabel, 'gemini-3.8-live');
+  assert.equal(liveSummary.costLabel, '0.14¢');
+  assert.equal(liveSummary.tokensLabel, '641');
+  assert.equal(liveSummary.tokensDetail, '500 in · 141 out');
+  assert.equal(liveSummary.durationLabel, '00:24');
+  assert.equal(liveSummary.turnsLabel, '2 turns');
+  assert.equal(liveSummary.ttfbTitle, 'Median TTFB');
+  assert.equal(liveSummary.ttfbLabel, '0.4s');
+  assert.equal(liveSummary.ttfbTone, 'fast');
+  assert.equal(liveSummary.interruptCount, 2);
+  assert.equal(liveSummary.gateLabel, '2 / 3 ignored');
+
+  const cascadeSummary = cc.buildPostCallSummary({
+    engine: 'cascade',
+    engineLabel: 'Cascade · chirp_3',
+    duration: '00:11',
+    turnCount: 1,
+    messages: [{ role: 'assistant', metrics: {} }],
+    tokenCount: 0,
+    tokenSplit: pricing.EMPTY_TOKEN_SPLIT,
+    sessionCostUSD: 0,
+    sessionCostBounds: { estimated: false, incomplete: false },
+    cascadeCost: { known_usd: '0.0042', complete: false, stages: {} },
+    lastTTFB: 1800,
+    interruptCount: 0,
+    gateStats: { count: 0, ignoredCount: 0 },
+  });
+
+  assert.equal(cascadeSummary.costLabel, '~0.42¢');
+  assert.equal(cascadeSummary.tokensDetail, null);
+  assert.equal(cascadeSummary.turnsLabel, '1 turn');
+  assert.equal(cascadeSummary.ttfbTitle, 'Last TTFB');
+  assert.equal(cascadeSummary.ttfbLabel, '1.8s');
+  assert.equal(cascadeSummary.ttfbTone, 'warn');
+  assert.equal(cascadeSummary.gateLabel, null);
+});

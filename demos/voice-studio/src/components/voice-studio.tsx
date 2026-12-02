@@ -385,7 +385,14 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
           />
 
           <main className="stage scroll-area" id="stage">
-            {showLiveStage ? <LiveCallStage studio={studio} /> : <PreCallCard studio={studio} />}
+            {showLiveStage ? (
+              <LiveCallStage
+                studio={studio}
+                onOpenObservability={() => setConsoleOpen(true)}
+              />
+            ) : (
+              <PreCallCard studio={studio} />
+            )}
           </main>
 
           {showAvatarCompatBanner && (
