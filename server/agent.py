@@ -1754,6 +1754,9 @@ async def run_agent(
     persona_id: Optional[str] = None,
     emotion_enabled: bool = True,
     ignore_background: bool = False,
+    ambient_sound: str = "off",
+    ambient_volume: float = 0.12,
+    ambient_typing_on_tools: bool = False,
 ):
     project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
     location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or "us-central1"
@@ -1801,6 +1804,16 @@ async def run_agent(
     ) if vad else None
     vad_processor = VADProcessor(vad_analyzer=vad_analyzer) if vad_analyzer else None
 
+    from ambient_mixer import build_ambient_components
+
+    ambient_mixer_obj, ambient_input_proc, ambient_output_proc, ambient_tool_watcher = (
+        build_ambient_components(
+            ambient_sound=ambient_sound,
+            ambient_volume=ambient_volume,
+            ambient_typing_on_tools=ambient_typing_on_tools,
+            use_external_tool_watcher=True,
+        )
+    )
     transport = FastAPIWebsocketTransport(
         websocket,
         params=FastAPIWebsocketParams(
@@ -1810,6 +1823,7 @@ async def run_agent(
             audio_out_sample_rate=24000,
             add_wav_header=False,
             serializer=CustomProtobufSerializer(),
+            audio_out_mixer=ambient_mixer_obj,
         ),
     )
 
@@ -2109,6 +2123,7 @@ async def run_agent(
 
         pipeline_elements = [
             transport.input(),
+            *([ambient_input_proc] if ambient_input_proc else []),
             start_trigger,
             *([vad_processor] if vad_processor else []),
             TurnBoundaryProcessor(turn_tracker),
@@ -2116,10 +2131,12 @@ async def run_agent(
             accumulator,
             *([bg_gate] if bg_gate else []),
             llm,
+            *([ambient_tool_watcher] if ambient_tool_watcher else []),
             TranscriptionBroadcaster(participant="Bot"),
             tts,
             context_aggregator.assistant(),
             ServerAudioTimingProcessor(),
+            *([ambient_output_proc] if ambient_output_proc else []),
             transport.output()
         ]
     else:
@@ -2157,6 +2174,7 @@ async def run_agent(
 
         pipeline_elements = [
             transport.input(),
+            *([ambient_input_proc] if ambient_input_proc else []),
             start_trigger,
             *([vad_processor] if vad_processor else []),
             TurnBoundaryProcessor(turn_tracker),
@@ -2166,10 +2184,12 @@ async def run_agent(
             context_aggregator.user(),
             *([bg_gate] if bg_gate else []),
             llm,
+            *([ambient_tool_watcher] if ambient_tool_watcher else []),
             TranscriptionBroadcaster(participant="Bot"),
             tts,
             context_aggregator.assistant(),
             ServerAudioTimingProcessor(),
+            *([ambient_output_proc] if ambient_output_proc else []),
             transport.output()
         ]
 

@@ -2677,6 +2677,9 @@ async def run_agent_live(
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
+    ambient_sound: str = "off",
+    ambient_volume: float = 0.12,
+    ambient_typing_on_tools: bool = False,
 ):
     project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
     location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or "us-central1"
@@ -2726,6 +2729,16 @@ async def run_agent_live(
         f"GeminiInternalVAD={'disabled' if disable_gemini_vad else 'enabled'}, "
         f"ignore_background={ignore_background})"
     )
+    from ambient_mixer import build_ambient_components
+
+    ambient_mixer_obj, ambient_input_proc, ambient_output_proc, ambient_tool_watcher = (
+        build_ambient_components(
+            ambient_sound=ambient_sound,
+            ambient_volume=ambient_volume,
+            ambient_typing_on_tools=ambient_typing_on_tools,
+            use_external_tool_watcher=True,
+        )
+    )
     transport = FastAPIWebsocketTransport(
         websocket,
         params=FastAPIWebsocketParams(
@@ -2736,6 +2749,7 @@ async def run_agent_live(
             add_wav_header=False,
             serializer=CustomProtobufSerializer(),
             audio_filter=None,
+            audio_out_mixer=ambient_mixer_obj,
         )
     )
 
@@ -3086,6 +3100,7 @@ async def run_agent_live(
 
     pipeline = Pipeline([
         transport.input(),
+        *([ambient_input_proc] if ambient_input_proc else []),
         start_trigger,
         *([live_vad] if live_vad else []),
         *([bg_gate] if bg_gate else []),
@@ -3094,8 +3109,10 @@ async def run_agent_live(
         user_idle,
         context_aggregator.user(),
         llm,
+        *([ambient_tool_watcher] if ambient_tool_watcher else []),
         *([tts_service] if tts_service else []),
         ServerAudioTimingProcessor(),
+        *([ambient_output_proc] if ambient_output_proc else []),
         transport.output(),
         context_aggregator.assistant(),
     ])

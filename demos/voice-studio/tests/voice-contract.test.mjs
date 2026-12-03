@@ -458,6 +458,42 @@ test('visit counter targets /api/visits on configured backend and uses studio-ap
   assert.equal(CASCADE_TTS_MODELS[1][0], 'gemini-3.8-flash-lite-tts');
 });
 
+test('ambient sound mixer settings omit query params when off and serialize cleanly when active', async () => {
+  const { isAmbientMixerActive, normalizeAmbientVolume } = await import('../src/lib/voice-session.ts');
+
+  assert.equal(isAmbientMixerActive({ ambientSound: 'off', ambientTypingOnTools: false }), false);
+  assert.equal(isAmbientMixerActive({ ambientSound: 'callcenter', ambientTypingOnTools: false }), true);
+  assert.equal(isAmbientMixerActive({ ambientSound: 'off', ambientTypingOnTools: true }), true);
+  assert.equal(normalizeAmbientVolume(0.9), 0.5);
+  assert.equal(normalizeAmbientVolume(-0.1), 0);
+
+  for (const engine of ['live', 'cascade']) {
+    const offReq = buildConnectRequest({
+      ...DEFAULT_SETTINGS,
+      backendUrl: 'https://voice.example.com',
+      engine,
+      ambientSound: 'off',
+      ambientTypingOnTools: false,
+    });
+    assert.equal(offReq.url.searchParams.has('ambient_sound'), false);
+    assert.equal(offReq.url.searchParams.has('ambient_volume'), false);
+    assert.equal(offReq.url.searchParams.has('ambient_typing_on_tools'), false);
+
+    const onReq = buildConnectRequest({
+      ...DEFAULT_SETTINGS,
+      backendUrl: 'https://voice.example.com',
+      engine,
+      ambientSound: 'callcenter',
+      ambientVolume: 0.18,
+      ambientTypingOnTools: true,
+    });
+    assert.equal(onReq.url.searchParams.get('ambient_sound'), 'callcenter');
+    assert.equal(onReq.url.searchParams.get('ambient_volume'), '0.18');
+    assert.equal(onReq.url.searchParams.get('ambient_typing_on_tools'), 'true');
+  }
+});
+
+
 
 
 
