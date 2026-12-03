@@ -522,7 +522,7 @@ export const TTS_PACE_OPTIONS: [string, string][] = [
 ];
 
 export const GEMINI_VOICES: [string, string][] = [
-  ["Gemini-Clone-Male", "Manish · Gemini 3.8 Voice Clone (Male)"],
+  ["Gemini-Clone-Male", "Manish · Gemini Voice Clone (Male)"],
   ["Custom-Live-Voice", "Record / Upload Your Voice (Gemini 3.8 Clone)"],
   ["Gacrux", "Gacrux (Female - Gemini 3.8 Default)"],
   ["Aoede", "Aoede (Female)"],
@@ -723,7 +723,7 @@ export const CHIRP_HD_VOICES: [string, string][] = [
  *   mono reference WAV via `ReplicatedVoiceConfig`.
  */
 export const GEMINI_CLONE_VOICES: [string, string][] = [
-  ["Gemini-Clone-Male", "Manish · Gemini 3.8 Voice Clone (Male)"],
+  ["Gemini-Clone-Male", "Manish · Gemini Voice Clone (Male)"],
 ];
 export const GEMINI_CLONE_TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
 
@@ -952,8 +952,14 @@ export function buildConnectUrl(settings: SessionSettings): URL {
   const effectiveVadStr = effectiveVadMode === "gemini" ? "false" : "true";
   const ignoreBackgroundStr = settings.ignoreBackground ? "true" : "false";
   if (settings.engine === "live") {
+    const gemini4NativeClone =
+      isGemini4LiveModel(settings.model) &&
+      !isAvatarActive(settings) &&
+      isGeminiClonedVoice(settings.voice);
     const requiresGemini38Live =
-      isAvatarActive(settings) || isGeminiClonedVoice(settings.voice) || isLiveCustomVoice(settings.voice);
+      isAvatarActive(settings) ||
+      isLiveCustomVoice(settings.voice) ||
+      (isGeminiClonedVoice(settings.voice) && !gemini4NativeClone);
     const params: Record<string, string> = {
       bot_type: "gemini-live",
       model: requiresGemini38Live ? "gemini-3.8-live" : settings.model,
@@ -1025,9 +1031,13 @@ export function arePersonaToolsEditable(settings: SessionSettings): boolean {
   if (settings.engine !== "live") return true;
   const personaId = String(settings.personaId || "");
   if (personaId !== "travel-concierge" && personaId !== "tara") return true;
+  const gemini4NativeClone =
+    isGemini4LiveModel(settings.model) &&
+    !isAvatarActive(settings) &&
+    isGeminiClonedVoice(settings.voice);
   const requiresVertexGemini38 =
     isAvatarActive(settings) ||
-    isGeminiClonedVoice(settings.voice) ||
+    (isGeminiClonedVoice(settings.voice) && !gemini4NativeClone) ||
     Boolean(isLiveCustomVoice(settings.voice) && settings.customVoiceAudio?.trim());
   if (requiresVertexGemini38) return false;
   const rawModel = (settings.model || "gemini-3.8-live").trim();

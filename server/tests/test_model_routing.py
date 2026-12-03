@@ -241,6 +241,43 @@ class TestModelRouting(unittest.TestCase):
         self.assertIn("VOICE DELIVERY STYLE: Deliver your speech with this vocal style: Warm friendly delivery with gentle pauses.", prompt)
         self.assertNotIn("[Warm]", prompt)
 
+    def test_gemini_4_live_voicekey_clone_config_and_fallback(self):
+        from types import SimpleNamespace
+        from google.genai.types import GenerationConfig, LiveConnectConfig
+        from agent_live import CustomGeminiLiveLLMService
+
+        svc = CustomGeminiLiveLLMService.__new__(CustomGeminiLiveLLMService)
+        svc._replicated_voice_key = "voicekey_TEST_STATELESS_KEY"
+        svc._replicated_voice_sample = None
+        svc._fallback_voice_name = "Puck"
+
+        # Case 1: top-level speech_config when generation_config is absent
+        cfg = LiveConnectConfig()
+        svc._apply_custom_voice(cfg, "hi-IN")
+        self.assertIsNotNone(cfg.speech_config)
+        self.assertEqual(cfg.speech_config.language_code, "hi-IN")
+        self.assertEqual(cfg.speech_config.voice_config.voice, "voicekey_TEST_STATELESS_KEY")
+        self.assertIsNone(cfg.speech_config.voice_config.replicated_voice_config)
+
+        # Case 2: when generation_config is present (Pipecat AI Studio setup), set only
+        # generation_config.speech_config and clear top-level speech_config so google-genai
+        # never emits duplicate speechConfig in the setup.generation_config oneof.
+        cfg_with_gen = LiveConnectConfig(generation_config=GenerationConfig())
+        svc._apply_custom_voice(cfg_with_gen, "en-IN")
+        self.assertIsNone(cfg_with_gen.speech_config)
+        self.assertEqual(cfg_with_gen.generation_config.speech_config.language_code, "en-IN")
+        self.assertEqual(
+            cfg_with_gen.generation_config.speech_config.voice_config.voice,
+            "voicekey_TEST_STATELESS_KEY",
+        )
+
+        # A 1007 voice rejection clears the voice key and records a fallback notice
+        err = SimpleNamespace(code=1007, details="Replicated voice is not supported for this tier.")
+        rejected = svc._reject_custom_media(err)
+        self.assertEqual(rejected, {"voice"})
+        self.assertIsNone(svc._replicated_voice_key)
+        self.assertEqual(svc._voice_fallback_notice["fallback_voice"], "Puck")
+
     def test_live_vad_modes(self):
         from agent_live import (
             resolve_live_vad_mode,

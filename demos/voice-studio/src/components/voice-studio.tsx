@@ -305,7 +305,7 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
                 onClick={() => handleEngineClick("live")}
                 onKeyDown={handleEngineKeyDown}
               >
-                Gemini 3.8 Live
+                Gemini Live
               </button>
               <button
                 type="button"
