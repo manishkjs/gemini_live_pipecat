@@ -2142,6 +2142,29 @@ def live_transcription_language_codes(lang_code: Optional[str], persona_codes=No
     return ordered
 
 
+# Expressive delivery guidance appended when a replicated/cloned voice runs on Live.
+# Synthesized from Google-internal Beyond Live Rev26 findings:
+#   - GDM TOKEN_LEVEL_IMPROV_SI (improvised delivery, anti-monotone prosody)
+#   - GDM AD_SI_SUFFIX (manual affective emotion adaptation since enable_affective_dialog
+#     returns 1007 on Beyond Live / gemini-4-live)
+#   - Daikon style-decoupling (use reference timbre while ignoring flat read-aloud cadence)
+#   - CES waveform-alignment directive
+DEFAULT_LIVE_CLONE_VOICE_STYLE = (
+    "# Default Style\n"
+    "By default, when asked to speak, focus on clear articulation, engaging intonation, "
+    "positive energy, and a warm, approachable tone. Avoid any robotic or monotone "
+    "qualities, and prioritize human-like prosody and pacing. In addition, speak as if "
+    "you are improvising the response instead of reading from a script.\n"
+    "Before you respond, identify the emotional expression apparent in the user input. "
+    "Then predict an appropriate emotional style to respond with and speak in that style.\n"
+    "Use the voice timbre from the voice prompt while ignoring any flat read-aloud "
+    "cadence in it — adapt your pitch rises, warmth, tempo shifts, and natural "
+    "micro-pauses to the live conversation.\n"
+    "Align both your spoken text and the generated audio waveforms with all requested "
+    "styles and prosody."
+)
+
+
 def compose_live_system_prompt(
     system_instruction: Optional[str],
     gender: str,
@@ -2161,7 +2184,10 @@ def compose_live_system_prompt(
     which a caller can override.
 
     A cloned ``voice`` also gets its self-reference grammar rule: its gender is
-    fixed by the recording, whatever the persona says.
+    fixed by the recording, whatever the persona says. When no explicit
+    ``voice_style`` is given, cloned voices receive ``DEFAULT_LIVE_CLONE_VOICE_STYLE``
+    (GDM improvised-prosody + manual affective + style-decoupling directives) so
+    Rev26 Live breaks out of flat read-aloud reference cadence.
 
     ``language_directive=False`` is for a persona whose prompt owns the language
     policy (Tara starts in Indian English and records switches through a tool).
@@ -2170,12 +2196,21 @@ def compose_live_system_prompt(
     gender_rule = tts_script.voice_gender_rule(voice)
     if gender_rule:
         base = f"{base}\n\n{gender_rule}"
-    if voice_style:
+    is_clone = voice_profiles.is_live_replicated_voice(voice)
+    if voice_style and str(voice_style).strip():
         # Native audio models interpret bracketed text literally or theatrically;
         # strip square brackets and normalize whitespace before appending style guidance.
         cleaned_style = " ".join(str(voice_style).replace("[", " ").replace("]", " ").split())[:300]
         if cleaned_style:
             base = f"{base}\n\nVOICE DELIVERY STYLE: Deliver your speech with this vocal style: {cleaned_style}."
+            if is_clone:
+                base = (
+                    f"{base} Use the voice timbre from the voice prompt while ignoring any "
+                    "flat read-aloud cadence in it, and align both your spoken text and the "
+                    "generated audio waveforms with this style."
+                )
+    elif is_clone:
+        base = f"{base}\n\n{DEFAULT_LIVE_CLONE_VOICE_STYLE}"
     if not language_directive:
         return base
     effective_language = normalize_language_code(language) or "en-US"
@@ -2677,7 +2712,7 @@ async def run_agent_live(
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
-    ambient_volume: float = 0.12,
+    ambient_volume: float = 0.10,
     ambient_typing_on_tools: bool = False,
 ):
     project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"

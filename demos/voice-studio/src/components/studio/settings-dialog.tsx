@@ -42,13 +42,14 @@ import {
   buildPersonaPromptUrl,
   getDefaultBackendUrl,
   isAmbientMixerActive,
-  isGemini4DaikonVoice,
   isGemini4LiveModel,
   isGeminiClonedVoice,
   isLibraryVoice,
   isLiveCustomVoice,
   normalizeAmbientVolume,
   parseToolsOverride,
+  reconcileVoiceForLiveModel,
+  resolveLiveModelForVoiceSelection,
   supportsCascadeAudioInput,
   supportsGeminiClone,
   usesExternalTts,
@@ -624,11 +625,9 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     onChange={(e) => {
                       const nextModel = e.target.value;
                       update("model", nextModel);
-                      if (
-                        !isGemini4LiveModel(nextModel) &&
-                        (isGemini4DaikonVoice(settings.voice) || isLibraryVoice(settings.voice))
-                      ) {
-                        update("voice", "Aoede");
+                      const resolvedVoice = reconcileVoiceForLiveModel(nextModel, settings.voice);
+                      if (resolvedVoice !== settings.voice) {
+                        update("voice", resolvedVoice);
                       }
                     }}
                   >
@@ -715,8 +714,12 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       onChange={(e) => {
                         const nextVoice = e.target.value;
                         update("voice", nextVoice);
-                        if (isGeminiClonedVoice(nextVoice) || isLiveCustomVoice(nextVoice)) {
-                          update("model", "gemini-3.8-live");
+                        const resolvedModel = resolveLiveModelForVoiceSelection(
+                          settings.model,
+                          nextVoice,
+                        );
+                        if (resolvedModel !== settings.model) {
+                          update("model", resolvedModel);
                         }
                       }}
                     >

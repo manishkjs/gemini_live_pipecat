@@ -82,10 +82,10 @@ const TRANSPORT = {
   voiceStyle:               { live: 'query:voice_style',          cascade: null,                          probe: 'Warm and neutral delivery', requires: { model: 'gemini-4-live' } },
   proactiveAudio:           { live: 'query:proactive_audio',      cascade: null,                          probe: true, requires: { model: 'gemini-4-live' } },
 
-  // Server-side Pipecat ambient room-tone mixer & tool-call keyboard typing overlay (both engines)
+  // Server-side Pipecat ambient room-tone mixer & tool-call keyboard typing overlay (default office @ 10% + typing ON)
   ambientSound:             { live: 'query:ambient_sound',           cascade: 'query:ambient_sound',           probe: 'callcenter' },
   ambientVolume:            { live: 'query:ambient_volume',          cascade: 'query:ambient_volume',          probe: 0.25, requires: { ambientSound: 'callcenter' } },
-  ambientTypingOnTools:     { live: 'query:ambient_typing_on_tools', cascade: 'query:ambient_typing_on_tools', probe: true },
+  ambientTypingOnTools:     { live: 'query:ambient_typing_on_tools', cascade: 'query:ambient_typing_on_tools', probe: false },
 
   // Cloned-voice credentials must never ride in a URL. Once the server-side
   // voice registry lands this becomes `voiceProfileId`.

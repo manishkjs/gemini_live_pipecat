@@ -635,6 +635,17 @@ class CustomGoogleSTTService(TurnOriginMixin, GoogleSTTService):
                 await publish_cost(self)
 
 
+# Constant session-wide baseline style for Gemini 3.8 TTS replicated voice clones
+# (`voicekey_...`). Applied across all turns (never varying per part) so cloned
+# voices break out of flat read-aloud reference prosody without introducing
+# multi-turn speaker or pitch drift.
+DEFAULT_CLONE_TTS_BASELINE_STYLE = (
+    "Warm, natural everyday human conversation on a phone call — close-mic, "
+    "spontaneous, lively natural pitch inflection, subtle organic phrasing "
+    "pauses, genuine human warmth, never flat or announcer-like."
+)
+
+
 class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
     def __init__(
         self,
@@ -690,14 +701,23 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         super().__init__(api_key=api_key, settings=settings, **kwargs)
         self._is_gemini_38 = tts_script.is_gemini_38_tts(clean_tts_model)
         # Dynamic per-part speech_metadata.style and inline <vocal tags> are off by default:
-        # gemini-3.8-flash-tts hits 2.3 Hz F0 spread with no speech_metadata at all, whereas
-        # gemini-3.8-flash-lite-tts stabilizes pitch (37.2 -> 4.0 Hz on library, 16.0 -> 3.4 Hz
-        # on clone) with a constant session baseline ("calm, conversational").
+        # gemini-3.8-flash-tts hits 2.3 Hz F0 spread with no speech_metadata on library voices,
+        # whereas gemini-3.8-flash-lite-tts stabilizes pitch (37.2 -> 4.0 Hz on library) with a
+        # constant session baseline ("calm, conversational"). Replicated voice clones (voicekey_)
+        # default to a warm, natural phone-call baseline so both flash and lite avoid flat
+        # read-aloud prosody while keeping multi-turn pitch drift under 1 semitone.
         self._use_speech_style = tts_script.use_speech_style()
         self._use_vocal_tags = tts_script.use_vocal_tags()
         raw_lite_baseline = os.getenv("GEMINI_38_LITE_BASELINE_STYLE", "calm, conversational").strip()
         self._lite_baseline_style = (
             None if raw_lite_baseline.lower() in ("", "none", "off", "0", "false") else raw_lite_baseline
+        )
+        raw_clone_baseline = os.getenv(
+            "GEMINI_38_CLONE_BASELINE_STYLE",
+            DEFAULT_CLONE_TTS_BASELINE_STYLE,
+        ).strip()
+        self._clone_baseline_style = (
+            None if raw_clone_baseline.lower() in ("", "none", "off", "0", "false") else raw_clone_baseline
         )
         if self._is_gemini_38:
             # Synthesize normal 1-3 sentence replies in one call (lead_sentences=0, max_hold_words=80).
@@ -930,6 +950,38 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             parts.append(f"{pitch_val.lower()} pitch")
         return ", ".join(parts)
 
+    def _resolve_gemini_38_baseline_style(self) -> Optional[str]:
+        """Return the constant session-wide `speech_metadata.style` for Gemini 3.8 TTS.
+
+        Library/prebuilt voices keep the original policy (`None` on full flash,
+        `self._lite_baseline_style` on flash-lite). Replicated voice clones
+        (`self._voice_key`) receive `self._clone_baseline_style` on both full and
+        lite models, with any non-default session style/pace/pitch folded in as a
+        constant suffix so prosody stays lively without cross-turn drift.
+        """
+        if getattr(self, "_voice_key", None):
+            base = getattr(self, "_clone_baseline_style", DEFAULT_CLONE_TTS_BASELINE_STYLE)
+            if not base:
+                return None
+            voice_prompt = (getattr(self, "_voice_prompt", None) or "").strip()
+            if voice_prompt.lower().startswith("style:"):
+                return voice_prompt
+            extras: list[str] = []
+            style_val = (getattr(self, "_tts_style", None) or "").strip()
+            if style_val and style_val.lower() != "empathetic":
+                extras.append(style_val)
+            pace_val = (getattr(self, "_tts_pace_label", None) or "").strip()
+            if pace_val and pace_val.lower() != "natural":
+                extras.append(f"{pace_val.lower()} pace")
+            pitch_val = (getattr(self, "_tts_pitch", None) or "").strip()
+            if pitch_val and pitch_val.lower() != "default":
+                extras.append(f"{pitch_val.lower()} pitch")
+            if extras:
+                return f"{base} Delivery: {', '.join(extras)}."
+            return base
+        is_lite_38 = "lite" in (self._settings.model or "").lower()
+        return getattr(self, "_lite_baseline_style", None) if is_lite_38 else None
+
     async def run_tts(self, text: str, context_id: str):
         # Split at any [[emotion, pitch, pace]] blocks; strip residual <vocal tags>
         # into clean punctuation unless GEMINI_38_VOCAL_TAGS=1 is explicitly enabled.
@@ -982,11 +1034,10 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
                 )
                 directed = [(segment, self._build_speech_metadata_style(lang_code, d)) for d, segment in spoken]
                 if getattr(self, "_is_gemini_38", False) and not getattr(self, "_use_speech_style", False):
-                    is_lite_38 = "lite" in (self._settings.model or "").lower()
-                    lite_style = getattr(self, "_lite_baseline_style", None) if is_lite_38 else None
-                    if lite_style and hasattr(types, "SpeechMetadata"):
+                    constant_style = self._resolve_gemini_38_baseline_style()
+                    if constant_style and hasattr(types, "SpeechMetadata"):
                         logger.debug(
-                            f"{self}: TTS parts [lite constant style={lite_style!r}] "
+                            f"{self}: TTS parts [constant style={constant_style!r}] "
                             f"words={tts_script.spoken_word_count(clean_text)}"
                         )
                         contents = [
@@ -995,20 +1046,20 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
                                 parts=[
                                     types.Part(
                                         text=clean_text,
-                                        speech_metadata=types.SpeechMetadata(style=lite_style),
+                                        speech_metadata=types.SpeechMetadata(style=constant_style),
                                     )
                                 ],
                             )
                         ]
-                    elif lite_style:
+                    elif constant_style:
                         contents = [
                             {
                                 "role": "user",
-                                "parts": [{"text": clean_text, "speech_metadata": {"style": lite_style}}],
+                                "parts": [{"text": clean_text, "speech_metadata": {"style": constant_style}}],
                             }
                         ]
                     else:
-                        # gemini-3.8-flash-tts: plain transcript, one part, no speech_metadata.
+                        # gemini-3.8-flash-tts (non-clone): plain transcript, one part, no speech_metadata.
                         logger.debug(f"{self}: TTS parts [no style] words={tts_script.spoken_word_count(clean_text)}")
                         contents = [types.Content(role="user", parts=[types.Part(text=clean_text)])]
                 elif hasattr(types, "SpeechMetadata"):
@@ -1808,7 +1859,7 @@ async def run_agent(
     emotion_enabled: bool = True,
     ignore_background: bool = False,
     ambient_sound: str = "off",
-    ambient_volume: float = 0.12,
+    ambient_volume: float = 0.10,
     ambient_typing_on_tools: bool = False,
 ):
     project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"

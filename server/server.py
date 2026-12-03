@@ -151,7 +151,7 @@ async def websocket_endpoint(
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
-    ambient_volume: float = 0.12,
+    ambient_volume: float = 0.10,
     ambient_typing_on_tools: bool = False,
 ):
     await websocket.accept()

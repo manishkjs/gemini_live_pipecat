@@ -30,7 +30,7 @@ export const VAD_MODES: [VadMode, string][] = [
 
 export type AmbientSound = "off" | "callcenter" | "office" | "cafe";
 
-export const DEFAULT_AMBIENT_VOLUME = 0.12;
+export const DEFAULT_AMBIENT_VOLUME = 0.10;
 
 export const AMBIENT_SOUND_OPTIONS: [AmbientSound, string][] = [
   ["off", "Off (Studio Clean)"],
@@ -177,7 +177,7 @@ export type SessionSettings = {
   proactiveAudio?: boolean;
   /** Server-side Pipecat background room tone preset (`off` disables the output mixer). */
   ambientSound?: AmbientSound;
-  /** Ambient room tone mix volume (`0.0` to `0.50`; defaults to `0.12`). */
+  /** Ambient room tone mix volume (`0.0` to `0.50`; defaults to `0.10`). */
   ambientVolume?: number;
   /** Whether to layer subtle keyboard typing audio while tool calls are running. */
   ambientTypingOnTools?: boolean;
@@ -248,9 +248,9 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   ignoreBackground: false,
   voiceStyle: "",
   proactiveAudio: false,
-  ambientSound: "off",
+  ambientSound: "office",
   ambientVolume: DEFAULT_AMBIENT_VOLUME,
-  ambientTypingOnTools: false,
+  ambientTypingOnTools: true,
   sessionId: "",
 };
 
@@ -696,6 +696,11 @@ export const GEMINI_4_DAIKON_VOICES: readonly Gemini4VoiceOption[] = [
 /** AI Studio Daikon + Gemini Live vocal delivery style presets. */
 export const LIVE_VOICE_STYLE_PRESETS: readonly { label: string; value: string }[] = [
   { label: "Default (Persona natural)", value: "" },
+  {
+    label: "Natural Phone Call",
+    value:
+      "Real human talking casually on a phone call — warm close-mic intimacy, lively pitch variation, organic micro-pauses and breaths, never flat or scripted",
+  },
   { label: "Friendly", value: "Warm and neutral delivery with natural micro-pauses" },
   { label: "Podcast", value: "Calm, measured conversational podcast delivery" },
   { label: "Narration", value: "Commanding, rich vocal modulation with dramatic pauses" },
@@ -711,6 +716,60 @@ const EXTENDED_LIBRARY_VOICE_ID_RE = /^[a-z]{2,3}-[a-z]{2}-[a-z][a-z0-9]*(?:-[a-
 
 export function isGemini4LiveModel(model: string): boolean {
   return (model || "").trim().toLowerCase().replace(/-aistudio$/, "") === "gemini-4-live";
+}
+
+/**
+ * Resolve the Live model when the user picks a new voice in the Live dropdown.
+ *
+ * `Gemini-Clone-Male` runs natively on both `gemini-4-live` (AI Studio stateless
+ * `voicekey_`) and `gemini-3.8-live` (bundled 24 kHz WAV), so selecting it must
+ * keep `gemini-4-live` instead of snapping back to `gemini-3.8-live`. Only raw
+ * uploaded/recorded `Custom-Live-Voice` samples or older Live models that lack
+ * voice cloning switch to `gemini-3.8-live`.
+ */
+export function resolveLiveModelForVoiceSelection(
+  currentModel: string,
+  nextVoice: string,
+): string {
+  if (isLiveCustomVoice(nextVoice)) {
+    return "gemini-3.8-live";
+  }
+  if (isGeminiClonedVoice(nextVoice)) {
+    return isGemini4LiveModel(currentModel) ? currentModel : "gemini-3.8-live";
+  }
+  return currentModel;
+}
+
+/**
+ * Reconcile the selected Live voice when the user picks a different Live model.
+ *
+ * - Daikon and Extended Voice Library voices require `gemini-4-live` -> fall back to `Aoede`.
+ * - `Gemini-Clone-Male` runs natively on `gemini-4-live` (AI Studio `voicekey_`) and
+ *   Vertex `gemini-3.8-live` (bundled WAV). Switching to any other Live model (such as
+ *   `gemini-3.8-live-aistudio` or `gemini-3.1-flash-live-preview`) reconciles the voice
+ *   to `Puck` so `buildConnectRequest` honors the selected model instead of silently
+ *   rerouting back to Vertex `gemini-3.8-live`.
+ * - `Custom-Live-Voice` requires Vertex `gemini-3.8-live` -> fall back to `Puck`.
+ */
+export function reconcileVoiceForLiveModel(
+  nextModel: string,
+  currentVoice: string,
+): string {
+  if (
+    !isGemini4LiveModel(nextModel) &&
+    (isGemini4DaikonVoice(currentVoice) || isLibraryVoice(currentVoice))
+  ) {
+    return "Aoede";
+  }
+  const cleanModel = (nextModel || "").trim().toLowerCase();
+  if (isGeminiClonedVoice(currentVoice)) {
+    const supportsClone = isGemini4LiveModel(cleanModel) || cleanModel === "gemini-3.8-live";
+    return supportsClone ? currentVoice : "Puck";
+  }
+  if (isLiveCustomVoice(currentVoice)) {
+    return cleanModel === "gemini-3.8-live" ? currentVoice : "Puck";
+  }
+  return currentVoice;
 }
 
 export function isGemini4DaikonVoice(voice: string): boolean {
@@ -807,6 +866,7 @@ export function reconcileVoiceForEngine(
   nextEngine: Engine,
 ): string {
   const fallback = getPersona(settings.personaId).defaultVoice || DEFAULT_SETTINGS.voice;
+  const nonCloneFallback = isGeminiClonedVoice(fallback) ? "Puck" : fallback;
   if (nextEngine === "live") {
     if (settings.voice.includes("Chirp") || isLibraryVoice(settings.voice)) {
       return fallback;
@@ -820,25 +880,36 @@ export function reconcileVoiceForEngine(
     return settings.voice;
   }
   if (isClonedVoice(settings.voice) || isLiveCustomVoice(settings.voice) || settings.voice.includes("Chirp")) {
-    return fallback;
+    return supportsGeminiClone(settings.ttsModel) ? fallback : nonCloneFallback;
   }
   if ((isGeminiClonedVoice(settings.voice) || isLibraryVoice(settings.voice)) && !supportsGeminiClone(settings.ttsModel)) {
-    return fallback;
+    return nonCloneFallback;
   }
   return settings.voice;
 }
 
 /**
- * When switching between persona cards, preserve an explicitly chosen cloned or
- * Chirp voice (e.g. `Gemini-Clone-Male`, `Custom-Live-Voice`, `Custom-Male`) so
- * clicking another persona does not silently reset the user back to a stock Gemini voice.
+ * When switching between persona cards, follow each persona's default voice
+ * unless the user explicitly selected a cloned or Chirp voice that differs from
+ * the previous persona's own default. That way clicking a male persona (whose
+ * default is `Gemini-Clone-Male`) and then clicking a female persona cleanly
+ * restores the female persona's default voice, while an explicit clone override
+ * on a female persona is still preserved across switches.
  */
-export function reconcileVoiceForPersona(currentVoice: string, nextPersonaId: string): string {
+export function reconcileVoiceForPersona(
+  currentVoice: string,
+  nextPersonaId: string,
+  previousPersonaId?: string,
+): string {
+  const cameFromPreviousDefault =
+    Boolean(previousPersonaId) &&
+    currentVoice === getPersona(previousPersonaId!).defaultVoice;
   if (
-    isGeminiClonedVoice(currentVoice) ||
-    isLiveCustomVoice(currentVoice) ||
-    isClonedVoice(currentVoice) ||
-    currentVoice.includes("Chirp")
+    !cameFromPreviousDefault &&
+    (isGeminiClonedVoice(currentVoice) ||
+      isLiveCustomVoice(currentVoice) ||
+      isClonedVoice(currentVoice) ||
+      currentVoice.includes("Chirp"))
   ) {
     return currentVoice;
   }
