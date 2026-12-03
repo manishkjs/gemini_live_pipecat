@@ -1,0 +1,14 @@
+Ambient Audio Assets Attribution
+================================
+
+- callcenter.ogg: Derived (30s normalized loop) from Pipecat's
+  `examples/assets/office-ambience-24000-mono.mp3` (https://github.com/pipecat-ai/pipecat)
+  License: BSD 2-Clause License (Copyright Daily).
+
+- office.ogg, cafe.ogg: Derived (24 kHz mono normalized loops) from LiveKit Agents
+  `office-ambience.ogg` and `crowded-room.ogg` (https://github.com/livekit/agents)
+  License: Apache License 2.0.
+
+- typing.ogg: Derived (24 kHz mono normalized loop) from `keyboard-typing.ogg`
+  by Anton -- https://freesound.org/s/137/ (via https://github.com/livekit/agents)
+  License: Creative Commons Attribution 4.0 (CC BY 4.0).

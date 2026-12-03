@@ -3,6 +3,7 @@ import warnings
 warnings.filterwarnings("ignore", message=".*grpcio < 1.83.0.*", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*vertexai.preview.rag.*")
 import importlib
+import math
 import os
 import threading
 import time
@@ -149,6 +150,9 @@ async def websocket_endpoint(
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
+    ambient_sound: str = "off",
+    ambient_volume: float = 0.12,
+    ambient_typing_on_tools: bool = False,
 ):
     await websocket.accept()
     _safe_print("WebSocket connection accepted")
@@ -245,6 +249,9 @@ async def websocket_endpoint(
                 ignore_background=ignore_background,
                 voice_style=voice_style,
                 proactive_audio=proactive_audio,
+                ambient_sound=ambient_sound,
+                ambient_volume=ambient_volume,
+                ambient_typing_on_tools=ambient_typing_on_tools,
             )
         elif bot_type == "tts-llm-stt":
             run_agent = await asyncio.to_thread(load_pipeline, bot_type)
@@ -270,6 +277,9 @@ async def websocket_endpoint(
                 persona_id=persona_id,
                 emotion_enabled=emotion_enabled,
                 ignore_background=ignore_background,
+                ambient_sound=ambient_sound,
+                ambient_volume=ambient_volume,
+                ambient_typing_on_tools=ambient_typing_on_tools,
             )
     except Exception as e:
         diagnostic_buffer.append_raw_log_entry(f"Session failed: {type(e).__name__}: {e}", "ERROR")
@@ -465,6 +475,7 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "avatar_name",
             "avatar_custom_image",
             "custom_voice_audio",
+            "ambient_sound",
         ):
             if field in body and body[field] is not None and not isinstance(body[field], str):
                 raise ValueError(f"Invalid {field}")
@@ -475,6 +486,7 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "avatar_enabled",
             "emotion_enabled",
             "ignore_background",
+            "ambient_typing_on_tools",
         ):
             if field in body and not isinstance(body[field], bool):
                 raise ValueError(f"Invalid {field}")
@@ -556,9 +568,35 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "emotion_enabled",
             "ignore_background",
             "proactive_audio",
+            "ambient_typing_on_tools",
         ):
             if field in body:
                 params_dict[field] = "true" if body[field] else "false"
+        if "ambient_sound" in body and body["ambient_sound"]:
+            params_dict["ambient_sound"] = body["ambient_sound"]
+        if "ambient_volume" in body and body["ambient_volume"] is not None:
+            if isinstance(body["ambient_volume"], bool):
+                raise ValueError("Invalid ambient_volume")
+            try:
+                vol = float(body["ambient_volume"])
+                if not math.isfinite(vol):
+                    raise ValueError("Invalid ambient_volume")
+            except (TypeError, ValueError):
+                raise ValueError("Invalid ambient_volume")
+            params_dict["ambient_volume"] = f"{max(0.0, min(0.50, vol)):.4f}"
+        if "ambient_volume" in params_dict:
+            try:
+                q_vol = float(params_dict["ambient_volume"])
+                if not math.isfinite(q_vol):
+                    raise ValueError("Invalid ambient_volume")
+            except (TypeError, ValueError):
+                raise ValueError("Invalid ambient_volume")
+            params_dict["ambient_volume"] = f"{max(0.0, min(0.50, q_vol)):.4f}"
+        if "ambient_typing_on_tools" in params_dict:
+            raw_typing = params_dict["ambient_typing_on_tools"].strip().lower()
+            if raw_typing not in ("true", "false", "1", "0"):
+                raise ValueError("Invalid ambient_typing_on_tools")
+            params_dict["ambient_typing_on_tools"] = "true" if raw_typing in ("true", "1") else "false"
         if "context_compression_trigger_tokens" in body:
             try:
                 raw_val = int(body["context_compression_trigger_tokens"])

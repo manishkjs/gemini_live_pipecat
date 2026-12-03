@@ -1,5 +1,13 @@
 import { createDiagnosticAccess, diagnosticHeaders } from "./session-diagnostics";
-import { buildConnectRequest, isAvatarActive, validateSocketUrl, type SessionSettings } from "./voice-session";
+import {
+  buildConnectRequest,
+  isAmbientMixerActive,
+  isAvatarActive,
+  normalizeAmbientVolume,
+  validateSocketUrl,
+  type AmbientSound,
+  type SessionSettings,
+} from "./voice-session";
 import { calculateTurnCost, type UsageTokenData } from "./pricing";
 import type { PipecatClientOptions, RTVIEventCallbacks, Tracks } from "@pipecat-ai/client-js";
 
@@ -56,12 +64,19 @@ export type SessionEvents = {
   onDisconnected: () => void;
 };
 
+export type AmbientLiveUpdate = {
+  readonly sound?: AmbientSound;
+  readonly volume?: number;
+  readonly typingOnTools?: boolean;
+};
+
 export type LiveSession = {
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
   setMic: (enabled: boolean) => void;
   isMicEnabled?: () => boolean;
   setSound: (enabled: boolean) => void;
+  updateAmbient?: (update: AmbientLiveUpdate) => void;
 };
 
 /**
@@ -155,11 +170,18 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
   ]);
   let stopped = false;
   let initialized = false;
+  let wsConnected = false;
   let soundEnabled = true;
   let levelTimer: ReturnType<typeof setInterval> | null = null;
   let speakingTimer: ReturnType<typeof setTimeout> | null = null;
+  let botSpeechStopTimer: ReturnType<typeof setTimeout> | null = null;
   let turnStarted = false;
   let avatarSpeechInTurn = false;
+  const ambientMixerActive = isAmbientMixerActive(settings);
+  let serverConfirmedAmbientMixer = false;
+  let pendingAmbientUpdate: AmbientLiveUpdate | null = null;
+  let botSpeakingFromServer = false;
+  const usesServerSpeakingEvents = () => ambientMixerActive && serverConfirmedAmbientMixer;
   let lastUserAt: number | null = null;
   let latestUserUtteranceId = 0;
   const ignoredUtteranceIds = new Set<number>();
@@ -268,7 +290,8 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         if (!this.streamingActive || !this.micEnabled || stopped) return;
         if (ev.data && ev.data.byteLength > 0) {
           this.userAudioCb?.(ev.data);
-          if (sources.size === 0 && !avatarSpeechInTurn) {
+          const botAudioActive = usesServerSpeakingEvents() ? botSpeakingFromServer : sources.size > 0;
+          if (!botAudioActive && !avatarSpeechInTurn) {
             const samples = new Int16Array(ev.data, 0, ev.data.byteLength >> 1);
             if (samples.length > 0) {
               let sumSq = 0;
@@ -364,23 +387,30 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       const startAt = nextAudioAt;
       source.start(startAt);
       nextAudioAt += buffer.duration;
-      scheduledEnvelopes.push({ start: startAt, end: nextAudioAt, rms: chunkRms });
-      events.onPhase("speaking");
-      if (startAt <= context.currentTime + 0.05) {
+      const serverSpeakingDriven = usesServerSpeakingEvents();
+      if (!serverSpeakingDriven || botSpeakingFromServer) {
+        scheduledEnvelopes.push({ start: startAt, end: nextAudioAt, rms: chunkRms });
+      }
+      if (!serverSpeakingDriven) {
+        events.onPhase("speaking");
+        if (startAt <= context.currentTime + 0.05) {
+          events.onLevel(soundEnabled ? Math.min(1, chunkRms * 6) : 0);
+        }
+        if (lastUserAt !== null) {
+          events.onLatency(performance.now() - lastUserAt);
+          lastUserAt = null;
+        }
+        if (speakingTimer) clearTimeout(speakingTimer);
+        speakingTimer = setTimeout(() => {
+          if (!stopped) {
+            scheduledEnvelopes.length = 0;
+            events.onPhase("listening");
+            events.onLevel(0);
+          }
+        }, Math.max(150, (nextAudioAt - context.currentTime) * 1000 + 100));
+      } else if (botSpeakingFromServer && startAt <= context.currentTime + 0.05) {
         events.onLevel(soundEnabled ? Math.min(1, chunkRms * 6) : 0);
       }
-      if (lastUserAt !== null) {
-        events.onLatency(performance.now() - lastUserAt);
-        lastUserAt = null;
-      }
-      if (speakingTimer) clearTimeout(speakingTimer);
-      speakingTimer = setTimeout(() => {
-        if (!stopped) {
-          scheduledEnvelopes.length = 0;
-          events.onPhase("listening");
-          events.onLevel(0);
-        }
-      }, Math.max(150, (nextAudioAt - context.currentTime) * 1000 + 100));
       return pcm;
     }
 
@@ -393,6 +423,11 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       scheduledEnvelopes.length = 0;
       nextAudioAt = 0;
       if (speakingTimer) clearTimeout(speakingTimer);
+      if (botSpeechStopTimer) {
+        clearTimeout(botSpeechStopTimer);
+        botSpeechStopTimer = null;
+      }
+      botSpeakingFromServer = false;
       events.onLevel(0);
     }
 
@@ -477,6 +512,10 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
     controller.abort();
     if (levelTimer) clearInterval(levelTimer);
     if (speakingTimer) clearTimeout(speakingTimer);
+    if (botSpeechStopTimer) {
+      clearTimeout(botSpeechStopTimer);
+      botSpeechStopTimer = null;
+    }
     await media.userStartedSpeaking();
     if (initialized) {
       try { transport.tracks().local?.audio?.stop(); } catch { /* Initialization may be incomplete. */ }
@@ -525,8 +564,74 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       session_id?: string;
       decision?: string;
       mode?: string;
+      speaking?: boolean;
+      sound?: string;
+      volume?: number;
+      typing_on_tools?: boolean;
+      typing_active?: boolean;
       payload?: { response_id?: string; event_id?: string; session_id?: string; type?: string; value?: number; elapsed_ms?: number; count?: number; usage?: any; tool?: any };
     };
+
+    if (data.type === "bot_speaking" && typeof data.speaking === "boolean") {
+      if (ambientMixerActive) {
+        serverConfirmedAmbientMixer = true;
+      }
+      if (usesServerSpeakingEvents() && !isAvatarActive(settings)) {
+        if (speakingTimer) {
+          clearTimeout(speakingTimer);
+          speakingTimer = null;
+        }
+        if (botSpeechStopTimer) {
+          clearTimeout(botSpeechStopTimer);
+          botSpeechStopTimer = null;
+        }
+        if (data.speaking) {
+          botSpeakingFromServer = true;
+          events.onPhase("speaking");
+          if (lastUserAt !== null) {
+            events.onLatency(performance.now() - lastUserAt);
+            lastUserAt = null;
+          }
+        } else {
+          const tailMs = context
+            ? Math.min(180, Math.max(0, (nextAudioAt - context.currentTime) * 1000))
+            : 0;
+          const finishSpeaking = () => {
+            if (stopped) return;
+            botSpeakingFromServer = false;
+            scheduledEnvelopes.length = 0;
+            events.onPhase("listening");
+            events.onLevel(0);
+          };
+          if (tailMs > 15) {
+            botSpeechStopTimer = setTimeout(() => {
+              botSpeechStopTimer = null;
+              finishSpeaking();
+            }, tailMs);
+          } else {
+            finishSpeaking();
+          }
+        }
+      }
+      return;
+    }
+
+    if (data.type === "ambient_state") {
+      if (ambientMixerActive && !serverConfirmedAmbientMixer) {
+        serverConfirmedAmbientMixer = true;
+        if (!botSpeakingFromServer && !isAvatarActive(settings)) {
+          if (speakingTimer) {
+            clearTimeout(speakingTimer);
+            speakingTimer = null;
+          }
+          scheduledEnvelopes.length = 0;
+          events.onPhase("listening");
+          events.onLevel(0);
+        }
+      }
+      events.onMetricUpdate?.("ambient_state", data);
+      return;
+    }
 
     if (data.type === "avatar_video" && typeof data.data === "string") {
       if (data.has_audio === true && !data.post_turn_decay && isAvatarActive(settings)) {
@@ -595,6 +700,11 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
           utteranceId: typeof data.utterance_id === "number" ? data.utterance_id : undefined,
         });
         if (!isAlreadyIgnored) {
+          if (botSpeechStopTimer) {
+            clearTimeout(botSpeechStopTimer);
+            botSpeechStopTimer = null;
+          }
+          botSpeakingFromServer = false;
           events.onPhase("thinking");
         }
       } else {
@@ -777,7 +887,7 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         while (scheduledEnvelopes.length > 0 && scheduledEnvelopes[0].end < nowSec) {
           scheduledEnvelopes.shift();
         }
-        if (sources.size === 0) return;
+        if (usesServerSpeakingEvents() ? !botSpeakingFromServer : sources.size === 0) return;
         if (!soundEnabled) {
           events.onLevel(0);
           return;
@@ -813,15 +923,34 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         throw new Error(`Failed to connect to voice stream: ${msg}`);
       }
       if (stopped) { await transport.disconnect(); return; }
+      wsConnected = true;
       transport.sendReadyMessage();
       transport.sendMessage(new RTVIMessage("start_trigger", {}));
+      if (pendingAmbientUpdate && ambientMixerActive) {
+        const queued = pendingAmbientUpdate;
+        pendingAmbientUpdate = null;
+        const payload: Record<string, unknown> = {};
+        if (queued.sound !== undefined) payload.sound = queued.sound;
+        if (queued.volume !== undefined) payload.volume = normalizeAmbientVolume(queued.volume);
+        if (queued.typingOnTools !== undefined) payload.typing_on_tools = Boolean(queued.typingOnTools);
+        if (Object.keys(payload).length > 0) {
+          try {
+            transport.sendMessage(
+              new RTVIMessage("client-message", { t: "ambient_update", d: payload }),
+            );
+          } catch {
+            // Ignore if transport is tearing down.
+          }
+        }
+      }
     },
     disconnect,
     setMic(enabled) {
       if (!stopped) {
         media.enableMic(enabled);
         transport.enableMic?.(enabled);
-        if (!enabled && sources.size === 0) {
+        const botAudioActive = usesServerSpeakingEvents() ? botSpeakingFromServer : sources.size > 0;
+        if (!enabled && !botAudioActive) {
           events.onLevel(0);
         }
       }
@@ -839,6 +968,25 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       }
       if (enabled && context && context.state === "suspended") {
         void context.resume().catch(() => {});
+      }
+    },
+    updateAmbient(update) {
+      if (stopped || !ambientMixerActive) return;
+      if (!wsConnected) {
+        pendingAmbientUpdate = { ...(pendingAmbientUpdate ?? {}), ...update };
+        return;
+      }
+      const payload: Record<string, unknown> = {};
+      if (update.sound !== undefined) payload.sound = update.sound;
+      if (update.volume !== undefined) payload.volume = normalizeAmbientVolume(update.volume);
+      if (update.typingOnTools !== undefined) payload.typing_on_tools = Boolean(update.typingOnTools);
+      if (Object.keys(payload).length === 0) return;
+      try {
+        transport.sendMessage(
+          new RTVIMessage("client-message", { t: "ambient_update", d: payload }),
+        );
+      } catch {
+        // Ignore if transport is tearing down.
       }
     },
   };
