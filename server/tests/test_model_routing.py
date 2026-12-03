@@ -396,12 +396,22 @@ class TestVoiceGender(unittest.TestCase):
         self.assertIn("male AI assistant", compose_live_system_prompt(None, voice_profiles.voice_gender("Puck"), "en-US"))
 
     def test_live_clone_voices_get_self_reference_grammar(self):
-        from agent_live import LIVE_LANGUAGE_RULE, compose_live_system_prompt
+        from agent_live import (
+            DEFAULT_LIVE_CLONE_VOICE_STYLE,
+            LIVE_LANGUAGE_RULE,
+            compose_live_system_prompt,
+        )
 
         prompt = compose_live_system_prompt("Be terse.", "male", "hi-IN", voice="Gemini-Clone-Male")
         self.assertIn("सकता हूँ", prompt)
+        self.assertIn(DEFAULT_LIVE_CLONE_VOICE_STYLE, prompt)
         self.assertTrue(prompt.startswith("Be terse.\n\nVOICE GENDER:"), prompt)
         self.assertTrue(prompt.endswith(LIVE_LANGUAGE_RULE.format(language="hi-IN")), prompt)
+        custom = compose_live_system_prompt(
+            "Be terse.", "male", "hi-IN", voice="Gemini-Clone-Male", voice_style="Whisper softly"
+        )
+        self.assertIn("VOICE DELIVERY STYLE: Deliver your speech with this vocal style: Whisper softly.", custom)
+        self.assertNotIn(DEFAULT_LIVE_CLONE_VOICE_STYLE, custom)
         self.assertEqual(compose_live_system_prompt("Be terse.", "male", "hi-IN", voice="Puck"),
                          "Be terse.\n\n" + LIVE_LANGUAGE_RULE.format(language="hi-IN"),
                          "named voices are left to the persona")

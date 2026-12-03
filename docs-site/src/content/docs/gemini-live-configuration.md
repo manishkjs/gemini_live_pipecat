@@ -78,8 +78,32 @@ For a complete `setup` payload with production values, see [Getting started -> W
 - **Prebuilt voice (`voiceName`)**: Pass a prebuilt voice name in `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`. Names are **case-sensitive**; an invalid casing closes the connection with `1007` during setup. On 8 kHz telephony trunks (`mulaw`), higher-pitched female voices such as `Aoede` are more prone to dropping into a deeper chest register after nasal fillers or low-energy words; steadier voices such as `Kore` or `Despina` hold their timbre better across 8 kHz downsampling.
 - **How `speechConfig.languageCode` selects the studio voice sample**: On the server, the pair `(voiceName, speechConfig.languageCode)` selects a `~224 to 239`-token studio audio recording and places it in `ROLE_SYSTEM` ahead of your `systemInstruction`. Even though consumer documentation notes that native audio models can pick a language automatically, omitting `speechConfig.languageCode` on Vertex AI falls back to the `en-US` studio recording. Passing a bare language code without a region (`"en"`, `"hi"`) or a regional Indic code that has no dedicated prebuilt studio voice entry (`bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `or-IN`, `pa-IN`, `as-IN`, `ur-IN`) also falls back to `en-US`.
 - **Anchoring Indian and multilingual voices from Turn 1**: Set `speechConfig.languageCode` explicitly to `"en-IN"` (or `"hi-IN"`, `"mr-IN"`, `"ta-IN"`, `"te-IN"`). Setting `"en-IN"` loads the Indian-accented studio voice sample from the first word of Turn 1 while still allowing the model to switch fluidly into Hindi, Hinglish, or regional languages mid-call when the caller speaks them.
-- **Custom voice cloning (`replicatedVoiceConfig`)**: When a prebuilt voice does not match your regional accent target, pass `speechConfig.voiceConfig.replicatedVoiceConfig` with a 10 to 20 second clean 24 kHz mono 16-bit PCM (`audio/pcm;rate=24000`) reference clip recorded in the exact target accent and speaking pace. That reference clip replaces the prebuilt voice sample in `ROLE_SYSTEM`.
+- **Custom voice cloning (`replicatedVoiceConfig` / `voicekey_`)**: When a prebuilt voice does not match your regional accent or brand speaker target, record a 10 to 25 second clean 24 kHz mono 16-bit PCM (`audio/pcm;rate=24000`) reference clip in a quiet room by a single speaker **speaking in a lively, natural conversational tone** (avoid flat script reading — the model copies cadence as well as timbre). Pass `speechConfig.voiceConfig.replicatedVoiceConfig` on Vertex AI `gemini-3.8-live`, or pass a stateless `voicekey_...` (minted with `VoicesService.CreateVoice`, `store=False`) inside `speechConfig.voiceConfig.voice` on AI Studio `gemini-4-live`.
 - **Single-speaker**: Native audio output uses a single voice per session.
+
+### Expressive prompting for cloned voices
+
+Cloned voices often sound flat or robotic if the reference recording was read aloud from a script, and `enable_affective_dialog=True` is rejected (`1007`) on Gemini 4 Live and Gemini 3.8 Live. Pair a lively conversational reference clip with this four-part prompt block in `systemInstruction` whenever a cloned voice runs on Live without a custom style override:
+
+```text
+# Default Style
+By default, when asked to speak, focus on clear articulation, engaging intonation, positive energy, and a warm, approachable tone. Avoid any robotic or monotone qualities, and prioritize human-like prosody and pacing. In addition, speak as if you are improvising the response instead of reading from a script.
+Before you respond, identify the emotional expression apparent in the user input. Then predict an appropriate emotional style to respond with and speak in that style.
+Use the voice timbre from the voice prompt while ignoring any flat read-aloud cadence in it — adapt your pitch rises, warmth, tempo shifts, and natural micro-pauses to the live conversation.
+Align both your spoken text and the generated audio waveforms with all requested styles and prosody.
+```
+
+If your caller passes an explicit custom delivery style on a cloned voice, strip any square brackets (`[`, `]`) and append the style-decoupling line:
+
+```text
+VOICE DELIVERY STYLE: Deliver your speech with this vocal style: <cleaned_style>. Use the voice timbre from the voice prompt while ignoring any flat read-aloud cadence in it, and align both your spoken text and the generated audio waveforms with this style.
+```
+
+For **cascaded Gemini 3.8 TTS** (`gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts`) using a cloned `voicekey_...`, send a **session-constant** natural phone-call baseline via `SpeechMetadata(style=...)` on every turn (never varying style sentence-by-sentence, which causes multi-turn speaker drift):
+
+```text
+Warm, natural everyday human conversation on a phone call — close-mic, spontaneous, lively natural pitch inflection, subtle organic phrasing pauses, genuine human warmth, never flat or announcer-like.
+```
 
 ## Voice-activity detection (VAD)
 

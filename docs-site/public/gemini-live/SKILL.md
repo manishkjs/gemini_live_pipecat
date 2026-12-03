@@ -1,7 +1,7 @@
 ---
-name: gemini-live
+name: gemini-live-external
 description: >-
-  Production engineering guide for building, debugging, and optimizing real-time
+  Customer-safe and public GitHub documentation guide for building production
   voice-to-voice (V2V) AI agents with the Gemini Live API (Gemini 4 Live,
   Gemini 3.8 Live, and Gemini 3.8 Live Extended Thinking, plus migration notes
   for 2.5 and 3.1).
@@ -17,11 +17,14 @@ description: >-
   Web Audio AudioWorklet isolation and 5-layer noise/crosstalk isolation,
   onTurnComplete 300ms debounce, prompt engineering, greeting recovery, Silent
   Conductor UI navigation, framework trade-offs across integration options, and
-  multi-tier Voice QA. Use whenever building, debugging, reviewing, or optimizing
-  real-time voice or multimodal agents on the Gemini Live API.
+  multi-tier Voice QA. Use ONLY when authoring external customer-facing guides,
+  public GitHub documentation, or docs-site artifacts. For all internal workflows,
+  use gemini-live-internal.
 ---
 
 # Gemini Live API Production Engineering Reference (Complete 25-Section Handbook)
+
+> **Skill Routing Rule**: Use `gemini-live-external` **only** when generating external customer-facing documentation, public GitHub repository content, or `docs-site/` files. For all internal engineering, debugging, benchmarking, and analysis, always use **`gemini-live-internal`**.
 
 ---
 
@@ -114,9 +117,13 @@ When operating a modular cascaded pipeline alongside native Speech-to-Speech:
 ### C. Gemini 3.8 TTS Voice Consistency & Cloned Voices in a Cascade
 A cascaded pipeline synthesizes each text chunk as an independent Gemini 3.8 TTS request (`Audio input modality is not enabled for this model`, so prior audio cannot be passed as context). Speaker consistency depends on how many requests a reply is split into and how `speech_metadata.style`, vocal tags, and voice credentials are configured:
 * **Synthesize normal 1 to 3 sentence replies in a single call**: holding sentences until the reply finishes (with a safety cap around 80 spoken words so unusually long replies still stream before hitting ~380 to 500 token internal chunk boundaries) raises multi-turn speaker-verification cosine similarity from `0.65` (sentence-by-sentence) to `0.80+` and removes mid-reply splices. Flush held text at turn end and clear it immediately on barge-in.
-* **Use model-specific `speech_metadata.style` defaults (`3.8-flash-tts` vs. `3.8-flash-lite-tts`)**:
-  - **`gemini-3.8-flash-tts`**: omit `speech_metadata` completely by default and send a single plain-text `Part`. Across four multilingual Hinglish turns on a cloned voice, plain transcripts reach `0.81` mean pairwise speaker cosine.
-  - **`gemini-3.8-flash-lite-tts`**: without a style anchor, pitch variance across turns can widen (`16 to 37 Hz` median F0 spread). Passing a short, session-constant `SpeechMetadata(style="calm, conversational")` narrows turn-to-turn F0 spread down to `3 to 7 Hz` (`0.80` mean pairwise cosine). Never put accent, age, gender, character names, or long persona paragraphs in `style`.
+* **Use model-specific `speech_metadata.style` defaults (`3.8-flash-tts` vs. `3.8-flash-lite-tts` vs. cloned `voicekey_`)**:
+  - **`gemini-3.8-flash-tts` (prebuilt / Voice Library)**: omit `speech_metadata` completely by default and send a single plain-text `Part`. Across four multilingual Hinglish turns, plain transcripts hold stable speaker consistency (`0.81` mean pairwise speaker cosine).
+  - **`gemini-3.8-flash-lite-tts` (prebuilt / Voice Library)**: without a style anchor, pitch variance across turns can widen (`16 to 37 Hz` median F0 spread). Passing a short, session-constant `SpeechMetadata(style="calm, conversational")` narrows turn-to-turn F0 spread down to `3 to 7 Hz` (`0.80` mean pairwise cosine). Never put accent, age, gender, character names, or long persona paragraphs in `style`.
+  - **Cloned voices (`voicekey_...`) on both `3.8-flash-tts` and `3.8-flash-lite-tts`**: omitting `speech_metadata` lets cloned TTS mimic flat read-aloud cadence from the reference sample. Pass a **session-constant** natural phone-call baseline in `SpeechMetadata(style=...)` across every turn (folding any optional session style, pace, or pitch preference into a constant `" Delivery: ..."` suffix rather than varying style per sentence):
+    ```text
+    Warm, natural everyday human conversation on a phone call — close-mic, spontaneous, lively natural pitch inflection, subtle organic phrasing pauses, genuine human warmth, never flat or announcer-like.
+    ```
 * **Pace dialogue with punctuation rather than `<vocal tags>` when speaker stability matters**: inline non-speech tags (`<laugh>`, `<throat-clearing>`, `<sigh>`) condition the autoregressive audio decoder and can shift voice timbre for the remainder of the turn, English pause tags can occasionally be read aloud in code-switched speech, and `<long pause>` can truncate trailing audio early. Default to commas and `...` for cadence, sanitize stray `<short pause>` / `<long pause>` tags into `,` / `...` before synthesis, and treat expressive `<vocal tags>` as an explicit opt-in mode.
 * **Put the accent in the voice and prefer stateless `voicekey_` credentials for clones**:
   - For regional accents, select an Extended Voice Library speaker (`client.voices.list(language_code=["en-IN"])` returns `en-in-*` voices) or map US studio presets to gender-matched regional library voices rather than asking for an accent in `style`.
@@ -131,9 +138,23 @@ A cascaded pipeline synthesizes each text chunk as an independent Gemini 3.8 TTS
   - Even though native audio output models can switch spoken languages mid-call, in tests on Vertex AI (`gemini-3.8-live`) the pair `(voice_name, speech_config.language_code)` determines the Turn-1 accent baseline.
   - When `speech_config.language_code` is **omitted**, passed as a bare language tag without a region (`"en"`, `"hi"`), or set to a regional code without a dedicated studio voice preset (`bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `or-IN`, `pa-IN`, `as-IN`, `ur-IN`), Turn 1 defaults to an `"en-US"` accent on Vertex AI.
   - Setting `speech_config.language_code = "en-IN"` (or `"hi-IN"`, `"mr-IN"`, `"ta-IN"`, `"te-IN"`) anchors an Indian-accented voice from Turn 1 without blocking mid-call language switching into Hindi, Hinglish, or regional languages (avoid hard-coding `"always speak English only"` in `system_instruction` on multilingual agents).
-* **Custom Voice Cloning (`ReplicatedVoiceConfig`), Solo Reference Audio & Anti-Aliased `24 kHz` Resampling**:
-  - Pass `speech_config.voice_config.replicated_voice_config` with a 10 to 20s clean 24 kHz mono 16-bit PCM (`audio/pcm;rate=24000`) reference clip recorded in a quiet room by a single speaker. Trim any leading/trailing room chatter or secondary voices: even under one second of background speech in the reference clip conditions the cloned voice and causes mid-call pitch or speaker shifts.
+* **Custom Voice Cloning (`ReplicatedVoiceConfig` / `voicekey_`), Reference Audio Hygiene & Anti-Aliased `24 kHz` Resampling**:
+  - Record a 10 to 25s clean 24 kHz mono 16-bit PCM (`audio/pcm;rate=24000`) reference clip in a quiet room by a single speaker **speaking in a lively, natural conversational cadence** (not reading a script flatly). Both timbre and speaking rhythm are conditioned from the reference clip; flat read-aloud audio produces robotic output, and even under one second of background speech or secondary voices causes mid-call pitch or speaker shifts.
+  - Pass `speech_config.voice_config.replicated_voice_config` for raw WAV cloning on Vertex AI `gemini-3.8-live`, or pass a stateless `voicekey_...` via `SpeechConfig(voice_config=VoiceConfig(voice=voice_key))` on AI Studio `gemini-4-live`.
   - When capturing reference clips in the browser at `48 kHz` and downsampling to `24 kHz`, use an anti-aliased low-pass resampler (a Blackman-windowed sinc filter in JavaScript and `soxr.resample(..., quality="HQ")` on the server) rather than 2-point linear interpolation (`np.interp`), which folds `12 to 24 kHz` sibilance back into the speech band. Connect browser recording nodes to a muted `GainNode(0)` sink rather than directly to `AudioContext.destination` so live microphone audio never bleeds out of the speakers during capture.
+* **Expressive Cloning Prompt for Natural Live Speech (Style Decoupling & Manual Emotion Adaptation)**:
+  - Because `enable_affective_dialog=True` is rejected with close code `1007` on Gemini 4 Live and Gemini 3.8 Live, and cloned voices inherit flat prosody from read-aloud reference clips, append this four-part delivery block to `system_instruction` whenever a cloned voice runs on Live without an explicit custom style (never use square brackets `[...]`):
+    ```text
+    # Default Style
+    By default, when asked to speak, focus on clear articulation, engaging intonation, positive energy, and a warm, approachable tone. Avoid any robotic or monotone qualities, and prioritize human-like prosody and pacing. In addition, speak as if you are improvising the response instead of reading from a script.
+    Before you respond, identify the emotional expression apparent in the user input. Then predict an appropriate emotional style to respond with and speak in that style.
+    Use the voice timbre from the voice prompt while ignoring any flat read-aloud cadence in it — adapt your pitch rises, warmth, tempo shifts, and natural micro-pauses to the live conversation.
+    Align both your spoken text and the generated audio waveforms with all requested styles and prosody.
+    ```
+  - When the caller provides a custom vocal style on a cloned voice, strip `[` and `]` brackets and append the style-decoupling and waveform-alignment line:
+    ```text
+    VOICE DELIVERY STYLE: Deliver your speech with this vocal style: <cleaned_style>. Use the voice timbre from the voice prompt while ignoring any flat read-aloud cadence in it, and align both your spoken text and the generated audio waveforms with this style.
+    ```
 * **Server-Side Trailing Digital-Silence Watchdog**:
   - On cloned-voice Live sessions, the stream can occasionally finish audible speech and then emit prolonged `0x0000` PCM silence frames before `turn_complete` arrives, stalling turn-end events and downstream state transitions. Track consecutive near-zero PCM bytes (`peak <= 2` in 16-bit PCM) *after* audible speech in the active turn; if silent PCM exceeds `2.5s` without `turn_complete`, close the local turn once, drop subsequent silent tail frames, and deduplicate the delayed `turn_complete` when it arrives.
 

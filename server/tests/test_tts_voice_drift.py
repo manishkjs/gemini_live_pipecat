@@ -262,6 +262,48 @@ class TestNoPerPartStyleOn38(unittest.TestCase):
             os.environ.pop("GEMINI_38_TTS_STYLE", None)
             self.assertFalse(make_service(voice_id="Puck", model="gemini-3.8-flash-tts")._use_speech_style)
 
+    def test_38_clone_sends_constant_natural_baseline_on_flash_and_lite(self):
+        from agent import DEFAULT_CLONE_TTS_BASELINE_STYLE
+
+        for model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
+            svc = make_service(
+                voice_id="Gemini-Clone-Male",
+                model=model,
+                language_code="hi-IN",
+                voice_key="voicekey_TEST_CLONE",
+            )
+            cap = self._captured_contents(svc, "Namaste ji, sab badhiya chal raha hai na?")
+            parts = cap["contents"][0].parts
+            self.assertEqual(len(parts), 1)
+            self.assertEqual(parts[0].speech_metadata.style, DEFAULT_CLONE_TTS_BASELINE_STYLE)
+
+    def test_38_clone_folds_custom_session_style_and_respects_disable_env(self):
+        from agent import DEFAULT_CLONE_TTS_BASELINE_STYLE
+
+        svc = make_service(
+            voice_id="Gemini-Clone-Male",
+            model="gemini-3.8-flash-tts",
+            language_code="hi-IN",
+            voice_key="voicekey_TEST_CLONE",
+            tts_style="Cheerful",
+            tts_pace_label="Brisk",
+        )
+        cap = self._captured_contents(svc, "Chalo shaam ko milte hain.")
+        style = cap["contents"][0].parts[0].speech_metadata.style
+        self.assertTrue(style.startswith(DEFAULT_CLONE_TTS_BASELINE_STYLE))
+        self.assertIn("Cheerful", style)
+        self.assertIn("brisk pace", style)
+
+        with patch.dict(os.environ, {"GEMINI_38_CLONE_BASELINE_STYLE": "none"}):
+            svc_off = make_service(
+                voice_id="Gemini-Clone-Male",
+                model="gemini-3.8-flash-tts",
+                language_code="hi-IN",
+                voice_key="voicekey_TEST_CLONE",
+            )
+        cap_off = self._captured_contents(svc_off, "Namaste ji.")
+        self.assertIsNone(getattr(cap_off["contents"][0].parts[0], "speech_metadata", None))
+
 
 class TestLibraryVoices(unittest.TestCase):
     def test_library_ids_are_recognized(self):

@@ -11,6 +11,7 @@ import {
   isGeminiClonedVoice,
   reconcileVoiceForEngine,
   reconcileVoiceForPersona,
+  resolveLiveModelForVoiceSelection,
   supportsGeminiClone,
   newSessionId,
   transcriptText,
@@ -520,17 +521,30 @@ export function useVoiceSession() {
     const vd = getPersonaVoiceDesign(value);
     if (settings.personaId === "custom") customInstructions.current = settings.instructions;
     setShowInlineEditor(false);
-    setSettings((current) => ({
-      ...current,
-      personaId: value as PersonaId,
-      voice: reconcileVoiceForPersona(current.voice, value),
-      ttsStyle: vd.ttsStyle,
-      ttsPaceLabel: vd.ttsPaceLabel,
-      ttsAccent: vd.ttsAccent,
-      ttsPitch: vd.ttsPitch,
-      ttsVoicePrompt: vd.ttsVoicePrompt,
-      instructions: value === "custom" ? customInstructions.current : "",
-    }));
+    setSettings((current) => {
+      const personaVoice = reconcileVoiceForPersona(current.voice, value, current.personaId);
+      const nextDraft: SessionSettings = {
+        ...current,
+        personaId: value as PersonaId,
+        voice: personaVoice,
+      };
+      const resolvedVoice = reconcileVoiceForEngine(nextDraft, current.engine);
+      const resolvedModel =
+        current.engine === "live"
+          ? resolveLiveModelForVoiceSelection(current.model, resolvedVoice)
+          : current.model;
+      return {
+        ...nextDraft,
+        voice: resolvedVoice,
+        model: resolvedModel,
+        ttsStyle: vd.ttsStyle,
+        ttsPaceLabel: vd.ttsPaceLabel,
+        ttsAccent: vd.ttsAccent,
+        ttsPitch: vd.ttsPitch,
+        ttsVoicePrompt: vd.ttsVoicePrompt,
+        instructions: value === "custom" ? customInstructions.current : "",
+      };
+    });
     setCurrentPhase(initialPersonaPhase(value));
     setVisitedPhases([initialPersonaPhase(value)].filter(Boolean));
     setPhaseDirective(null);
@@ -541,11 +555,19 @@ export function useVoiceSession() {
   const chooseEngine = (value: string) => {
     if (active) return;
     const nextEngine = value as Engine;
-    setSettings((current) => ({
-      ...current,
-      engine: nextEngine,
-      voice: reconcileVoiceForEngine(current, nextEngine),
-    }));
+    setSettings((current) => {
+      const nextVoice = reconcileVoiceForEngine(current, nextEngine);
+      const nextModel =
+        nextEngine === "live"
+          ? resolveLiveModelForVoiceSelection(current.model, nextVoice)
+          : current.model;
+      return {
+        ...current,
+        engine: nextEngine,
+        voice: nextVoice,
+        model: nextModel,
+      };
+    });
     resetConversation();
   };
 

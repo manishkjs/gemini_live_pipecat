@@ -172,7 +172,7 @@ export function formatSessionCents(input: SessionCostSummaryInput): string {
 /** Shortens verbose voice identifiers for compact badges and portrait captions. */
 export function formatVoiceShortLabel(voice: string): string {
   if (!voice) return "Default";
-  if (isGeminiClonedVoice(voice)) return "Manish · 3.8 Clone";
+  if (isGeminiClonedVoice(voice)) return "Manish · Gemini Clone";
   if (isLiveCustomVoice(voice)) return "Custom 24 kHz Clone";
   if (voice === "Custom-Male") return "Chirp3 Clone (M)";
   if (voice === "Custom-Female") return "Chirp3 Clone (F)";
