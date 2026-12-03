@@ -119,6 +119,29 @@ When a phase requires asking a question and calling a tool, spell out the exact 
 #### D. Single source of truth (no duplicate instructions)
 If a phase directive or follow-up question is delivered dynamically (in the current card or a tool response), **remove that instruction from the base rules**. Keeping the same instruction in both places causes the model to deliver the prompt twice.
 
+#### E. Expressive cloning prompt (decoupling timbre from flat reference cadence)
+When using a cloned voice (`voicekey_...` on AI Studio `gemini-4-live` or `replicatedVoiceConfig` on Vertex AI `gemini-3.8-live`), the model conditions on both the speaker's timbre **and** the cadence of the reference recording. If the clip sounds like someone reading a script, the live voice sounds flat unless you explicitly decouple timbre from cadence and replace `enable_affective_dialog` (rejected with `1007` on 3.8 and 4 Live) with prompt-driven emotion adaptation. Append this block to `systemInstruction` when no custom delivery style is set:
+
+```text
+# Default Style
+By default, when asked to speak, focus on clear articulation, engaging intonation, positive energy, and a warm, approachable tone. Avoid any robotic or monotone qualities, and prioritize human-like prosody and pacing. In addition, speak as if you are improvising the response instead of reading from a script.
+Before you respond, identify the emotional expression apparent in the user input. Then predict an appropriate emotional style to respond with and speak in that style.
+Use the voice timbre from the voice prompt while ignoring any flat read-aloud cadence in it — adapt your pitch rises, warmth, tempo shifts, and natural micro-pauses to the live conversation.
+Align both your spoken text and the generated audio waveforms with all requested styles and prosody.
+```
+
+When a custom delivery style is provided for a cloned voice, strip square brackets and append:
+
+```text
+VOICE DELIVERY STYLE: Deliver your speech with this vocal style: <cleaned_style>. Use the voice timbre from the voice prompt while ignoring any flat read-aloud cadence in it, and align both your spoken text and the generated audio waveforms with this style.
+```
+
+For **cascaded Gemini 3.8 TTS** clones (`voicekey_...` on `gemini-3.8-flash-tts` or `gemini-3.8-flash-lite-tts`), keep prosody lively without cross-turn drift by passing a **session-constant** `SpeechMetadata(style=...)` on every turn:
+
+```text
+Warm, natural everyday human conversation on a phone call — close-mic, spontaneous, lively natural pitch inflection, subtle organic phrasing pauses, genuine human warmth, never flat or announcer-like.
+```
+
 ---
 
 ## 3. Acoustic traps that break native audio sessions

@@ -44,7 +44,7 @@ AMBIENT_TRACK_KEYS: tuple[str, ...] = ("callcenter", "office", "cafe")
 TYPING_SOUND_KEY: str = "typing"
 
 DEFAULT_AMBIENT_SOUND: str = "off"
-DEFAULT_AMBIENT_VOLUME: float = 0.12
+DEFAULT_AMBIENT_VOLUME: float = 0.10
 MAX_AMBIENT_VOLUME: float = 0.50
 
 SPEECH_RMS_THRESHOLD: float = 0.015

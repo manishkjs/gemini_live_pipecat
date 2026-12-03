@@ -81,8 +81,59 @@ test('Live Avatar is Live-only: Cascade never carries avatar state even if the s
 });
 
 test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cascade 3.8 TTS; Custom-Live-Voice sends custom_voice_audio in body only', async () => {
-  const { isGeminiClonedVoice, isLiveCustomVoice, supportsGeminiClone, isClonedVoice, reconcileVoiceForEngine } = await import('../src/lib/voice-session.ts');
+  const {
+    isGeminiClonedVoice,
+    isLiveCustomVoice,
+    supportsGeminiClone,
+    isClonedVoice,
+    reconcileVoiceForEngine,
+    reconcileVoiceForLiveModel,
+    resolveLiveModelForVoiceSelection,
+  } = await import('../src/lib/voice-session.ts');
   assert.equal(isGeminiClonedVoice('Gemini-Clone-Male'), true);
+  assert.equal(
+    resolveLiveModelForVoiceSelection('gemini-4-live', 'Gemini-Clone-Male'),
+    'gemini-4-live',
+    'Selecting Gemini-Clone-Male while on gemini-4-live must keep gemini-4-live',
+  );
+  assert.equal(
+    resolveLiveModelForVoiceSelection('gemini-3.8-live', 'Gemini-Clone-Male'),
+    'gemini-3.8-live',
+  );
+  assert.equal(
+    resolveLiveModelForVoiceSelection('gemini-3.1-flash-live-preview', 'Gemini-Clone-Male'),
+    'gemini-3.8-live',
+    'Selecting Gemini-Clone-Male from an older Live model switches to gemini-3.8-live',
+  );
+  assert.equal(
+    resolveLiveModelForVoiceSelection('gemini-4-live', 'Custom-Live-Voice'),
+    'gemini-3.8-live',
+    'Selecting Custom-Live-Voice (raw WAV upload) switches to gemini-3.8-live',
+  );
+  assert.equal(
+    resolveLiveModelForVoiceSelection('gemini-4-live', 'Arlo'),
+    'gemini-4-live',
+  );
+
+  // Switching Live models away from gemini-4-live / Vertex gemini-3.8-live reconciles clone voice
+  // to Puck so the wire request honors the user-selected model with zero UI/wire mismatch.
+  assert.equal(reconcileVoiceForLiveModel('gemini-4-live', 'Gemini-Clone-Male'), 'Gemini-Clone-Male');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.8-live', 'Gemini-Clone-Male'), 'Gemini-Clone-Male');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.8-live-aistudio', 'Gemini-Clone-Male'), 'Puck');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.1-flash-live-preview', 'Gemini-Clone-Male'), 'Puck');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.8-live-extended-thinking', 'Gemini-Clone-Male'), 'Puck');
+  assert.equal(reconcileVoiceForLiveModel('gemini-4-live', 'Custom-Live-Voice'), 'Puck');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.8-live', 'Custom-Live-Voice'), 'Custom-Live-Voice');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.8-live', 'Arlo'), 'Aoede');
+  const aistudioAfterSwitch = buildConnectRequest({
+    ...settings,
+    engine: 'live',
+    personaId: 'car-negotiator',
+    model: 'gemini-3.8-live-aistudio',
+    voice: reconcileVoiceForLiveModel('gemini-3.8-live-aistudio', 'Gemini-Clone-Male'),
+  });
+  assert.equal(aistudioAfterSwitch.url.searchParams.get('model'), 'gemini-3.8-live-aistudio');
+  assert.equal(aistudioAfterSwitch.url.searchParams.get('voice'), 'Puck');
   assert.equal(isLiveCustomVoice('Custom-Live-Voice'), true);
   assert.equal(isClonedVoice('Gemini-Clone-Male'), false, 'must not be treated as a Chirp clone (which forces google-tts)');
   assert.equal(isClonedVoice('Custom-Live-Voice'), false);
@@ -325,7 +376,8 @@ test('every prepared persona defines an appropriate default voice', () => {
   for (const persona of PERSONAS) {
     assert.ok(typeof persona.defaultVoice === 'string' && persona.defaultVoice.length > 0);
   }
-  assert.equal(PERSONAS.find(p => p.id === 'storyteller').defaultVoice, 'Puck');
+  assert.equal(PERSONAS.find(p => p.id === 'storyteller').defaultVoice, 'Gemini-Clone-Male');
+  assert.equal(PERSONAS.find(p => p.id === 'car-negotiator').defaultVoice, 'Gemini-Clone-Male');
   assert.equal(PERSONAS.find(p => p.id === 'debt-collector').defaultVoice, 'Aoede');
 });
 
@@ -439,12 +491,34 @@ test('every built-in persona has a tailored Voice Design entry and Abhay uses Ex
   assert.equal(abhay.ttsAccent, 'Indian');
   assert.match(abhay.ttsVoicePrompt, /dealer/i);
 
-  // Switching personas preserves cloned or Chirp voices, while stock Gemini voices follow persona defaults
+  // Switching personas preserves explicit clone/Chirp overrides, follows persona defaults
+  // for stock voices, and restores a female persona's default when leaving a male persona's default clone.
   assert.equal(reconcileVoiceForPersona('Gemini-Clone-Male', 'car-negotiator'), 'Gemini-Clone-Male');
   assert.equal(reconcileVoiceForPersona('Custom-Male', 'storyteller'), 'Custom-Male');
   assert.equal(reconcileVoiceForPersona('hi-IN-Chirp3-HD-Sulafat', 'car-negotiator'), 'hi-IN-Chirp3-HD-Sulafat');
-  assert.equal(reconcileVoiceForPersona('Puck', 'car-negotiator'), 'Fenrir');
-  assert.equal(reconcileVoiceForPersona('Fenrir', 'storyteller'), 'Puck');
+  assert.equal(reconcileVoiceForPersona('Puck', 'car-negotiator'), 'Gemini-Clone-Male');
+  assert.equal(reconcileVoiceForPersona('Fenrir', 'storyteller'), 'Gemini-Clone-Male');
+  assert.equal(
+    reconcileVoiceForPersona('Gemini-Clone-Male', 'travel-concierge', 'car-negotiator'),
+    'Sulafat',
+    'Leaving a male persona whose default is Gemini-Clone-Male restores the female persona default',
+  );
+  assert.equal(
+    reconcileVoiceForPersona('Gemini-Clone-Male', 'travel-concierge', 'debt-collector'),
+    'Gemini-Clone-Male',
+    'Explicit Gemini-Clone-Male override chosen on a female persona stays active across persona switches',
+  );
+
+  // Male persona default clone falls back safely to Puck on legacy non-3.8 Cascade TTS models
+  const { reconcileVoiceForEngine } = await import('../src/lib/voice-session.ts');
+  assert.equal(
+    reconcileVoiceForEngine({ personaId: 'car-negotiator', voice: 'Gemini-Clone-Male', ttsModel: 'gemini-3.1-flash-tts-preview' }, 'cascade'),
+    'Puck',
+  );
+  assert.equal(
+    reconcileVoiceForEngine({ personaId: 'storyteller', voice: 'Custom-Male', ttsModel: 'gemini-2.5-flash-preview-tts' }, 'cascade'),
+    'Puck',
+  );
 });
 
 test('visit counter targets /api/visits on configured backend and uses studio-appropriate label', async () => {
@@ -458,8 +532,13 @@ test('visit counter targets /api/visits on configured backend and uses studio-ap
   assert.equal(CASCADE_TTS_MODELS[1][0], 'gemini-3.8-flash-lite-tts');
 });
 
-test('ambient sound mixer settings omit query params when off and serialize cleanly when active', async () => {
-  const { isAmbientMixerActive, normalizeAmbientVolume } = await import('../src/lib/voice-session.ts');
+test('ambient sound mixer settings default to office at 10% with tool typing and omit params when off', async () => {
+  const { DEFAULT_AMBIENT_VOLUME, isAmbientMixerActive, normalizeAmbientVolume } = await import('../src/lib/voice-session.ts');
+
+  assert.equal(DEFAULT_AMBIENT_VOLUME, 0.10);
+  assert.equal(DEFAULT_SETTINGS.ambientSound, 'office');
+  assert.equal(DEFAULT_SETTINGS.ambientVolume, 0.10);
+  assert.equal(DEFAULT_SETTINGS.ambientTypingOnTools, true);
 
   assert.equal(isAmbientMixerActive({ ambientSound: 'off', ambientTypingOnTools: false }), false);
   assert.equal(isAmbientMixerActive({ ambientSound: 'callcenter', ambientTypingOnTools: false }), true);
@@ -468,6 +547,15 @@ test('ambient sound mixer settings omit query params when off and serialize clea
   assert.equal(normalizeAmbientVolume(-0.1), 0);
 
   for (const engine of ['live', 'cascade']) {
+    const defaultReq = buildConnectRequest({
+      ...DEFAULT_SETTINGS,
+      backendUrl: 'https://voice.example.com',
+      engine,
+    });
+    assert.equal(defaultReq.url.searchParams.get('ambient_sound'), 'office');
+    assert.equal(defaultReq.url.searchParams.get('ambient_volume'), '0.10');
+    assert.equal(defaultReq.url.searchParams.get('ambient_typing_on_tools'), 'true');
+
     const offReq = buildConnectRequest({
       ...DEFAULT_SETTINGS,
       backendUrl: 'https://voice.example.com',

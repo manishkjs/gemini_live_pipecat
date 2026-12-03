@@ -382,7 +382,7 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         sources.delete(source);
         source.disconnect();
       };
-      const minStart = context.currentTime + (sources.size === 1 && nextAudioAt <= context.currentTime ? 0.015 : 0);
+      const minStart = context.currentTime + (sources.size === 1 && nextAudioAt <= context.currentTime ? 0.045 : 0);
       nextAudioAt = Math.max(minStart, nextAudioAt);
       const startAt = nextAudioAt;
       source.start(startAt);

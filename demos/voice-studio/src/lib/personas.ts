@@ -83,7 +83,7 @@ export const PERSONAS: Persona[] = [
   {
     id: "storyteller", name: "Storyteller", agentName: "Kabir", color: "#d2b2fa",
     portrait: "/personas/kabir.webp",
-    defaultVoice: "Puck",
+    defaultVoice: "Gemini-Clone-Male",
     description: "Spine-chilling horror and ghost stories told with terrifying emotions.",
     userRole: "You’re listening in the dark... if you dare.",
     opening: "Kabir, mujhe ek aisi darawani kahani sunao jisse rooh kaanp jaye.",
@@ -108,7 +108,7 @@ export const PERSONAS: Persona[] = [
     agentName: "Abhay",
     color: "#f97316",
     portrait: "/personas/abhay.webp",
-    defaultVoice: "Fenrir",
+    defaultVoice: "Gemini-Clone-Male",
     description: "Haggle with Abhay for a flagship AeroNxt EV. Asking ₹20 lakh, hidden hard floor ₹14.5 lakh. He will NEVER lose.",
     userRole: "You’re negotiating to buy a mint AeroNxt EV (flagship trim) listed at ₹20 lakh.",
     opening: "Abhay bhai, 20 lakh bahut zyada hai is AeroNxt ke liye. Best price kya doge?",
