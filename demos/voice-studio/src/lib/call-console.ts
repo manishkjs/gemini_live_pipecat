@@ -133,7 +133,7 @@ const STAGE_DETAIL_BY_PERSONA: Readonly<Record<PersonaId, readonly string[]>> = 
   ],
   custom: [
     "Write or paste your custom system instructions in the prompt tab",
-    "Pick Gemini 3.8 Live or Cascade STT and TTS in Settings",
+    "Pick Gemini Live or Cascade STT and TTS in Settings",
     "Start the call to test barge-in, latency, and token cost live",
   ],
 };

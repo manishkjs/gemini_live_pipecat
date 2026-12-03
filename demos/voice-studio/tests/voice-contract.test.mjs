@@ -106,8 +106,24 @@ test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cas
     voice: 'Gemini-Clone-Male',
   });
   assert.equal(liveCloneUrl.searchParams.get('voice'), 'Gemini-Clone-Male');
-  assert.equal(liveCloneUrl.searchParams.get('model'), 'gemini-3.8-live', 'Live voice clone forces gemini-3.8-live');
+  assert.equal(liveCloneUrl.searchParams.get('model'), 'gemini-3.8-live', 'Live voice clone forces gemini-3.8-live on legacy Live models');
   assert.equal(liveCloneBody.custom_voice_audio, undefined);
+
+  // Gemini-Clone-Male stays natively on AI Studio gemini-4-live (via stateless voicekey in VoiceConfig.voice)
+  const { url: g4CloneUrl, body: g4CloneBody } = buildConnectRequest({
+    ...settings,
+    engine: 'live',
+    model: 'gemini-4-live',
+    voice: 'Gemini-Clone-Male',
+    thinkingLevel: 'medium',
+    proactiveAudio: true,
+    voiceStyle: 'Warm, calm conversational delivery',
+  });
+  assert.equal(g4CloneUrl.searchParams.get('model'), 'gemini-4-live');
+  assert.equal(g4CloneUrl.searchParams.get('voice'), 'Gemini-Clone-Male');
+  assert.equal(g4CloneUrl.searchParams.get('thinking_level'), 'medium');
+  assert.equal(g4CloneUrl.searchParams.get('proactive_audio'), 'true');
+  assert.equal(g4CloneBody.custom_voice_audio, undefined);
 
   // Custom-Live-Voice requires customVoiceAudio in Live mode and never leaks audio into the URL
   assert.throws(() => buildConnectRequest({ ...settings, engine: 'live', voice: 'Custom-Live-Voice', customVoiceAudio: '' }), /Record a 10/);

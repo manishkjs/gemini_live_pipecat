@@ -569,7 +569,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
               onClick={() => handleEngineSwitch("live")}
               onKeyDown={handleModeTabKeyDown}
             >
-              Gemini 3.8 Live
+              Gemini Live
             </button>
             <button
               type="button"
@@ -741,6 +741,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                               !val.startsWith("Custom"),
                           );
                           const hasSelected =
+                            GEMINI_CLONE_VOICES.some(([id]) => id === settings.voice) ||
                             filteredDaikon.some((v) => v.id === settings.voice) ||
                             filteredLibrary.some((v) => v.id === settings.voice) ||
                             GEMINI_38_LIBRARY_VOICES.some(([id]) => id === settings.voice) ||
@@ -750,6 +751,13 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                               {!hasSelected && settings.voice && (
                                 <option value={settings.voice}>{settings.voice} (Current)</option>
                               )}
+                              <optgroup label="Cloned Voices (AI Studio Voice Key)">
+                                {GEMINI_CLONE_VOICES.map(([val, lbl]) => (
+                                  <option key={val} value={val}>
+                                    {lbl}
+                                  </option>
+                                ))}
+                              </optgroup>
                               <optgroup label={`Gemini 4 Daikon Voices (${filteredDaikon.length})`}>
                                 {filteredDaikon.map((v) => (
                                   <option key={v.id} value={v.id}>
@@ -837,11 +845,13 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       <div className="cfg-subcard-head">
                         <span className="cfg-subcard-title">Gemini 4 Live Voice &amp; Style</span>
                         <span className="mono-pill">
-                          {activeDaikon
-                            ? `${activeDaikon.gender} · ${activeDaikon.accent} · ${activeDaikon.pitch}`
-                            : activeLib
-                              ? `${activeLib.language_code} · ${activeLib.context || activeLib.accent}`
-                              : "AI Studio Voice Library"}
+                          {isGeminiClonedVoice(settings.voice)
+                            ? "Male · Cloned Voice (voicekey)"
+                            : activeDaikon
+                              ? `${activeDaikon.gender} · ${activeDaikon.accent} · ${activeDaikon.pitch}`
+                              : activeLib
+                                ? `${activeLib.language_code} · ${activeLib.context || activeLib.accent}`
+                                : "AI Studio Voice Library"}
                         </span>
                       </div>
                       {(activeDaikon || activeLib?.description) && (
@@ -915,12 +925,18 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   <div className="cfg-subcard">
                     <div className="cfg-subcard-head">
                       <span className="cfg-subcard-title">
-                        Manish · Gemini 3.8 Live Voice Clone (24 kHz 16-bit mono WAV)
+                        {isGemini4Live
+                          ? "Manish · Gemini 4 Live Voice Clone (AI Studio voicekey)"
+                          : "Manish · Gemini 3.8 Live Voice Clone (24 kHz 16-bit mono WAV)"}
                       </span>
-                      <span className="mono-pill">ReplicatedVoiceConfig</span>
+                      <span className="mono-pill">
+                        {isGemini4Live ? "VoiceConfig.voice" : "ReplicatedVoiceConfig"}
+                      </span>
                     </div>
                     <p className="cfg-help">
-                      Uses the pre-bundled 24 kHz 16-bit mono reference WAV natively on google/gemini-3.8-live.
+                      {isGemini4Live
+                        ? "Uses the server-managed stateless voicekey natively on AI Studio models/gemini-4-live (supports Talker-Only, optional Thinking, delivery styles, and Proactive Audio)."
+                        : "Uses the pre-bundled 24 kHz 16-bit mono reference WAV natively on google/gemini-3.8-live."}
                     </p>
                   </div>
                 )}

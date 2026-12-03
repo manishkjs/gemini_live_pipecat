@@ -1,7 +1,7 @@
 ---
-name: gemini-live-external
+name: gemini-live
 description: >-
-  Customer-safe and public GitHub documentation guide for building production
+  Production engineering guide for building, debugging, and optimizing real-time
   voice-to-voice (V2V) AI agents with the Gemini Live API (Gemini 4 Live,
   Gemini 3.8 Live, and Gemini 3.8 Live Extended Thinking, plus migration notes
   for 2.5 and 3.1).
@@ -17,14 +17,11 @@ description: >-
   Web Audio AudioWorklet isolation and 5-layer noise/crosstalk isolation,
   onTurnComplete 300ms debounce, prompt engineering, greeting recovery, Silent
   Conductor UI navigation, framework trade-offs across integration options, and
-  multi-tier Voice QA. Use ONLY when authoring external customer-facing guides,
-  public GitHub documentation, or docs-site artifacts. For all internal workflows,
-  use gemini-live-internal.
+  multi-tier Voice QA. Use whenever building, debugging, reviewing, or optimizing
+  real-time voice or multimodal agents on the Gemini Live API.
 ---
 
 # Gemini Live API Production Engineering Reference (Complete 25-Section Handbook)
-
-> **Skill Routing Rule**: Use `gemini-live-external` **only** when generating external customer-facing documentation, public GitHub repository content, or `docs-site/` files. For all internal engineering, debugging, benchmarking, and analysis, always use **`gemini-live-internal`**.
 
 ---
 
@@ -62,8 +59,9 @@ When building on **Gemini 4 Live** or **Gemini 3.8 Live** (or migrating from ret
    - **Legacy Models**: `gemini-live-2.5-flash-native-audio` used `ThinkingConfig(thinking_budget=0)`; retiring `gemini-3.1-flash-live-preview` required `ThinkingConfig(thinking_level="minimal")`.
 5. **Tracking `interaction_status` on Thinker-Talker Sessions (`gemini-4-live` `low`/`medium`/`high` & `gemini-3.8-live-extended-thinking`)**:
    - On Thinker-Talker sessions, `turn_complete=True` marks the end of a spoken utterance (such as a conversational filler), **not** necessarily the end of background reasoning or asynchronous tool execution. Inspect `message.server_content.interaction_status` (`types.InteractionStatus.IN_PROGRESS` vs. `types.InteractionStatus.IDLE`; wire field `serverContent.interactionStatus`): treat the model turn as fully settled only when `sc.interaction_status == types.InteractionStatus.IDLE`.
-6. **Extended Voice Library & Vocal Delivery Style (`gemini-4-live`)**:
+6. **Extended Voice Library, Voice Cloning (`voicekey_`) & Vocal Delivery Style (`gemini-4-live`)**:
    - `gemini-4-live` supports **40 new preset voices** (`Fola`, `Arlo`, `Cleo`, `Zuri`, etc., organized by context such as Call Center, Concierge, Podcast, Storyteller, Tutor, Professional), the **30 classic Gemini voices** (`Aoede`, `Puck`, `Kore`, `Charon`, `Fenrir`, ...), and regional **Extended Voice Library** IDs returned by `client.voices.list(language_code=[...])` (such as `en-in-concierge-2` or `hi-in-advisor-1`), all passed directly via `PrebuiltVoiceConfig(voice_name=...)`.
+   - **AI Studio Voice Cloning on `gemini-4-live`**: Pass a stateless **`voicekey_...`** (minted via `VoicesService.CreateVoice` with `store=False`) in `SpeechConfig(voice_config=VoiceConfig(voice=voice_key), language_code=...)`. This works natively across both Talker-Only and Thinker-Talker (`low`/`medium`/`high`) with `Proactive Audio` on eligible paid tiers (when `generation_config` is already populated on `LiveConnectConfig`, set only `generation_config.speech_config` and clear top-level `speech_config = None` so `setup.generation_config` never serializes duplicate `speechConfig` in the protobuf `oneof`). Do **not** send raw WAV `replicatedVoiceConfig` bytes to AI Studio `gemini-4-live` (AI Studio ignores raw WAV `replicatedVoiceConfig` and falls back to the default voice; raw WAV `ReplicatedVoiceConfig` is for Vertex AI `gemini-3.8-live`).
    - Guide vocal delivery style (Friendly, Podcast, Narration, Whisper, Empathetic, Newscaster, or custom natural-language cues) via plain unbracketed sentences in `system_instruction` (never use square brackets `[...]` in Live prompts). Earlier Live models (`3.8` / `2.5`) do not accept Extended Voice Library or new preset voice IDs and should fall back to classic voices.
 7. **S2ST Interpreter Mode vs. Conversational Agent Mode**:
    - Do not combine `TranslationConfig` (continuous speech-to-speech simultaneous interpretation) with conversational system instructions or function calling. Keep unidirectional S2ST interpreter pipelines and interactive bidirectional voice agents strictly separate.

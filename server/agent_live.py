@@ -1584,6 +1584,24 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             self._apply_avatar(config)
 
     def _apply_custom_voice(self, config, lang_code):
+        voice_key = getattr(self, "_replicated_voice_key", None)
+        if voice_key:
+            speech = SpeechConfig(
+                voice_config=VoiceConfig(voice=voice_key),
+                language_code=lang_code,
+            )
+            if getattr(config, "generation_config", None) is not None:
+                config.generation_config.speech_config = speech
+                config.speech_config = None
+            else:
+                config.speech_config = speech
+            logger.info(
+                "🎙️ [Live Voice Clone] Configured AI Studio VoiceConfig(voice=<voicekey>, len={}) "
+                "with fallback '{}'",
+                len(voice_key),
+                self._fallback_voice(),
+            )
+            return
         sample = getattr(self, "_replicated_voice_sample", None)
         if not sample:
             return  # Pipecat's config already speaks with the prebuilt voice.
@@ -1641,7 +1659,10 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         rejected = classify_custom_media_rejection(
             error,
             avatar=bool(getattr(self, "_avatar_custom_image", None)),
-            voice=bool(getattr(self, "_replicated_voice_sample", None)),
+            voice=bool(
+                getattr(self, "_replicated_voice_sample", None)
+                or getattr(self, "_replicated_voice_key", None)
+            ),
         )
         detail = _rejection_detail(error)
         not_allowlisted = "not allowlisted" in detail.lower()
@@ -1653,9 +1674,14 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 code,
             )
         if "voice" in rejected:
+            used_voice_key = bool(getattr(self, "_replicated_voice_key", None))
             self._fall_back_voice(
-                "This Google Cloud project is not allowlisted for custom Live voices" if not_allowlisted
-                else f"Vertex AI rejected the voice sample ({detail})",
+                "This project is not allowlisted for cloned Live voices" if not_allowlisted
+                else (
+                    f"AI Studio rejected the cloned voice key ({detail})"
+                    if used_voice_key
+                    else f"Vertex AI rejected the voice sample ({detail})"
+                ),
                 code,
             )
         return rejected
@@ -1678,8 +1704,9 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
     def _fall_back_voice(self, cause: str, code: str):
         name = self._fallback_voice()
-        logger.warning(f"🎙️ [Live Voice Clone] {cause}; using the prebuilt voice '{name}'")
+        logger.warning("🎙️ [Live Voice Clone] {}; using the prebuilt voice '{}'", cause, name)
         self._replicated_voice_sample = None
+        self._replicated_voice_key = None
         self._voice_fallback_notice = {
             "fallback_voice": name,
             "reason": f"{cause}, so the prebuilt voice {name} is speaking instead.",
@@ -2724,13 +2751,42 @@ async def run_agent_live(
 
     tools_schema = ToolsSchema(standard_tools=standard_tools)
 
+    is_ai_studio, clean_model = resolve_live_model_gateway(model)
     resolved_avatar_name = resolve_prebuilt_avatar_name(avatar_name, persona_id, voice, gender)
     is_custom_voice = voice_profiles.is_custom_clone_voice(voice)
-    replicated_voice_bytes, voice_clone_requested = load_live_voice_sample(voice, custom_voice_audio)
-    # Only a real sample takes the clone path; a clone with no sample runs as plain Live and says so.
-    is_live_voice_clone = bool(replicated_voice_bytes)
-    # When Live Avatar or Gemini 3.8 Live Voice Cloning (ReplicatedVoiceConfig) is enabled,
-    # Gemini 3.8 Live synthesizes audio natively on Vertex AI (`google/gemini-3.8-live`),
+    replicated_voice_key: Optional[str] = None
+    replicated_voice_bytes: Optional[bytes] = None
+    voice_clone_requested = False
+
+    # AI Studio `gemini-4-live` supports stateless `voicekey_...` replication natively in
+    # `SpeechConfig(voice_config=VoiceConfig(voice=<voicekey>))` (both Talker-Only and
+    # Thinker-Talker), whereas raw WAV `ReplicatedVoiceConfig` is Vertex AI `gemini-3.8-live` only.
+    use_ai_studio_voice_key = (
+        is_ai_studio
+        and clean_model == "gemini-4-live"
+        and not avatar_enabled
+        and not custom_voice_audio
+        and voice_profiles.is_gemini_clone_voice(voice)
+    )
+    if use_ai_studio_voice_key:
+        voice_clone_requested = True
+        clone_gender = voice_profiles.GEMINI_CLONE_VOICES[str(voice).strip()]
+        loaded_key = voice_profiles.load_gemini_voice_key(clone_gender)
+        if loaded_key and voice_profiles.is_valid_gemini_voice_key(loaded_key):
+            replicated_voice_key = loaded_key
+            logger.info(
+                "🎙️ [Live Voice Clone] Enabled AI Studio voicekey replication on gemini-4-live "
+                "(voice='{}', key_len={})",
+                voice,
+                len(replicated_voice_key),
+            )
+    else:
+        replicated_voice_bytes, voice_clone_requested = load_live_voice_sample(voice, custom_voice_audio)
+
+    # Only a real sample/key takes the clone path; a clone with neither runs as plain Live and says so.
+    is_vertex_voice_clone = bool(replicated_voice_bytes)
+    is_live_voice_clone = bool(replicated_voice_bytes or replicated_voice_key)
+    # When Live Avatar or Live Voice Cloning is enabled, Gemini Live synthesizes audio natively,
     # so external Chirp TTS must be disabled.
     use_external_tts = False if (avatar_enabled or is_live_voice_clone) else (tts or is_custom_voice)
     tts_service = None
@@ -2754,9 +2810,8 @@ async def run_agent_live(
 
     llm_modalities = GeminiModalities.TEXT if use_external_tts else GeminiModalities.AUDIO
 
-    is_ai_studio, clean_model = resolve_live_model_gateway(model)
-    if avatar_enabled or is_live_voice_clone:
-        # Gemini 3.8 Live Avatar (AvatarConfig) and Live Voice Cloning (ReplicatedVoiceConfig)
+    if avatar_enabled or is_vertex_voice_clone:
+        # Gemini 3.8 Live Avatar (AvatarConfig) and raw-WAV Voice Cloning (ReplicatedVoiceConfig)
         # are served on the Vertex AI Enterprise gateway via `google/gemini-3.8-live`.
         is_ai_studio = False
         clean_model = "gemini-3.8-live"
@@ -2765,7 +2820,7 @@ async def run_agent_live(
                 f"🎭 [Live Avatar] Enabled for session: forcing Vertex AI google/gemini-3.8-live "
                 f"(avatar_name='{resolved_avatar_name}', custom_image={'yes' if avatar_custom_image else 'no'})"
             )
-        if is_live_voice_clone:
+        if is_vertex_voice_clone:
             logger.info(
                 f"🎙️ [Live Voice Clone] Enabled for session: forcing Vertex AI google/gemini-3.8-live "
                 f"(voice='{voice}', sample_bytes={len(replicated_voice_bytes) if replicated_voice_bytes else 0})"
@@ -2892,9 +2947,13 @@ async def run_agent_live(
     llm._avatar_custom_image = avatar_custom_image
     llm._avatar_seq = 0
     llm._replicated_voice_sample = replicated_voice_bytes
+    llm._replicated_voice_key = replicated_voice_key
     llm._fallback_voice_name = voice_name or ("Puck" if gender == "male" else "Aoede")
-    if voice_clone_requested and not replicated_voice_bytes:
-        llm._fall_back_voice("No voice sample was recorded or configured for this voice", "missing_sample")
+    if voice_clone_requested and not (replicated_voice_bytes or replicated_voice_key):
+        llm._fall_back_voice(
+            "No voice key or sample was recorded or configured for this voice",
+            "missing_sample",
+        )
 
     # Context compression tracking and notification flags
     effective_trigger = (max(5000, min(128000, int(context_compression_trigger_tokens))) if context_compression_trigger_tokens is not None else 5000) if context_compression else None
