@@ -28,6 +28,17 @@ export const VAD_MODES: [VadMode, string][] = [
   ["silero", "Silero VAD Only (Pipecat Local VAD)"],
 ];
 
+export type AmbientSound = "off" | "callcenter" | "office" | "cafe";
+
+export const DEFAULT_AMBIENT_VOLUME = 0.12;
+
+export const AMBIENT_SOUND_OPTIONS: [AmbientSound, string][] = [
+  ["off", "Off (Studio Clean)"],
+  ["callcenter", "Call Center Floor"],
+  ["office", "Office Room Tone"],
+  ["cafe", "Soft Cafe"],
+];
+
 export type AvatarCharacter = {
   id: string;
   name: string;
@@ -164,6 +175,12 @@ export type SessionSettings = {
   voiceStyle?: string;
   /** Optional proactive audio flag (`proactivity.proactive_audio`) for Gemini 4 Live. */
   proactiveAudio?: boolean;
+  /** Server-side Pipecat background room tone preset (`off` disables the output mixer). */
+  ambientSound?: AmbientSound;
+  /** Ambient room tone mix volume (`0.0` to `0.50`; defaults to `0.12`). */
+  ambientVolume?: number;
+  /** Whether to layer subtle keyboard typing audio while tool calls are running. */
+  ambientTypingOnTools?: boolean;
   /**
    * Identifies this browser's session to the backend diagnostics buffer.
    *
@@ -231,8 +248,26 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   ignoreBackground: false,
   voiceStyle: "",
   proactiveAudio: false,
+  ambientSound: "off",
+  ambientVolume: DEFAULT_AMBIENT_VOLUME,
+  ambientTypingOnTools: false,
   sessionId: "",
 };
+
+/** Return true when the call requires Pipecat's server-side ambient audio mixer. */
+export function isAmbientMixerActive(
+  settings: Pick<SessionSettings, "ambientSound" | "ambientTypingOnTools">,
+): boolean {
+  return (settings.ambientSound ?? "off") !== "off" || Boolean(settings.ambientTypingOnTools);
+}
+
+/** Clamp ambient mix volume into the backend's safe [0.0, 0.50] range. */
+export function normalizeAmbientVolume(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_AMBIENT_VOLUME;
+  }
+  return Math.max(0, Math.min(0.5, value));
+}
 
 /**
  * The Live Avatar is a Gemini 3.8 Live feature. Cascade has no video path, so a
@@ -998,6 +1033,11 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (settings.proactiveAudio && isGemini4LiveModel(params.model)) {
       params.proactive_audio = "true";
     }
+    if (isAmbientMixerActive(settings)) {
+      params.ambient_sound = settings.ambientSound ?? "off";
+      params.ambient_volume = normalizeAmbientVolume(settings.ambientVolume).toFixed(2);
+      params.ambient_typing_on_tools = settings.ambientTypingOnTools ? "true" : "false";
+    }
     url.search = new URLSearchParams(params).toString();
   } else if (settings.engine === "cascade") {
     const cascadeParams: Record<string, string> = {
@@ -1021,6 +1061,11 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (settings.ttsPitch) cascadeParams.tts_pitch = settings.ttsPitch;
     if (settings.ttsPaceLabel) cascadeParams.tts_pace_label = settings.ttsPaceLabel;
     if (settings.ttsVoicePrompt?.trim()) cascadeParams.tts_voice_prompt = settings.ttsVoicePrompt.trim();
+    if (isAmbientMixerActive(settings)) {
+      cascadeParams.ambient_sound = settings.ambientSound ?? "off";
+      cascadeParams.ambient_volume = normalizeAmbientVolume(settings.ambientVolume).toFixed(2);
+      cascadeParams.ambient_typing_on_tools = settings.ambientTypingOnTools ? "true" : "false";
+    }
     url.search = new URLSearchParams(cascadeParams).toString();
   } else throw new Error("Choose Gemini Live or Cascade.");
   return url;

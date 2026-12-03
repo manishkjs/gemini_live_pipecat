@@ -245,8 +245,23 @@ export function getPipelineNodes(
     : settings.proactiveAudio && cleanLiveModel === "gemini-4-live"
       ? `${vadLabel} · Proactive`
       : vadLabel;
+  const AMBIENT_SHORT_LABELS: Record<string, string> = {
+    callcenter: "Call Center",
+    office: "Office",
+    cafe: "Soft Cafe",
+  };
+  const ambientSoundLabel = settings.ambientSound
+    ? (AMBIENT_SHORT_LABELS[settings.ambientSound] ?? null)
+    : null;
+  let ambientTag: string | null = ambientSoundLabel;
+  if (settings.ambientTypingOnTools) {
+    ambientTag = ambientSoundLabel ? `${ambientSoundLabel} + Typing` : "Tool Typing";
+  }
+  const transportMeta = ambientTag
+    ? `16 kHz in · 24 kHz out · ${ambientTag}`
+    : "16 kHz PCM in · 24 kHz out";
   return [
-    { kind: "Transport", title: "Pipecat WebSocket", meta: "16 kHz PCM in · 24 kHz out" },
+    { kind: "Transport", title: "Pipecat WebSocket", meta: transportMeta },
     { kind: "Model", title: modelTitle, meta: thinkingMeta },
     { kind: "Voice & VAD", title: formatVoiceShortLabel(settings.voice), meta: voiceMeta },
   ];

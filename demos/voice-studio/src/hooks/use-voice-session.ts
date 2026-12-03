@@ -3,9 +3,11 @@ import { readToolInjection, type ToolInjectionEvent } from "@/lib/tool-injection
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 import {
+  DEFAULT_AMBIENT_VOLUME,
   DEFAULT_SETTINGS,
   getDefaultBackendUrl,
   getPersonaVoiceDesign,
+  isAmbientMixerActive,
   isGeminiClonedVoice,
   reconcileVoiceForEngine,
   reconcileVoiceForPersona,
@@ -94,6 +96,8 @@ export function useVoiceSession() {
   const [elapsed, setElapsed] = useState(0);
   const [muted, setMuted] = useState(false);
   const [sound, setSound] = useState(true);
+  const [ambientMixerAttached, setAmbientMixerAttached] = useState(false);
+  const [ambientTypingLive, setAmbientTypingLive] = useState(false);
   const avatarStream = useAvatarStream(
     !sound,
     () => {
@@ -288,6 +292,16 @@ export function useVoiceSession() {
   mutedRef.current = muted;
   const soundRef = useRef(sound);
   soundRef.current = sound;
+  const ambientRef = useRef({
+    sound: settings.ambientSound ?? "off",
+    volume: settings.ambientVolume ?? DEFAULT_AMBIENT_VOLUME,
+    typingOnTools: Boolean(settings.ambientTypingOnTools),
+  });
+  ambientRef.current = {
+    sound: settings.ambientSound ?? "off",
+    volume: settings.ambientVolume ?? DEFAULT_AMBIENT_VOLUME,
+    typingOnTools: Boolean(settings.ambientTypingOnTools),
+  };
   const run = useRef(0);
   const audio = useRef<HTMLAudioElement | null>(null);
   const transcript = useRef<HTMLDivElement | null>(null);
@@ -394,6 +408,21 @@ export function useVoiceSession() {
     session.current?.setMic(!muted);
   }, [muted]);
 
+  useEffect(() => {
+    if (!active || !ambientMixerAttached) return;
+    session.current?.updateAmbient?.({
+      sound: settings.ambientSound ?? "off",
+      volume: settings.ambientVolume ?? DEFAULT_AMBIENT_VOLUME,
+      typingOnTools: Boolean(settings.ambientTypingOnTools),
+    });
+  }, [
+    active,
+    ambientMixerAttached,
+    settings.ambientSound,
+    settings.ambientVolume,
+    settings.ambientTypingOnTools,
+  ]);
+
   const addMessage = useCallback((role: Message["role"], text: string, metrics?: MessageMetrics) => {
     setMessages((items) => [...items, transcriptMessage(role, text, metrics, callStartedAt.current)]);
   }, []);
@@ -409,6 +438,8 @@ export function useVoiceSession() {
     setTrack(null);
     publishAudioLevel(0);
     setMuted(false);
+    setAmbientMixerAttached(false);
+    setAmbientTypingLive(false);
     setPartialUser("");
     pendingCallerEmotion.current = null;
     pendingBackgroundGate.current = null;
@@ -551,6 +582,8 @@ export function useVoiceSession() {
     resetConversation();
     callStartedAt.current = null;
     starting.current = true;
+    setAmbientMixerAttached(isAmbientMixerActive(activeSettings));
+    setAmbientTypingLive(false);
     setSource("backend");
     setPhase("connecting");
 
@@ -1235,6 +1268,8 @@ export function useVoiceSession() {
             } else {
               pendingBackgroundGate.current = { reading: gateReading, recordedAt: now };
             }
+          } else if (type === "ambient_state") {
+            setAmbientTypingLive(Boolean(val?.typing_active));
           }
         },
         onPartialUser: (text) => {
@@ -1275,6 +1310,8 @@ export function useVoiceSession() {
           setTrack(null);
           publishAudioLevel(0);
           setMuted(false);
+          setAmbientMixerAttached(false);
+          setAmbientTypingLive(false);
           setPartialUser("");
           clearDockEmotion();
           session.current = null;
@@ -1293,6 +1330,14 @@ export function useVoiceSession() {
       if (run.current === current) {
         live.setMic(!mutedRef.current);
         live.setSound?.(soundRef.current);
+        if (
+          isAmbientMixerActive(activeSettings) &&
+          (ambientRef.current.sound !== (activeSettings.ambientSound ?? "off") ||
+            ambientRef.current.volume !== (activeSettings.ambientVolume ?? DEFAULT_AMBIENT_VOLUME) ||
+            ambientRef.current.typingOnTools !== Boolean(activeSettings.ambientTypingOnTools))
+        ) {
+          live.updateAmbient?.(ambientRef.current);
+        }
       }
       if (run.current === current && callStartedAt.current === null) {
         callStartedAt.current = Date.now();
@@ -1391,6 +1436,7 @@ export function useVoiceSession() {
     session, audio, transcript, followTranscript,
     // derived
     active, persona, custom, engineName, phaseLabel, duration, reduced,
+    ambientMixerAttached, ambientTypingLive,
     // actions
     endSession, choosePersona, chooseEngine, startBackend, applyCustomAvatarAndStart, toggleSound,
     toggleVoiceSample, stopVoiceSample, resetToSetup,

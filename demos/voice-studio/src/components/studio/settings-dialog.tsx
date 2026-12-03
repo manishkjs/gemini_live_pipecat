@@ -17,11 +17,13 @@ import {
 import { getPersonaPrompt, type PersonaTone } from "@/lib/personas";
 import { estimateTokens, getLiveRateCard, isLivePricingEligible } from "@/lib/pricing";
 import {
+  AMBIENT_SOUND_OPTIONS,
   AVATAR_CHARACTERS,
   CASCADE_LLM_MODEL_GROUPS,
   CASCADE_STT_MODEL_GROUPS,
   CASCADE_TTS_MODEL_GROUPS,
   CHIRP_HD_VOICES,
+  DEFAULT_AMBIENT_VOLUME,
   GEMINI_38_LIBRARY_VOICES,
   GEMINI_4_DAIKON_VOICES,
   GEMINI_4_VOICE_CONTEXTS,
@@ -39,15 +41,18 @@ import {
   buildLiveVoicesUrl,
   buildPersonaPromptUrl,
   getDefaultBackendUrl,
+  isAmbientMixerActive,
   isGemini4DaikonVoice,
   isGemini4LiveModel,
   isGeminiClonedVoice,
   isLibraryVoice,
   isLiveCustomVoice,
+  normalizeAmbientVolume,
   parseToolsOverride,
   supportsCascadeAudioInput,
   supportsGeminiClone,
   usesExternalTts,
+  type AmbientSound,
   type LiveLibraryVoiceOption,
   type VadMode,
 } from "@/lib/voice-session";
@@ -80,6 +85,8 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
     updateBool,
     updateNumber,
     currentPhase,
+    ambientMixerAttached,
+    ambientTypingLive,
   } = studio;
 
   const isCascade = settings.engine === "cascade";
@@ -1652,6 +1659,105 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 onChange={(e) => update("instructions", e.target.value)}
               />
             </div>
+          </section>
+
+          <section className="cfg-group">
+            {(() => {
+              const ambientSound = (settings.ambientSound ?? "off") as AmbientSound;
+              const ambientVol = normalizeAmbientVolume(
+                settings.ambientVolume ?? DEFAULT_AMBIENT_VOLUME,
+              );
+              const ambientTyping = Boolean(settings.ambientTypingOnTools);
+              const ambientLocked = active && !ambientMixerAttached;
+              const mixerWillRun = isAmbientMixerActive(settings);
+              let ambientStatusBadge = "24 kHz Pipecat Mixer";
+              if (active && ambientMixerAttached) {
+                ambientStatusBadge = ambientTypingLive
+                  ? "Live · Typing active"
+                  : "Live · Mid-call adjustable";
+              } else if (active) {
+                ambientStatusBadge = "End call to enable";
+              }
+              return (
+                <>
+                  <div className="cfg-card-head">
+                    <div>
+                      <div className="cfg-card-title-row">
+                        <h3 className="cfg-group-title" id="cfg-ambient-heading">
+                          Ambient Sound &amp; Realism
+                        </h3>
+                        <span className="mono-pill">{ambientStatusBadge}</span>
+                      </div>
+                      <p className="cfg-help">
+                        Mix realistic room tone underneath the agent&apos;s voice with gentle speech ducking, or layer subtle keyboard typing while tools run.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="cfg-grid-2">
+                    <div className="cfg-field">
+                      <label htmlFor="cfg-ambient-sound">Background Ambience</label>
+                      <select
+                        id="cfg-ambient-sound"
+                        className="cfg-select"
+                        value={ambientSound}
+                        disabled={ambientLocked}
+                        onChange={(e) => update("ambientSound", e.target.value)}
+                      >
+                        {AMBIENT_SOUND_OPTIONS.map(([val, lbl]) => (
+                          <option key={val} value={val}>
+                            {lbl}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="cfg-field">
+                      <div className="cfg-label-row">
+                        <label htmlFor="cfg-ambient-volume">Ambience Volume</label>
+                        <span className="mono-pill">{Math.round(ambientVol * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        id="cfg-ambient-volume"
+                        className="cfg-range"
+                        min="0.02"
+                        max="0.35"
+                        step="0.01"
+                        value={Math.max(0.02, Math.min(0.35, ambientVol))}
+                        disabled={ambientLocked || !mixerWillRun}
+                        onChange={(e) => updateNumber("ambientVolume", parseFloat(e.target.value))}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="cfg-switch-row">
+                    <div>
+                      <div className="cfg-switch-label" id="lbl-ambient-typing">
+                        Keyboard Typing on Tool Calls
+                      </div>
+                      <div className="cfg-help">
+                        Automatically fades in soft mechanical keyboard clicks while CRM lookups or tool calls execute, then fades smoothly back to room tone.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      id="cfg-ambient-typing"
+                      className="switch-btn"
+                      aria-checked={ambientTyping}
+                      aria-labelledby="lbl-ambient-typing"
+                      disabled={ambientLocked}
+                      onClick={() => updateBool("ambientTypingOnTools", !ambientTyping)}
+                    >
+                      <span className="switch-track" aria-hidden="true">
+                        <span className="switch-thumb" />
+                      </span>
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </section>
 
           <section className="cfg-group">
