@@ -1538,14 +1538,22 @@ class _MeteredGeminiLLMMixin:
         await super().start_llm_usage_metrics(metrics)
         
         merged = getattr(self, "_last_merged_usage", None) or {}
-        prompt_tokens = merged.get("prompt_token_count") or getattr(metrics, "prompt_tokens", 0) or 0
-        completion_tokens = merged.get("candidates_token_count") or getattr(metrics, "completion_tokens", 0) or 0
+        raw_prompt = merged.get("prompt_token_count")
+        if raw_prompt is not None:
+            prompt_tokens = raw_prompt + (merged.get("tool_use_prompt_token_count") or 0)
+        else:
+            prompt_tokens = getattr(metrics, "prompt_tokens", 0) or 0
+        completion_tokens = merged.get("candidates_token_count")
+        if completion_tokens is None:
+            completion_tokens = getattr(metrics, "completion_tokens", 0) or 0
         thoughts_tokens = merged.get("thoughts_token_count")
         if thoughts_tokens is None:
             thoughts_tokens = getattr(metrics, "reasoning_tokens", None) or 0
         cached_tokens = merged.get("cached_content_token_count")
         if cached_tokens is None:
             cached_tokens = getattr(metrics, "cache_read_input_tokens", None) or 0
+        if prompt_tokens > 0:
+            cached_tokens = min(cached_tokens, prompt_tokens)
         total_tokens = merged.get("total_token_count") or getattr(metrics, "total_tokens", 0) or (prompt_tokens + completion_tokens + thoughts_tokens)
         cache_hit_rate = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
         

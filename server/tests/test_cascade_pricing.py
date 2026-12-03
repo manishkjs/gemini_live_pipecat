@@ -458,4 +458,154 @@ def test_gemma_4_maas_pricing_and_llm_cache_hit_rate_summary():
     assert "does not list audio input rates" in (ai_audio_issue or "")
 
 
+def test_gemini_38_tts_promo_rollover_and_provider_source():
+    # Through 2026-12-31: promo rates ($0.50/$9.00 Flash TTS, $0.50/$6.00 Flash-Lite TTS).
+    flash_promo = rate_card("tts", "gemini-3.8-flash-tts", "gemini", at="2026-12-31")
+    lite_promo = rate_card("tts", "gemini-3.8-flash-lite-tts", "vertex", at="2026-12-31")
+    assert flash_promo["text_in"] == "0.50" and flash_promo["audio_out"] == "9.00"
+    assert lite_promo["text_in"] == "0.50" and lite_promo["audio_out"] == "6.00"
+    assert "ai.google.dev" in flash_promo["source"]
+    assert "cloud.google.com" in lite_promo["source"]
+
+    # Starting 2027-01-01: standard post-promo rates ($1.00/$18.00 Flash TTS, $1.00/$12.00 Lite TTS).
+    flash_std = rate_card("tts", "gemini-3.8-flash-tts", "gemini", at="2027-01-01")
+    lite_std = rate_card("tts", "gemini-3.8-flash-lite-tts", "gemini", at="2027-01-01")
+    assert flash_std["text_in"] == "1.00" and flash_std["audio_out"] == "18.00"
+    assert lite_std["text_in"] == "1.00" and lite_std["audio_out"] == "12.00"
+
+    r_post = dict(
+        stage="tts",
+        model="gemini-3.8-flash-tts",
+        provider="gemini",
+        date="2027-01-01",
+        complete=True,
+        usage={"prompt_token_count": 100, "candidates_token_count": 250, "total_token_count": 350},
+    )
+    # 100 * $1.00/1M + 250 * $18.00/1M = $0.0001 + $0.0045 = $0.0046
+    assert quote(r_post)[0] == Decimal("0.0046")
+
+
+def test_skip_stt_append_only_context_and_90pct_cache_discount(monkeypatch):
+    import sys
+    from types import ModuleType
+    from processors.audio_accumulator import AudioAccumulator
+    from pipecat.frames.frames import AudioRawFrame, VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame
+    from pipecat.processors.frame_processor import FrameDirection
+
+    cloud_types = ModuleType("google.cloud.speech_v2.types")
+    decoding = lambda **kwargs: SimpleNamespace(**kwargs)
+    decoding.AudioEncoding = SimpleNamespace(LINEAR16=1)
+    cloud_types.cloud_speech = SimpleNamespace(
+        RecognitionConfig=decoding, ExplicitDecodingConfig=decoding, RecognizeRequest=decoding
+    )
+    monkeypatch.setitem(sys.modules, "google.cloud.speech_v2.types", cloud_types)
+
+    async def run():
+        ctx_msgs = [{"role": "user", "content": "Hello!"}]
+        turn1_audio_content = [{"type": "text", "text": "Listen"}, {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}]
+        turn2_audio_content = [{"type": "text", "text": "Listen"}, {"type": "input_audio", "input_audio": {"data": "REVGRw==", "format": "wav"}}]
+        blobs = iter([turn1_audio_content, turn2_audio_content])
+        fake_ctx = SimpleNamespace(
+            messages=ctx_msgs,
+            add_audio_frames_message=lambda audio_frames, text: ctx_msgs.append({"role": "user", "content": next(blobs)}),
+        )
+        acc = AudioAccumulator(fake_ctx, project_id="dummy", stt_languages=["en-US"], cost_meter=None, enable_parallel_stt=False)
+        acc.push_frame = AsyncMock()
+        acc.broadcast_interruption = AsyncMock()
+        for _ in range(2):
+            await acc.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            await acc.process_frame(AudioRawFrame(b"\x00\x01" * 160, 16000, 1), FrameDirection.DOWNSTREAM)
+            await acc.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        # Strictly append-only: Turn 1 message is byte-identical after Turn 2.
+        assert len(ctx_msgs) == 3
+        assert ctx_msgs[1]["content"] == turn1_audio_content
+        assert ctx_msgs[2]["content"] == turn2_audio_content
+
+        # Even if _run_parallel_stt runs directly, it must NEVER overwrite target_msg["content"].
+        acc._get_stt_client = AsyncMock(
+            return_value=SimpleNamespace(
+                recognize=AsyncMock(
+                    return_value=SimpleNamespace(
+                        results=[SimpleNamespace(alternatives=[SimpleNamespace(transcript="transcribed text")])],
+                        metadata=SimpleNamespace(total_billed_duration=timedelta(seconds=2)),
+                    )
+                )
+            )
+        )
+        await acc._run_parallel_stt(b"\x00\x01" * 160, target_msg=ctx_msgs[1])
+        assert ctx_msgs[1]["content"] == turn1_audio_content
+
+    asyncio.run(run())
+
+    # 90% implicit prefix cache math on 10-turn Skip-STT call (gemini-3.5-flash-lite + 3.8-flash-tts):
+    # System prompt 1500 tok; each turn +480 user audio tok +45 assistant text tok; cache >=4096 prefix floor.
+    ledger = CascadeCostLedger("five-min-cached", skip_stt=True)
+    prefix_tokens = 1500
+    for turn in range(1, 11):
+        prompt_tok = prefix_tokens + 480
+        cached_tok = prefix_tokens if prefix_tokens >= 4096 else 0
+        k_llm = ledger.begin("llm", "gemini-3.5-flash-lite", "vertex", "global", date="2026-12-03", input_mode="audio")
+        ledger.update(
+            k_llm,
+            complete=True,
+            usage={
+                "prompt_token_count": prompt_tok,
+                "cached_content_token_count": cached_tok,
+                "candidates_token_count": 45,
+                "total_token_count": prompt_tok + 45,
+            },
+        )
+        k_tts = ledger.begin("tts", "gemini-3.8-flash-tts", "gemini", "global", date="2026-12-03")
+        ledger.update(
+            k_tts,
+            complete=True,
+            usage={"prompt_token_count": 45, "candidates_token_count": 375, "total_token_count": 420},
+        )
+        prefix_tokens += 480 + 45
+
+    snap = ledger.snapshot()
+    llm_stage = snap["stages"][1]
+    tts_stage = snap["stages"][2]
+    assert snap["complete"] is True
+    assert snap["stages"][0]["disabled"] is True
+    assert llm_stage["cached_tokens"] == 25875
+    assert llm_stage["prompt_tokens"] == 43425
+    assert Decimal(llm_stage["known_usd"]) == Decimal("0.00716625")
+    assert Decimal(tts_stage["known_usd"]) == Decimal("0.033975")
+    assert Decimal(snap["known_usd"]) == Decimal("0.04114125")
+
+
+def test_start_llm_usage_metrics_includes_tool_use_prompt_tokens():
+    pushed = []
+
+    class FakeBase:
+        async def start_llm_usage_metrics(self, metrics):
+            return None
+
+    async def capture_push(self, frame):
+        pushed.append(frame)
+
+    ns = dict(
+        logger=SimpleNamespace(info=lambda *a: None),
+        OutputTransportMessageFrame=lambda message: SimpleNamespace(message=message),
+    )
+    cls = extracted_method("_MeteredGeminiLLMMixin", "start_llm_usage_metrics", FakeBase, ns)
+    cls.push_frame = capture_push
+    service = cls()
+    service._settings = SimpleNamespace(model="gemini-3.5-flash-lite")
+    service._active_turn_model = "gemini-3.5-flash-lite"
+    service._last_usage_metadata = None
+    service._last_merged_usage = {
+        "prompt_token_count": 1600,
+        "tool_use_prompt_token_count": 400,
+        "cached_content_token_count": 1500,
+        "candidates_token_count": 50,
+        "thoughts_token_count": 0,
+        "total_token_count": 2050,
+    }
+    asyncio.run(service.start_llm_usage_metrics(SimpleNamespace(prompt_tokens=2000, completion_tokens=50, total_tokens=2050)))
+    usage = pushed[-1].message["data"]["payload"]["usage"]
+    assert usage["prompt_token_count"] == 2000
+    assert usage["cached_content_token_count"] == 1500
+    assert usage["cache_hit_rate"] == 0.75
 

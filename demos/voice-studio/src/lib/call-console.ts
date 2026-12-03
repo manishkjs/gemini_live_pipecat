@@ -585,9 +585,21 @@ export function buildPostCallSummary(input: PostCallSummaryInput): PostCallSumma
 
   const inTok = totalIn(input.tokenSplit);
   const outTok = totalOut(input.tokenSplit);
+  const llmStage = Array.isArray(input.cascadeCost?.stages)
+    ? input.cascadeCost.stages.find((s) => s.stage === "llm")
+    : undefined;
+  const cachedTok =
+    input.tokenSplit.cachedIn > 0
+      ? input.tokenSplit.cachedIn
+      : (llmStage?.cached_tokens ?? 0);
+  const cacheDenom = inTok > 0 ? inTok : (llmStage?.prompt_tokens ?? 0);
+  const cacheSuffix =
+    cachedTok > 0 && cacheDenom > 0
+      ? ` · ${Math.round((Math.min(cachedTok, cacheDenom) / cacheDenom) * 100)}% cache`
+      : "";
   const hasSplit = inTok > 0 || outTok > 0;
   const tokensDetail = hasSplit
-    ? `${inTok.toLocaleString()} in · ${outTok.toLocaleString()} out`
+    ? `${inTok.toLocaleString()} in · ${outTok.toLocaleString()} out${cacheSuffix}`
     : null;
 
   const ttfbSamples = input.messages

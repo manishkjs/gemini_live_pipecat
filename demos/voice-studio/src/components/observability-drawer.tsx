@@ -431,7 +431,9 @@ export default function ObservabilityDrawer({
       return cascadeCost.stages.map((st) => {
         const usd = Number(st.known_usd || 0);
         const cacheTag = formatCacheHit(st);
-        const sub = st.disabled ? "off" : cacheTag ?? (st.complete ? "" : stageLabel(st));
+        const sub = st.disabled
+          ? "off"
+          : [cacheTag, !st.complete ? stageLabel(st) : null].filter(Boolean).join(" · ");
         return {
           key: st.stage,
           label: `${CASCADE_STAGE_TITLES[st.stage]}${sub ? ` · ${sub}` : ""}`,
@@ -444,10 +446,19 @@ export default function ObservabilityDrawer({
     if (engine === "live" && sessionTokenSplit && settings) {
       const rate = getLiveRateCard(settings.model);
       if (rate) {
-        const uncachedAudioIn = Math.max(0, sessionTokenSplit.audioIn - sessionTokenSplit.cachedIn);
+        // Implicit prefix caching hits leading text tokens before trailing audio tokens.
+        const cachedTextIn = Math.min(sessionTokenSplit.cachedIn, sessionTokenSplit.textIn);
+        const cachedAudioIn = Math.min(
+          Math.max(0, sessionTokenSplit.cachedIn - cachedTextIn),
+          sessionTokenSplit.audioIn,
+        );
+        const uncachedTextIn = Math.max(0, sessionTokenSplit.textIn - cachedTextIn);
+        const uncachedAudioIn = Math.max(0, sessionTokenSplit.audioIn - cachedAudioIn);
         const audioInUsd = (uncachedAudioIn / 1_000_000) * rate.audioInPerMillion;
-        const cachedUsd = (sessionTokenSplit.cachedIn / 1_000_000) * (rate.textInPerMillion * 0.1);
-        const textInUsd = (sessionTokenSplit.textIn / 1_000_000) * rate.textInPerMillion;
+        const cachedUsd =
+          (cachedTextIn / 1_000_000) * (rate.textInPerMillion * 0.1) +
+          (cachedAudioIn / 1_000_000) * (rate.audioInPerMillion * 0.1);
+        const textInUsd = (uncachedTextIn / 1_000_000) * rate.textInPerMillion;
         const audioOutUsd = (sessionTokenSplit.audioOut / 1_000_000) * rate.audioOutPerMillion;
         const textOutUsd = (sessionTokenSplit.textOut / 1_000_000) * rate.textOutPerMillion;
         const denom = Math.max(0.000001, audioInUsd + cachedUsd + textInUsd + audioOutUsd + textOutUsd);

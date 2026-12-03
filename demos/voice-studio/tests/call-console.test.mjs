@@ -512,4 +512,30 @@ test('buildPostCallSummary formats final cost, tokens, duration, median TTFB, an
   assert.equal(cascadeSummary.ttfbLabel, '1.8s');
   assert.equal(cascadeSummary.ttfbTone, 'warn');
   assert.equal(cascadeSummary.gateLabel, null);
+
+  const cachedCascadeSummary = cc.buildPostCallSummary({
+    engine: 'cascade',
+    engineLabel: 'gemini-3.8-flash-tts',
+    duration: '05:00',
+    turnCount: 10,
+    messages: [{ role: 'assistant', metrics: { llmLatency: 0.25, ttsLatency: 0.2 } }],
+    tokenCount: 43875,
+    tokenSplit: { ...pricing.EMPTY_TOKEN_SPLIT, audioIn: 43425, cachedIn: 25875, textOut: 450 },
+    sessionCostUSD: 0,
+    sessionCostBounds: { estimated: false, incomplete: false },
+    cascadeCost: {
+      known_usd: '0.04114125',
+      complete: true,
+      stages: [
+        { stage: 'stt', known_usd: '0', complete: true, disabled: true, requests: 0, issues: [], rates: [] },
+        { stage: 'llm', known_usd: '0.00716625', complete: true, disabled: false, requests: 10, issues: [], rates: [], prompt_tokens: 43425, cached_tokens: 25875, cache_hit_rate: 0.5959 },
+        { stage: 'tts', known_usd: '0.033975', complete: true, disabled: false, requests: 10, issues: [], rates: [] },
+      ],
+    },
+    lastTTFB: 450,
+    interruptCount: 0,
+    gateStats: { count: 0, ignoredCount: 0 },
+  });
+  assert.equal(cachedCascadeSummary.costLabel, '4.11¢');
+  assert.equal(cachedCascadeSummary.tokensDetail, '43,425 in · 450 out · 60% cache');
 });

@@ -99,10 +99,10 @@ class AudioAccumulator(FrameProcessor):
             if transcription.strip():
                 clean_tx = transcription.strip()
                 logger.info(f"Parallel STT result: {clean_tx}")
-                # Replace the raw audio blob in context with the transcribed text for subsequent turns
-                # so the LLM has the exact verbatim user text in conversation history without re-billing audio.
-                if isinstance(target_msg, dict):
-                    target_msg["content"] = clean_tx
+                # Keep context.messages strictly append-only (never overwrite target_msg["content"]):
+                # mutating prior audio turns into text invalidates Gemini implicit prefix caching on
+                # subsequent turns. Only update the UI transcript bubble.
+                del target_msg
                 await self.push_frame(OutputTransportMessageUrgentFrame(message={
                     "label": "rtvi-ai",
                     "type": "server-message",

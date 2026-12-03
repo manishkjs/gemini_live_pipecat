@@ -11,7 +11,7 @@ from decimal import Decimal
 from uuid import uuid4
 import math
 
-REVIEWED_AT = "2026-10-29"
+REVIEWED_AT = "2026-12-03"
 SOURCES = {
     "vertex": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
     "vertex_maas": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
@@ -81,10 +81,15 @@ def rate_card(stage, model, provider, region="global", at=None):
         card.update(audio_minute="0.016", source=SOURCES["speech"])
     elif stage == "tts" and model.replace("-aistudio", "") in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts") and provider in ("gemini", "vertex"):
         clean_tts_model = model.replace("-aistudio", "")
+        tts_prices = {
+            "gemini-3.8-flash-tts": ("0.50", "9.00") if at <= "2026-12-31" else ("1.00", "18.00"),
+            "gemini-3.8-flash-lite-tts": ("0.50", "6.00") if at <= "2026-12-31" else ("1.00", "12.00"),
+        }
+        text_in_rate, audio_out_rate = tts_prices[clean_tts_model]
         card.update(
-            text_in="0.50",
-            audio_out="9.00" if clean_tts_model == "gemini-3.8-flash-tts" else "6.00",
-            source=SOURCES["gemini"],
+            text_in=text_in_rate,
+            audio_out=audio_out_rate,
+            source=SOURCES[provider],
         )
     elif stage == "tts" and provider == "vertex" and model in (
         "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-lite-preview-tts", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts",
