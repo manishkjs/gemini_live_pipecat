@@ -502,12 +502,37 @@ export function supportsCascadeAudioInput(llmModel: string): boolean {
   return !(llmModel || "").trim().toLowerCase().startsWith("gemma-4");
 }
 
+export const GEMINI_38_TTS_PROMO_END = "2026-12-31";
+
+/** Returns the active public list-price badge for Gemini 3.8 TTS models (promo thru 2026-12-31, standard 2027+). */
+export function getGemini38TtsRateLabel(
+  model: string,
+  isoDate: string = new Date().toISOString().slice(0, 10),
+): string | null {
+  const promo = isoDate <= GEMINI_38_TTS_PROMO_END;
+  if (model === "gemini-3.8-flash-tts") {
+    return promo ? "$0.50 / 1M in · $9.00 / 1M audio out" : "$1.00 / 1M in · $18.00 / 1M audio out";
+  }
+  if (model === "gemini-3.8-flash-lite-tts") {
+    return promo ? "$0.50 / 1M in · $6.00 / 1M audio out" : "$1.00 / 1M in · $12.00 / 1M audio out";
+  }
+  return null;
+}
+
+const _isGemini38TtsPromoToday = new Date().toISOString().slice(0, 10) <= GEMINI_38_TTS_PROMO_END;
+
 export const CASCADE_TTS_MODEL_GROUPS: { label: string; options: [string, string][] }[] = [
   {
     label: "AI Studio (Gemini 3.8 TTS)",
     options: [
-      ["gemini-3.8-flash-tts", "gemini-3.8-flash-tts (AI Studio Voice Design - $0.50/$9.00 - Default)"],
-      ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-lite-tts (AI Studio Budget - $0.50/$6.00)"],
+      [
+        "gemini-3.8-flash-tts",
+        `gemini-3.8-flash-tts (AI Studio Voice Design - ${_isGemini38TtsPromoToday ? "$0.50/$9.00" : "$1.00/$18.00"} - Default)`,
+      ],
+      [
+        "gemini-3.8-flash-lite-tts",
+        `gemini-3.8-flash-lite-tts (AI Studio Budget - ${_isGemini38TtsPromoToday ? "$0.50/$6.00" : "$1.00/$12.00"})`,
+      ],
     ],
   },
   {

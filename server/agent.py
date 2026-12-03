@@ -4,6 +4,7 @@ warnings.filterwarnings("ignore", message=".*grpcio < 1.83.0.*", category=Future
 warnings.filterwarnings("ignore", message=".*vertexai.preview.rag.*")
 import time
 import asyncio
+import inspect
 from typing import Optional, List
 import re
 from loguru import logger
@@ -1236,6 +1237,8 @@ class _MeteredGeminiLLMMixin:
         raw_sys = getattr(self._settings, "system_instruction", None)
         sys_inst = raw_sys if isinstance(raw_sys, str) else None
         params = adapter.get_llm_invocation_params(context, system_instruction=sys_inst)
+        if inspect.isawaitable(params):
+            params = await params
         messages = params["messages"]
         tools = params["tools"] if params.get("tools") else (getattr(self, "_tools", None) or [])
         tool_config = getattr(self, "_tool_config", None) or None

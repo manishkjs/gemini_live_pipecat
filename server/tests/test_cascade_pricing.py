@@ -609,3 +609,73 @@ def test_start_llm_usage_metrics_includes_tool_use_prompt_tokens():
     assert usage["cached_content_token_count"] == 1500
     assert usage["cache_hit_rate"] == 0.75
 
+def test_split_rate_audio_llm_with_tool_use_prompt_tokens():
+    r = dict(
+        stage="llm",
+        model="gemini-2.5-flash",
+        provider="vertex",
+        region="global",
+        complete=True,
+        input_mode="audio",
+        usage=dict(
+            prompt_token_count=1000,
+            tool_use_prompt_token_count=200,
+            candidates_token_count=100,
+            cached_content_token_count=400,
+            prompt_tokens_details=[{"modality": "TEXT", "token_count": 600}, {"modality": "AUDIO", "token_count": 400}],
+            total_token_count=1300,
+        ),
+    )
+    value, issue, _ = quote(r)
+    assert issue is None
+    # text=600+200=800 (400 cached @ $0.03 + 400 uncached @ $0.30 = $0.000132)
+    # audio=400 (0 cached @ $0.10 + 400 uncached @ $1.00 = $0.000400)
+    # out=100 @ $2.50 = $0.000250 -> total $0.000782
+    assert value == Decimal("0.000782")
+
+
+class _UnittestMonkeyPatch:
+    def __init__(self):
+        self._undo = []
+
+    def setitem(self, mapping, name, value):
+        sentinel = object()
+        old = mapping.get(name, sentinel)
+        mapping[name] = value
+        self._undo.append((mapping, name, old, sentinel))
+
+    def undo(self):
+        for mapping, name, old, sentinel in reversed(self._undo):
+            if old is sentinel:
+                mapping.pop(name, None)
+            else:
+                mapping[name] = old
+
+
+def load_tests(loader, tests, pattern):
+    """Expose pytest-style function tests to `python -m unittest discover`."""
+    import inspect
+    import sys
+    import unittest
+
+    suite = unittest.TestSuite()
+    mod = sys.modules[__name__]
+    for name, fn in sorted(inspect.getmembers(mod, inspect.isfunction)):
+        if not name.startswith("test_"):
+            continue
+        needs_mp = "monkeypatch" in inspect.signature(fn).parameters
+
+        def _make_runner(func=fn, use_mp=needs_mp):
+            def _run():
+                if use_mp:
+                    mp = _UnittestMonkeyPatch()
+                    try:
+                        func(mp)
+                    finally:
+                        mp.undo()
+                else:
+                    func()
+            return _run
+
+        suite.addTest(unittest.FunctionTestCase(_make_runner(), description=name))
+    return suite

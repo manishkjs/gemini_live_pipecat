@@ -41,6 +41,7 @@ import {
   buildLiveVoicesUrl,
   buildPersonaPromptUrl,
   getDefaultBackendUrl,
+  getGemini38TtsRateLabel,
   isAmbientMixerActive,
   isGemini4LiveModel,
   isGeminiClonedVoice,
@@ -1473,11 +1474,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   <div className="cfg-vd-head">
                     <span className="cfg-vd-title">Voice Design &amp; Speaker Settings</span>
                     <span className="mono-pill">
-                      {settings.ttsModel === "gemini-3.8-flash-tts"
-                        ? "$0.50 / 1M in · $9.00 / 1M audio out"
-                        : settings.ttsModel === "gemini-3.8-flash-lite-tts"
-                          ? "$0.50 / 1M in · $6.00 / 1M audio out"
-                          : "Vertex AI Gemini TTS"}
+                      {getGemini38TtsRateLabel(settings.ttsModel) ?? "Vertex AI Gemini TTS"}
                     </span>
                   </div>
                   <div className="cfg-grid-2">

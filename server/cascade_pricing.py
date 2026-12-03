@@ -205,17 +205,27 @@ def quote(record):
     if record.get("input_mode") == "text" or same_rate:
         value = Decimal(input_total - cache) * Decimal(card["text_in"]) + Decimal(cache) * Decimal(card["cached_text_in"])
     else:
-        if set(details) - {"text", "audio"} or sum(details.values()) != input_total:
+        effective_details = dict(details)
+        if tool_prompt > 0 and sum(effective_details.values()) == p:
+            tool_details = modality_counts(u.get("tool_use_prompt_tokens_details"))
+            if tool_details is None:
+                return None, "Invalid modality counters", card
+            if tool_details:
+                for kind, cnt in tool_details.items():
+                    effective_details[kind] = effective_details.get(kind, 0) + cnt
+            else:
+                effective_details["text"] = effective_details.get("text", 0) + tool_prompt
+        if set(effective_details) - {"text", "audio"} or sum(effective_details.values()) != input_total:
             return None, "Missing audio/text or cache modality breakdown", card
         if cache > 0 and not cached:
             # Implicit prefix caching caches leading system/history text first before trailing audio.
-            cached_text = min(cache, details.get("text", 0))
+            cached_text = min(cache, effective_details.get("text", 0))
             cached = {"text": cached_text, "audio": cache - cached_text}
         if sum(cached.values()) != cache:
             return None, "Missing audio/text or cache modality breakdown", card
         value = Decimal(0)
         for kind in ("text", "audio"):
-            tokens, cached_tokens = details.get(kind, 0), cached.get(kind, 0)
+            tokens, cached_tokens = effective_details.get(kind, 0), cached.get(kind, 0)
             if cached_tokens > tokens:
                 return None, "Cached tokens exceed modality total", card
             value += Decimal(tokens - cached_tokens) * Decimal(card[kind + "_in"])
