@@ -4,9 +4,13 @@ import {
   getLiveRateCard,
   isLivePricingEligible,
   calculateTurnCost,
+  computeLiveCostBreakdown,
+  accumulateSplit,
+  EMPTY_TOKEN_SPLIT,
   formatCost,
   LIVE_RATE_CARDS,
 } from '../src/lib/pricing.ts';
+import { getGemini38TtsRateLabel } from '../src/lib/voice-session.ts';
 
 test('rate card resolution matches 2.5 models correctly with official pricing', () => {
   const models = [
@@ -319,4 +323,40 @@ test('a response with no modality detail at all is still flagged as estimated', 
   const result = calculateTurnCost('gemini-live-2.5-flash-native-audio', usage);
   assert.equal(result.estimated, true, 'Assuming prompt=text and response=audio is a guess, and must say so');
   assert.ok(result.totalUSD > 0);
+});
+
+test('Live calculateTurnCost and computeLiveCostBreakdown reconcile identically with cached tokens (D1)', () => {
+  const model = 'gemini-4-live';
+  const card = getLiveRateCard(model);
+  const turns = [
+    { prompt_token_count: 4500, response_token_count: 800, cached_content_token_count: 0, prompt_details: { text: 3000, audio: 1500 }, response_details: { text: 100, audio: 700 } },
+    { prompt_token_count: 6800, response_token_count: 900, cached_content_token_count: 3800, prompt_details: { text: 3200, audio: 3600 }, response_details: { text: 120, audio: 780 } },
+    { prompt_token_count: 10200, response_token_count: 850, cached_content_token_count: 7900, prompt_details: { text: 3400, audio: 6800 }, response_details: { text: 110, audio: 740 } },
+  ];
+  let headerTotal = 0;
+  let split = EMPTY_TOKEN_SPLIT;
+  for (const u of turns) {
+    const turnCost = calculateTurnCost(model, u);
+    assert.ok(turnCost);
+    headerTotal += turnCost.totalUSD;
+    split = accumulateSplit(split, u);
+  }
+  const drawer = computeLiveCostBreakdown(card, split);
+  const drawerTotal = drawer.knownUSD + drawer.residualUSD;
+  assert.ok(drawer.cachedInUSD > 0);
+  // Exact zero-delta identity between multi-turn header total and session drawer sum:
+  assert.ok(
+    Math.abs(headerTotal - drawerTotal) < 1e-12,
+    `Expected exact header/drawer parity, got header=${headerTotal} drawer=${drawerTotal}`,
+  );
+  // Reject invalid cached_content_token_count > prompt_token_count
+  assert.equal(calculateTurnCost(model, { prompt_token_count: 500, response_token_count: 100, cached_content_token_count: 501 }), null);
+});
+
+test('getGemini38TtsRateLabel rolls over on 2027-01-01 (D3)', () => {
+  assert.equal(getGemini38TtsRateLabel('gemini-3.8-flash-tts', '2026-12-31'), '$0.50 / 1M in · $9.00 / 1M audio out');
+  assert.equal(getGemini38TtsRateLabel('gemini-3.8-flash-tts', '2027-01-01'), '$1.00 / 1M in · $18.00 / 1M audio out');
+  assert.equal(getGemini38TtsRateLabel('gemini-3.8-flash-lite-tts', '2026-12-31'), '$0.50 / 1M in · $6.00 / 1M audio out');
+  assert.equal(getGemini38TtsRateLabel('gemini-3.8-flash-lite-tts', '2027-01-01'), '$1.00 / 1M in · $12.00 / 1M audio out');
+  assert.equal(getGemini38TtsRateLabel('gemini-3.1-flash-tts-preview', '2027-01-01'), null);
 });

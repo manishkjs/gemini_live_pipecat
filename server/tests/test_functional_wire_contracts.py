@@ -398,8 +398,8 @@ class TestWireLevelGenAIGate(unittest.IsolatedAsyncioTestCase):
                 pass
 
             def get_llm_adapter(self) -> Any:
-                return SimpleNamespace(
-                    get_llm_invocation_params=lambda ctx, system_instruction=None: {
+                async def _get_params(ctx: Any, system_instruction: str | None = None) -> dict[str, Any]:
+                    return {
                         "messages": [
                             types.Content(
                                 role="user",
@@ -409,7 +409,8 @@ class TestWireLevelGenAIGate(unittest.IsolatedAsyncioTestCase):
                         "system_instruction": system_instruction,
                         "tools": [],
                     }
-                )
+
+                return SimpleNamespace(get_llm_invocation_params=_get_params)
 
         dummy = _DummyLLM()
         stream = await dummy._open_gemma_aistudio_fallback(SimpleNamespace())

@@ -18,7 +18,7 @@ import {
   writeStoredLogHeight,
 } from "@/lib/log-resize";
 import type { Persona } from "@/lib/personas";
-import { getLiveRateCard, totalIn, totalOut, type TokenSplit } from "@/lib/pricing";
+import { computeLiveCostBreakdown, getLiveRateCard, totalIn, totalOut, type TokenSplit } from "@/lib/pricing";
 import { diagnosticHeaders } from "@/lib/session-diagnostics";
 import type { Message } from "@/lib/studio-types";
 import type { UserEmotionReading } from "@/lib/pipecat-session";
@@ -446,28 +446,15 @@ export default function ObservabilityDrawer({
     if (engine === "live" && sessionTokenSplit && settings) {
       const rate = getLiveRateCard(settings.model);
       if (rate) {
-        // Implicit prefix caching hits leading text tokens before trailing audio tokens.
-        const cachedTextIn = Math.min(sessionTokenSplit.cachedIn, sessionTokenSplit.textIn);
-        const cachedAudioIn = Math.min(
-          Math.max(0, sessionTokenSplit.cachedIn - cachedTextIn),
-          sessionTokenSplit.audioIn,
-        );
-        const uncachedTextIn = Math.max(0, sessionTokenSplit.textIn - cachedTextIn);
-        const uncachedAudioIn = Math.max(0, sessionTokenSplit.audioIn - cachedAudioIn);
-        const audioInUsd = (uncachedAudioIn / 1_000_000) * rate.audioInPerMillion;
-        const cachedUsd =
-          (cachedTextIn / 1_000_000) * (rate.textInPerMillion * 0.1) +
-          (cachedAudioIn / 1_000_000) * (rate.audioInPerMillion * 0.1);
-        const textInUsd = (uncachedTextIn / 1_000_000) * rate.textInPerMillion;
-        const audioOutUsd = (sessionTokenSplit.audioOut / 1_000_000) * rate.audioOutPerMillion;
-        const textOutUsd = (sessionTokenSplit.textOut / 1_000_000) * rate.textOutPerMillion;
-        const denom = Math.max(0.000001, audioInUsd + cachedUsd + textInUsd + audioOutUsd + textOutUsd);
+        const b = computeLiveCostBreakdown(rate, sessionTokenSplit);
+        const textInTotalUsd = b.textInUSD + b.residualUSD;
+        const denom = Math.max(0.000001, b.knownUSD + b.residualUSD);
         return [
-          { key: "audio-in", label: "Audio in", value: formatCents(audioInUsd), ratio: audioInUsd / denom },
-          { key: "cached-in", label: "Context cache", value: formatCents(cachedUsd), ratio: cachedUsd / denom },
-          { key: "text-in", label: "Text / tools in", value: formatCents(textInUsd), ratio: textInUsd / denom },
-          { key: "audio-out", label: "Audio out", value: formatCents(audioOutUsd), ratio: audioOutUsd / denom },
-          { key: "text-out", label: "Text / thoughts", value: formatCents(textOutUsd), ratio: textOutUsd / denom },
+          { key: "audio-in", label: "Audio in", value: formatCents(b.audioInUSD), ratio: b.audioInUSD / denom },
+          { key: "cached-in", label: "Context cache", value: formatCents(b.cachedInUSD), ratio: b.cachedInUSD / denom },
+          { key: "text-in", label: "Text / tools in", value: formatCents(textInTotalUsd), ratio: textInTotalUsd / denom },
+          { key: "audio-out", label: "Audio out", value: formatCents(b.audioOutUSD), ratio: b.audioOutUSD / denom },
+          { key: "text-out", label: "Text / thoughts", value: formatCents(b.textOutUSD), ratio: b.textOutUSD / denom },
         ].filter((r) => r.ratio > 0 || r.key === "audio-in" || r.key === "audio-out");
       }
     }
