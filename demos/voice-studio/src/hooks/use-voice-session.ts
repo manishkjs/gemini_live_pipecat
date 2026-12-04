@@ -10,8 +10,8 @@ import {
   isAmbientMixerActive,
   isGeminiClonedVoice,
   reconcileVoiceForEngine,
+  reconcileVoiceForLiveModel,
   reconcileVoiceForPersona,
-  resolveLiveModelForVoiceSelection,
   supportsGeminiClone,
   newSessionId,
   transcriptText,
@@ -528,15 +528,15 @@ export function useVoiceSession() {
         personaId: value as PersonaId,
         voice: personaVoice,
       };
-      const resolvedVoice = reconcileVoiceForEngine(nextDraft, current.engine);
-      const resolvedModel =
+      const engineVoice = reconcileVoiceForEngine(nextDraft, current.engine);
+      const resolvedVoice =
         current.engine === "live"
-          ? resolveLiveModelForVoiceSelection(current.model, resolvedVoice)
-          : current.model;
+          ? reconcileVoiceForLiveModel(current.model, engineVoice)
+          : engineVoice;
       return {
         ...nextDraft,
         voice: resolvedVoice,
-        model: resolvedModel,
+        model: current.model,
         ttsStyle: vd.ttsStyle,
         ttsPaceLabel: vd.ttsPaceLabel,
         ttsAccent: vd.ttsAccent,
@@ -556,16 +556,16 @@ export function useVoiceSession() {
     if (active) return;
     const nextEngine = value as Engine;
     setSettings((current) => {
-      const nextVoice = reconcileVoiceForEngine(current, nextEngine);
-      const nextModel =
+      const engineVoice = reconcileVoiceForEngine(current, nextEngine);
+      const nextVoice =
         nextEngine === "live"
-          ? resolveLiveModelForVoiceSelection(current.model, nextVoice)
-          : current.model;
+          ? reconcileVoiceForLiveModel(current.model, engineVoice)
+          : engineVoice;
       return {
         ...current,
         engine: nextEngine,
         voice: nextVoice,
-        model: nextModel,
+        model: current.model,
       };
     });
     resetConversation();

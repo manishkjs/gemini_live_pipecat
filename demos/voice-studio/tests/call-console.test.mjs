@@ -556,4 +556,7 @@ test('buildPostCallSummary formats final cost, tokens, duration, median TTFB, an
     gateStats: { count: 0, ignoredCount: 0 },
   });
   assert.equal(liveSummaryWithCachedField.tokensDetail, '9,000 in · 1,000 out');
+
+  assert.equal(cc.formatVoiceShortLabel('Gemini-Clone-Female'), 'Female · Gemini Clone');
+  assert.equal(cc.formatVoiceShortLabel('Gemini-Clone-Male'), 'Manish · Gemini Clone');
 });

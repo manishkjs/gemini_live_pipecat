@@ -948,13 +948,14 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   );
                 })()}
 
-                {settings.voice === "Gemini-Clone-Male" && (
+                {isGeminiClonedVoice(settings.voice) && (
                   <div className="cfg-subcard">
                     <div className="cfg-subcard-head">
                       <span className="cfg-subcard-title">
+                        {settings.voice === "Gemini-Clone-Female" ? "Female" : "Manish"} ·{" "}
                         {isGemini4Live
-                          ? "Manish · Gemini 4 Live Voice Clone (AI Studio voicekey)"
-                          : "Manish · Gemini 3.8 Live Voice Clone (24 kHz 16-bit mono WAV)"}
+                          ? "Gemini 4 Live Voice Clone (AI Studio voicekey)"
+                          : "Gemini 3.8 Live Voice Clone (24 kHz 16-bit mono WAV)"}
                       </span>
                       <span className="mono-pill">
                         {isGemini4Live ? "VoiceConfig.voice" : "ReplicatedVoiceConfig"}

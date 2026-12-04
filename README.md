@@ -152,7 +152,9 @@ cd gemini_live_pipecat
    CLONE_TTS_VOICE_KEY_MALE="/path/to/voice_cloning_key_m.txt"
    CLONE_TTS_VOICE_KEY_FEMALE="/path/to/voice_cloning_key_f.txt"
    GEMINI_TTS_VOICE_KEY_MALE="/path/to/gemini_3_8_voicekey_m.txt"
+   GEMINI_TTS_VOICE_KEY_FEMALE="/path/to/gemini_3_8_voicekey_f.txt"
    GEMINI_LIVE_VOICE_SAMPLE_MALE="/path/to/manish_reference_24k.wav"
+   GEMINI_LIVE_VOICE_SAMPLE_FEMALE="/path/to/female_reference_24k.wav"
 
    # Optional: LangSmith Tracing Configuration
    LANGSMITH_API_KEY="lsv2_pt_..."

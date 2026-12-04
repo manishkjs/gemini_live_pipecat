@@ -17,10 +17,14 @@ import voice_profiles
 
 class TestGeminiCloneSelection(unittest.TestCase):
     def test_gemini_clone_is_not_mistaken_for_a_chirp_clone(self):
-        self.assertTrue(voice_profiles.is_gemini_clone_voice("Gemini-Clone-Male"))
-        self.assertFalse(voice_profiles.is_custom_clone_voice("Gemini-Clone-Male"))
-        self.assertFalse(voice_profiles.is_male_clone_voice("Gemini-Clone-Male"))
-        self.assertIsNone(voice_profiles.resolve_clone_key("Gemini-Clone-Male"))
+        for voice in ("Gemini-Clone-Male", "Gemini-Clone-Female"):
+            self.assertTrue(voice_profiles.is_gemini_clone_voice(voice))
+            self.assertFalse(voice_profiles.is_custom_clone_voice(voice))
+            self.assertFalse(voice_profiles.is_male_clone_voice(voice))
+            self.assertFalse(voice_profiles.is_female_clone_voice(voice))
+            self.assertIsNone(voice_profiles.resolve_clone_key(voice))
+        self.assertEqual(voice_profiles.voice_gender("Gemini-Clone-Female"), "female")
+        self.assertEqual(voice_profiles.voice_gender("Gemini-Clone-Male"), "male")
 
     def test_named_and_chirp_voices_never_load_the_gemini_key(self):
         with patch.object(voice_profiles, "load_gemini_voice_key") as load:
@@ -32,8 +36,9 @@ class TestGeminiCloneSelection(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
             f.write("  voicekey_CAESfake  \n")
         try:
-            with patch.dict(os.environ, {"GEMINI_TTS_VOICE_KEY_MALE": f.name}):
+            with patch.dict(os.environ, {"GEMINI_TTS_VOICE_KEY_MALE": f.name, "GEMINI_TTS_VOICE_KEY_FEMALE": f.name}):
                 self.assertEqual(voice_profiles.resolve_gemini_voice_key("Gemini-Clone-Male"), "voicekey_CAESfake")
+                self.assertEqual(voice_profiles.resolve_gemini_voice_key("Gemini-Clone-Female"), "voicekey_CAESfake")
         finally:
             os.unlink(f.name)
 
@@ -249,6 +254,7 @@ class TestGeminiCloneSpeechConfig(unittest.TestCase):
 class TestGeminiLiveReplicatedVoice(unittest.TestCase):
     def test_live_replicated_voice_detection_and_manish_sample(self):
         self.assertTrue(voice_profiles.is_live_replicated_voice("Gemini-Clone-Male"))
+        self.assertTrue(voice_profiles.is_live_replicated_voice("Gemini-Clone-Female"))
         self.assertTrue(voice_profiles.is_live_replicated_voice("Custom-Live-Voice"))
         self.assertFalse(voice_profiles.is_live_replicated_voice("Puck"))
         self.assertFalse(voice_profiles.is_live_replicated_voice("Custom-Male"))
@@ -256,10 +262,14 @@ class TestGeminiLiveReplicatedVoice(unittest.TestCase):
         with tempfile.NamedTemporaryFile("wb", suffix=".wav", delete=False) as f:
             f.write(b"RIFF\x24\x00\x00\x00WAVEfmt ")
         try:
-            with patch.dict(os.environ, {"GEMINI_LIVE_VOICE_SAMPLE_MALE": f.name}):
-                sample = voice_profiles.load_gemini_live_voice_sample("Gemini-Clone-Male")
-                self.assertIsNotNone(sample)
-                self.assertTrue(sample.startswith(b"RIFF"))
+            with patch.dict(
+                os.environ,
+                {"GEMINI_LIVE_VOICE_SAMPLE_MALE": f.name, "GEMINI_LIVE_VOICE_SAMPLE_FEMALE": f.name},
+            ):
+                for voice in ("Gemini-Clone-Male", "Gemini-Clone-Female"):
+                    sample = voice_profiles.load_gemini_live_voice_sample(voice)
+                    self.assertIsNotNone(sample)
+                    self.assertTrue(sample.startswith(b"RIFF"))
                 self.assertIsNone(voice_profiles.load_gemini_live_voice_sample("Puck"))
         finally:
             os.unlink(f.name)

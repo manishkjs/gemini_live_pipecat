@@ -103,7 +103,10 @@ def is_custom_clone_voice(voice: Optional[str]) -> bool:
 # bound to the AI Studio GEMINI_API_KEY project. It is server-managed: the
 # browser selects it by name and never sees or sends the key.
 # ---------------------------------------------------------------------------
-GEMINI_CLONE_VOICES: Dict[str, str] = {"Gemini-Clone-Male": "male"}
+GEMINI_CLONE_VOICES: Dict[str, str] = {
+    "Gemini-Clone-Female": "female",
+    "Gemini-Clone-Male": "male",
+}
 GEMINI_CLONE_TTS_MODELS = frozenset({"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"})
 _GEMINI_KEY_FILES = {"male": "gemini_3_8_voicekey_m.txt", "female": "gemini_3_8_voicekey_f.txt"}
 
@@ -169,7 +172,10 @@ def resolve_gemini_voice_key(voice: Optional[str]) -> Optional[str]:
 
 
 LIVE_CUSTOM_VOICE_ID = "Custom-Live-Voice"
-_GEMINI_LIVE_SAMPLE_FILES = {"male": "manish_reference_24k.wav"}
+_GEMINI_LIVE_SAMPLE_FILES = {
+    "male": "manish_reference_24k.wav",
+    "female": "female_reference_24k.wav",
+}
 
 
 def is_live_replicated_voice(voice: Optional[str]) -> bool:

@@ -58,7 +58,7 @@ export const PERSONAS: Persona[] = [
   {
     id: "debt-collector", name: "Debt Collector", agentName: "Meera", color: "#d5f580",
     portrait: "/personas/meera.webp",
-    defaultVoice: "Aoede",
+    defaultVoice: "Gemini-Clone-Female",
     description: "A blunt, impatient recovery call. Zero patience for payment excuses.",
     userRole: "You’re an overdue borrower facing a no-nonsense recovery officer.",
     opening: "Aaj poora payment karna mushkil hai, kya thoda time mil sakta hai?",
@@ -69,7 +69,7 @@ export const PERSONAS: Persona[] = [
   {
     id: "reservation-agent", name: "Cymbal Kart Buddy", agentName: "Kavya", color: "#90c8ed",
     portrait: "/personas/kavya.webp",
-    defaultVoice: "Kore",
+    defaultVoice: "Gemini-Clone-Female",
     architectureLocked: true,
     architectureNote: "Cymbal Kart Smartglasses · 15 Tools + Header/Footer System Cards",
     description: "AI companion on Cymbal Kart Smartglasses. Vision, calls, meal planning, health, meetings & Header/Footer recency cards.",
@@ -94,7 +94,7 @@ export const PERSONAS: Persona[] = [
   {
     id: "ai-companion", name: "AI Companion", agentName: "Aisha", color: "#f0b7a5",
     portrait: "/personas/aisha.webp",
-    defaultVoice: "Aoede",
+    defaultVoice: "Gemini-Clone-Female",
     description: "Sultry, witty, and funny conversation with love, playful teasing, and ownership.",
     userRole: "You’re catching up with Aisha, your sultry and witty girlfriend.",
     opening: "Suno Aisha, aaj din bohot exhausting tha... bohot thak gaya hoon.",
@@ -122,7 +122,7 @@ export const PERSONAS: Persona[] = [
     agentName: "Ananya",
     color: "#00d09c",
     portrait: "/personas/ananya.webp",
-    defaultVoice: "Aoede",
+    defaultVoice: "Gemini-Clone-Female",
     architectureLocked: true,
     architectureNote: "Cymbal Investments · Portfolio, NAV & SIP Tools",
     description: "Senior Mutual Fund & Wealth Advisor at Cymbal Investments. Manages portfolios, scheme NAVs, and SIP orders.",
@@ -142,7 +142,7 @@ export const PERSONAS: Persona[] = [
     architectureNote:
       "VIP Outbound Concierge · 1-Tool Appointment Booking",
     portrait: "/personas/pragya.webp",
-    defaultVoice: "Kore",
+    defaultVoice: "Gemini-Clone-Female",
     description: "VIP outbound sales concierge from Lamborghini India. Inviting client for private Lounge viewing & test drive.",
     userRole: "You’re a client who enquired about Lamborghini supercars.",
     opening: "Haan Pragya, maine website par enquiry drop ki thi. Showroom visit ke liye kya slots available hain?",
@@ -164,7 +164,7 @@ export const PERSONAS: Persona[] = [
     architectureLocked: true,
     architectureNote: "Book My Trip · 6 Tools + 8 Server-Pushed Prompt Cards · Live context_update tool swaps",
     portrait: "/personas/tara.webp",
-    defaultVoice: "Sulafat",
+    defaultVoice: "Gemini-Clone-Female",
     description: "Book My Trip flight-booking concierge. Searches, picks flights, takes traveller details and sends the payment link.",
     userRole: "You’re calling Book My Trip to book a domestic flight in India.",
     opening: "Hindi please. Mujhe Delhi se Mumbai ki flight chahiye, agle Friday ko, round trip, Monday ko wapas.",
@@ -178,7 +178,7 @@ export const PERSONAS: Persona[] = [
   {
     id: "custom", name: "Custom Agent", agentName: "your agent", color: "#bac4ca",
     portrait: null,
-    defaultVoice: "Puck",
+    defaultVoice: "Gemini-Clone-Female",
     description: "Bring your own instructions. Make it yours.",
     userRole: "Your instructions. Your conversation.",
     opening: "", journey: [], prompt: "",

@@ -1058,7 +1058,7 @@ test('gemma-4-26b-a4b-it-maas is listed in Cascade LLMs, clamps skip_stt=false, 
   });
   assert.equal(taraVertexReq.body.tools, undefined);
   assert.equal(vs.arePersonaToolsEditable({ ...vs.DEFAULT_SETTINGS, engine: 'live', personaId: 'travel-concierge', model: 'gemini-3.8-live' }), false);
-  assert.equal(vs.arePersonaToolsEditable({ ...vs.DEFAULT_SETTINGS, engine: 'live', personaId: 'travel-concierge', model: 'gemini-3.8-live-aistudio' }), true);
+  assert.equal(vs.arePersonaToolsEditable({ ...vs.DEFAULT_SETTINGS, engine: 'live', personaId: 'travel-concierge', model: 'gemini-3.8-live-aistudio', voice: 'Aoede' }), true);
   assert.equal(vs.arePersonaToolsEditable({ ...vs.DEFAULT_SETTINGS, engine: 'cascade', personaId: 'travel-concierge', model: 'gemini-3.8-live' }), true);
 
   const connectUrl = vs.buildConnectUrl({
