@@ -589,9 +589,11 @@ export function buildPostCallSummary(input: PostCallSummaryInput): PostCallSumma
     ? input.cascadeCost.stages.find((s) => s.stage === "llm")
     : undefined;
   const cachedTok =
-    input.tokenSplit.cachedIn > 0
-      ? input.tokenSplit.cachedIn
-      : (llmStage?.cached_tokens ?? 0);
+    input.engine === "cascade"
+      ? input.tokenSplit.cachedIn > 0
+        ? input.tokenSplit.cachedIn
+        : (llmStage?.cached_tokens ?? 0)
+      : 0;
   const cacheDenom = inTok > 0 ? inTok : (llmStage?.prompt_tokens ?? 0);
   const cacheSuffix =
     cachedTok > 0 && cacheDenom > 0

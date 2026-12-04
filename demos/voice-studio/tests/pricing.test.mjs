@@ -325,32 +325,42 @@ test('a response with no modality detail at all is still flagged as estimated', 
   assert.ok(result.totalUSD > 0);
 });
 
-test('Live calculateTurnCost and computeLiveCostBreakdown reconcile identically with cached tokens (D1)', () => {
+test('Gemini Live bills 100% full input rates (no cache discount) and header/drawer reconcile exactly', () => {
   const model = 'gemini-4-live';
   const card = getLiveRateCard(model);
   const turns = [
     { prompt_token_count: 4500, response_token_count: 800, cached_content_token_count: 0, prompt_details: { text: 3000, audio: 1500 }, response_details: { text: 100, audio: 700 } },
     { prompt_token_count: 6800, response_token_count: 900, cached_content_token_count: 3800, prompt_details: { text: 3200, audio: 3600 }, response_details: { text: 120, audio: 780 } },
-    { prompt_token_count: 10200, response_token_count: 850, cached_content_token_count: 7900, prompt_details: { text: 3400, audio: 6800 }, response_details: { text: 110, audio: 740 } },
+    { prompt_token_count: 10200, response_token_count: 950, cached_content_token_count: 7900, prompt_details: { text: 3400, audio: 6800 }, response_details: { text: 110, audio: 740 } },
   ];
   let headerTotal = 0;
   let split = EMPTY_TOKEN_SPLIT;
   for (const u of turns) {
     const turnCost = calculateTurnCost(model, u);
-    assert.ok(turnCost);
+    const uncachedBaseline = calculateTurnCost(model, { ...u, cached_content_token_count: 0 });
+    assert.ok(turnCost && uncachedBaseline);
+    // Gemini Live gets ZERO context caching discount: cached_content_token_count must not lower USD.
+    assert.equal(turnCost.cachedInUSD, 0);
+    assert.equal(turnCost.totalUSD, uncachedBaseline.totalUSD);
     headerTotal += turnCost.totalUSD;
     split = accumulateSplit(split, u);
   }
   const drawer = computeLiveCostBreakdown(card, split);
-  const drawerTotal = drawer.knownUSD + drawer.residualUSD;
-  assert.ok(drawer.cachedInUSD > 0);
+  const drawerTotal = drawer.knownUSD + drawer.residualUSD + drawer.residualOutUSD;
+  assert.equal(drawer.cachedInUSD, 0);
+  // Turn 3 had 950 response tokens vs 850 attributed -> 100 residualOut tokens billed in both header and drawer.
+  assert.ok(drawer.residualOutUSD > 0);
   // Exact zero-delta identity between multi-turn header total and session drawer sum:
   assert.ok(
     Math.abs(headerTotal - drawerTotal) < 1e-12,
     `Expected exact header/drawer parity, got header=${headerTotal} drawer=${drawerTotal}`,
   );
-  // Reject invalid cached_content_token_count > prompt_token_count
-  assert.equal(calculateTurnCost(model, { prompt_token_count: 500, response_token_count: 100, cached_content_token_count: 501 }), null);
+  // Gemini Live ignores cached_content_token_count completely (even if malformed) so header and drawer never diverge.
+  const malformedCached = calculateTurnCost(model, { prompt_token_count: 500, response_token_count: 100, cached_content_token_count: 501 });
+  const baseline = calculateTurnCost(model, { prompt_token_count: 500, response_token_count: 100 });
+  assert.ok(malformedCached && baseline);
+  assert.equal(malformedCached.totalUSD, baseline.totalUSD);
+  assert.equal(malformedCached.cachedInUSD, 0);
 });
 
 test('getGemini38TtsRateLabel rolls over on 2027-01-01 (D3)', () => {
