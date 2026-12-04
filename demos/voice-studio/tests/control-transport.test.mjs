@@ -13,7 +13,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildConnectRequest, DEFAULT_SETTINGS } from '../src/lib/voice-session.ts';
 
-const BASE = { ...DEFAULT_SETTINGS, backendUrl: 'https://voice.example.com', language: 'hi-IN' };
+// Neutral prebuilt baseline voice so model/ttsModel/ttsPace controls can be probed independently
+// of the default Gemini-Clone-Female voice (which constrains model/ttsModel to clone-capable models).
+const BASE = { ...DEFAULT_SETTINGS, backendUrl: 'https://voice.example.com', language: 'hi-IN', voice: 'Aoede' };
 
 /**
  * How each setting reaches the backend, per engine.

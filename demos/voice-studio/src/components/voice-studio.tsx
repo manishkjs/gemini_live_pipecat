@@ -17,12 +17,16 @@ import {
 import ObservabilityDrawer from "./observability-drawer";
 import CallDock from "./studio/call-dock";
 import CastRail from "./studio/cast-rail";
-import { BrandWaveIcon, CloseIcon, ConsoleActivityIcon, SlidersIcon } from "./studio/console-icons";
+import { BrandWaveIcon, CloseIcon, ConsoleActivityIcon, SlidersIcon, SparklesIcon } from "./studio/console-icons";
 import ContextCompressionToast from "./studio/context-compression-toast";
 import LiveCallStage from "./studio/live-call-stage";
 import PreCallCard from "./studio/pre-call-card";
 import SettingsDialog from "./studio/settings-dialog";
 import ToolInjectionToast from "./studio/tool-injection-toast";
+import WhatsNewModal, {
+  persistWhatsNewDismissed,
+  readWhatsNewDismissed,
+} from "./studio/whats-new-modal";
 import "./voice-studio.css";
 
 const PAGE_LOAD_VISIT_ID = newSessionId();
@@ -43,6 +47,7 @@ function formatElapsed(sec: number): string {
 export default function VoiceStudio({ sourceDownload = false }: { sourceDownload?: boolean }) {
   const studio = useVoiceSession();
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(() => !readWhatsNewDismissed());
   const [visitCount, setVisitCount] = useState<number | null>(null);
   const [flash, setFlash] = useState<FlashNotice | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
@@ -118,18 +123,30 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
     return () => mq.removeEventListener("change", sync);
   }, []);
 
+  const closeWhatsNew = useCallback(() => {
+    persistWhatsNewDismissed();
+    setWhatsNewOpen(false);
+    requestAnimationFrame(() => document.getElementById("btn-whats-new")?.focus());
+  }, []);
+
   // Manage background inert state & Escape / Tab focus trap for modal layers.
-  const mobileConsoleModal = consoleOpen && isMobileViewport && !settingsOpen;
+  const mobileConsoleModal = consoleOpen && isMobileViewport && !settingsOpen && !whatsNewOpen;
   useEffect(() => {
     const mainEl = mainColRef.current;
     if (mainEl) {
-      (mainEl as HTMLDivElement & { inert?: boolean }).inert = settingsOpen || mobileConsoleModal;
+      (mainEl as HTMLDivElement & { inert?: boolean }).inert =
+        whatsNewOpen || settingsOpen || mobileConsoleModal;
     }
-  }, [settingsOpen, mobileConsoleModal]);
+  }, [whatsNewOpen, settingsOpen, mobileConsoleModal]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (whatsNewOpen) {
+          e.preventDefault();
+          closeWhatsNew();
+          return;
+        }
         if (settingsOpen) {
           setSettingsOpen(false);
           requestAnimationFrame(() => document.getElementById("btn-settings")?.focus());
@@ -143,11 +160,13 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
       }
 
       if (e.key === "Tab") {
-        const modalRoot = settingsOpen
-          ? document.getElementById("settings-dialog")
-          : mobileConsoleModal
-            ? document.getElementById("console-rail")
-            : null;
+        const modalRoot = whatsNewOpen
+          ? document.getElementById("whats-new-dialog")
+          : settingsOpen
+            ? document.getElementById("settings-dialog")
+            : mobileConsoleModal
+              ? document.getElementById("console-rail")
+              : null;
         if (!modalRoot) return;
         const focusables = Array.from(
           modalRoot.querySelectorAll<HTMLElement>(
@@ -157,10 +176,14 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const activeEl = document.activeElement;
+        if (!activeEl || !modalRoot.contains(activeEl) || activeEl === modalRoot) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && activeEl === first) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && activeEl === last) {
           e.preventDefault();
           first.focus();
         }
@@ -168,7 +191,7 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [consoleOpen, mobileConsoleModal, setSettingsOpen, settingsOpen]);
+  }, [closeWhatsNew, consoleOpen, mobileConsoleModal, setSettingsOpen, settingsOpen, whatsNewOpen]);
 
   // Record studio visit non-blockingly.
   useEffect(() => {
@@ -343,6 +366,21 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
               <button
                 type="button"
                 className="ghost-btn"
+                id="btn-whats-new"
+                aria-label="What's new"
+                title="What's new in this demo"
+                aria-haspopup="dialog"
+                aria-expanded={whatsNewOpen}
+                aria-controls="whats-new-dialog"
+                onClick={() => setWhatsNewOpen(true)}
+              >
+                <SparklesIcon />
+                <span className="btn-text">What&apos;s new</span>
+              </button>
+
+              <button
+                type="button"
+                className="ghost-btn"
                 id="btn-console"
                 aria-label="Observability"
                 title="Observability"
@@ -468,7 +506,7 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
           engine={settings.engine}
           active={active}
           isMobileModal={mobileConsoleModal}
-          inert={settingsOpen}
+          inert={whatsNewOpen || settingsOpen}
           persona={persona}
           settings={settings}
           messages={messages}
@@ -499,6 +537,11 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
       <ToolInjectionToast
         event={studio.toolInjection}
         onDismiss={studio.dismissToolInjection}
+      />
+
+      <WhatsNewModal
+        open={whatsNewOpen}
+        onClose={closeWhatsNew}
       />
     </>
   );

@@ -172,6 +172,7 @@ export function formatSessionCents(input: SessionCostSummaryInput): string {
 /** Shortens verbose voice identifiers for compact badges and portrait captions. */
 export function formatVoiceShortLabel(voice: string): string {
   if (!voice) return "Default";
+  if (voice === "Gemini-Clone-Female") return "Female · Gemini Clone";
   if (isGeminiClonedVoice(voice)) return "Manish · Gemini Clone";
   if (isLiveCustomVoice(voice)) return "Custom 24 kHz Clone";
   if (voice === "Custom-Male") return "Chirp3 Clone (M)";
@@ -589,9 +590,11 @@ export function buildPostCallSummary(input: PostCallSummaryInput): PostCallSumma
     ? input.cascadeCost.stages.find((s) => s.stage === "llm")
     : undefined;
   const cachedTok =
-    input.tokenSplit.cachedIn > 0
-      ? input.tokenSplit.cachedIn
-      : (llmStage?.cached_tokens ?? 0);
+    input.engine === "cascade"
+      ? input.tokenSplit.cachedIn > 0
+        ? input.tokenSplit.cachedIn
+        : (llmStage?.cached_tokens ?? 0)
+      : 0;
   const cacheDenom = inTok > 0 ? inTok : (llmStage?.prompt_tokens ?? 0);
   const cacheSuffix =
     cachedTok > 0 && cacheDenom > 0

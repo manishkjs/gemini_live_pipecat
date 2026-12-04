@@ -134,45 +134,46 @@ export interface UsageTokenData {
 export interface LiveCostBreakdown {
   audioInUSD: number;
   textInUSD: number;
+  /** Always `0` on Gemini Live (no context caching discounts; caching applies only to Cascade LLMs). */
   cachedInUSD: number;
   audioOutUSD: number;
   thoughtsUSD: number;
   textOutUSD: number;
   residualUSD: number;
+  residualOutUSD: number;
   knownUSD: number;
 }
 
 /**
- * Single source of truth for Live token-to-USD breakdown, shared by both
+ * Single source of truth for Gemini Live token-to-USD breakdown, shared by both
  * `calculateTurnCost` (session header / turn chips) and the Observability Drawer.
- * Implicit prefix caching discounts leading text tokens first (at 10%), then any
- * overflow against audio tokens (at 10%). When `cachedIn === 0`, all input tokens
- * bill at full rate.
+ *
+ * Gemini Live API does NOT offer context caching discounts: every input token
+ * (system instructions, tools, audio/text history) is billed at 100% standard
+ * input rates regardless of `cached_content_token_count`. Implicit 90% prefix
+ * caching discounts apply only to the Cascade LLM stage (`server/cascade_pricing.py`).
  */
 export function computeLiveCostBreakdown(card: LiveRateCard, split: TokenSplit): LiveCostBreakdown {
-  const hasExplicitCacheSplit =
-    (split.cachedTextIn ?? 0) > 0 || (split.cachedAudioIn ?? 0) > 0 || split.cachedIn === 0;
-  const cachedTextIn = hasExplicitCacheSplit
-    ? Math.min(split.cachedTextIn ?? 0, split.textIn)
-    : Math.min(split.cachedIn, split.textIn);
-  const cachedAudioIn = hasExplicitCacheSplit
-    ? Math.min(split.cachedAudioIn ?? 0, split.audioIn)
-    : Math.min(Math.max(0, split.cachedIn - cachedTextIn), split.audioIn);
-  const cachedResidualIn = Math.min(Math.max(0, split.cachedIn - cachedTextIn - cachedAudioIn), split.residualIn);
-  const uncachedTextIn = Math.max(0, split.textIn - cachedTextIn);
-  const uncachedAudioIn = Math.max(0, split.audioIn - cachedAudioIn);
-  const uncachedResidualIn = Math.max(0, split.residualIn - cachedResidualIn);
-  const audioInUSD = (uncachedAudioIn * card.audioInPerMillion) / 1_000_000;
-  const textInUSD = (uncachedTextIn * card.textInPerMillion) / 1_000_000;
-  const cachedInUSD =
-    ((cachedTextIn + cachedResidualIn) * (card.textInPerMillion * 0.1) +
-      cachedAudioIn * (card.audioInPerMillion * 0.1)) / 1_000_000;
+  const audioInUSD = (split.audioIn * card.audioInPerMillion) / 1_000_000;
+  const textInUSD = (split.textIn * card.textInPerMillion) / 1_000_000;
+  const cachedInUSD = 0;
   const audioOutUSD = (split.audioOut * card.audioOutPerMillion) / 1_000_000;
   const thoughtsUSD = (split.thoughtsOut * card.textOutPerMillion) / 1_000_000;
   const textOutUSD = (split.textOut * card.textOutPerMillion) / 1_000_000;
-  const residualUSD = (uncachedResidualIn * card.textInPerMillion) / 1_000_000;
-  const knownUSD = audioInUSD + textInUSD + cachedInUSD + audioOutUSD + textOutUSD;
-  return { audioInUSD, textInUSD, cachedInUSD, audioOutUSD, thoughtsUSD, textOutUSD, residualUSD, knownUSD };
+  const residualUSD = (split.residualIn * card.textInPerMillion) / 1_000_000;
+  const residualOutUSD = (split.residualOut * card.audioOutPerMillion) / 1_000_000;
+  const knownUSD = audioInUSD + textInUSD + audioOutUSD + textOutUSD;
+  return {
+    audioInUSD,
+    textInUSD,
+    cachedInUSD,
+    audioOutUSD,
+    thoughtsUSD,
+    textOutUSD,
+    residualUSD,
+    residualOutUSD,
+    knownUSD,
+  };
 }
 
 export interface TurnCostResult {
@@ -229,7 +230,6 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
     usage.prompt_token_count,
     usage.response_token_count,
     usage.thoughts_token_count,
-    usage.cached_content_token_count,
     usage.total_token_count,
   ];
   const details = [...Object.values(usage.prompt_details ?? {}), ...Object.values(usage.response_details ?? {})];
@@ -238,8 +238,6 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
   const attributedIn = split.audioIn + split.textIn + split.videoIn;
   const attributedOut = split.audioOut + (split.textOut - split.thoughtsOut) + split.videoOut;
   if ((usage.prompt_token_count != null && attributedIn > usage.prompt_token_count) ||
-      (usage.cached_content_token_count != null && usage.prompt_token_count != null &&
-       usage.cached_content_token_count > usage.prompt_token_count) ||
       (usage.response_token_count != null && attributedOut > usage.response_token_count)) return null;
   const {
     audioInUSD,
@@ -249,29 +247,21 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
     thoughtsUSD,
     textOutUSD,
     residualUSD,
+    residualOutUSD,
     knownUSD,
   } = computeLiveCostBreakdown(card, split);
   const incomplete = split.videoIn > 0 || split.videoOut > 0;
   // Unknown modalities have a range when all present modalities are priced.
   // When unpriced modalities (video/image) are present, the total is incomplete
   // and must never be presented as a finite min/max range.
-  const cachedResidualIn = Math.min(
-    Math.max(0, split.cachedIn - (split.cachedTextIn ?? 0) - (split.cachedAudioIn ?? 0)),
-    split.residualIn,
-  );
-  const uncachedResidualIn = Math.max(0, split.residualIn - cachedResidualIn);
-  const minInRate = Math.min(card.textInPerMillion, card.audioInPerMillion);
-  const maxInRate = Math.max(card.textInPerMillion, card.audioInPerMillion);
   const minUSD = incomplete ? null : knownUSD
-    + (cachedResidualIn * (minInRate - card.textInPerMillion) * 0.1
-      + uncachedResidualIn * minInRate
+    + (split.residualIn * Math.min(card.textInPerMillion, card.audioInPerMillion)
       + split.residualOut * Math.min(card.textOutPerMillion, card.audioOutPerMillion)) / 1_000_000;
   const maxUSD = incomplete ? null : knownUSD
-    + (cachedResidualIn * (maxInRate - card.textInPerMillion) * 0.1
-      + uncachedResidualIn * maxInRate
+    + (split.residualIn * Math.max(card.textInPerMillion, card.audioInPerMillion)
       + split.residualOut * Math.max(card.textOutPerMillion, card.audioOutPerMillion)) / 1_000_000;
   return {
-    totalUSD: knownUSD + residualUSD + split.residualOut * card.audioOutPerMillion / 1_000_000,
+    totalUSD: knownUSD + residualUSD + residualOutUSD,
     minUSD, maxUSD, audioInUSD, textInUSD, cachedInUSD, audioOutUSD, textOutUSD,
     thoughtsTokens: split.thoughtsOut, thoughtsUSD,
     residualTokens: split.residualIn, residualOutputTokens: split.residualOut, residualUSD,
@@ -334,12 +324,8 @@ export function estimateTokens(text: string): number {
 export interface TokenSplit {
   textIn: number;
   audioIn: number;
-  /** Cached prompt tokens (`cached_content_token_count`), subset of `totalIn`. */
+  /** Cached prompt tokens (`cached_content_token_count`), subset of `totalIn` (Cascade LLM only). */
   cachedIn: number;
-  /** Per-turn accumulated cached text tokens so session drawer equals sum of turn costs. */
-  cachedTextIn?: number;
-  /** Per-turn accumulated cached audio tokens so session drawer equals sum of turn costs. */
-  cachedAudioIn?: number;
   /** Input video/image tokens (`prompt_tokens_details[VIDEO|IMAGE]`). */
   videoIn: number;
   /** Billed on input but unattributed to any modality by the server. */
@@ -358,8 +344,6 @@ export const EMPTY_TOKEN_SPLIT: TokenSplit = {
   textIn: 0,
   audioIn: 0,
   cachedIn: 0,
-  cachedTextIn: 0,
-  cachedAudioIn: 0,
   videoIn: 0,
   residualIn: 0,
   textOut: 0,
@@ -405,15 +389,11 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   const promptTotal = num(usage.prompt_token_count);
   const responseTotal = num(usage.response_token_count);
   const cachedIn = Math.min(promptTotal || Number.MAX_SAFE_INTEGER, num(usage.cached_content_token_count));
-  const cachedTextIn = Math.min(cachedIn, textIn);
-  const cachedAudioIn = Math.min(Math.max(0, cachedIn - cachedTextIn), audioIn);
 
   return {
     textIn: acc.textIn + textIn,
     audioIn: acc.audioIn + audioIn,
     cachedIn: acc.cachedIn + cachedIn,
-    cachedTextIn: (acc.cachedTextIn ?? 0) + cachedTextIn,
-    cachedAudioIn: (acc.cachedAudioIn ?? 0) + cachedAudioIn,
     videoIn: acc.videoIn + videoIn,
     residualIn: acc.residualIn + Math.max(0, promptTotal - textIn - audioIn - videoIn),
     // Per Google Gemini pricing, thoughts_token_count is billed at the Output Text rate ($4.50/1M)

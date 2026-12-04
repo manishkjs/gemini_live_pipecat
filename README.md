@@ -57,7 +57,7 @@ The **Voice Studio** is a real-time, dark-mode conversational workspace engineer
    For structured multi-phase workflows, the **SOP Phase Bar** and **Booking State Card** automatically advance through numbered milestones (`1. Opening` → `2. Discovery` → `3. PIN Code` → `4. Confirmed Booking`), driven by server-side `PhaseCard` and `CallSlots` state updates.
 
 8. **Monitor Real-Time Live & Cascade Token Cost Ledgers:**
-   Track turn-by-turn and cumulative session token spend across both **Gemini Live** (text/audio input, cached tokens, output audio/text, reasoning thoughts, and unpriced Live Avatar `VIDEO` token flagging) and **Cascade Mode** (STT audio seconds, LLM tokens, and TTS characters).
+   Track turn-by-turn and cumulative session token spend across both **Gemini Live** (full-rate text/audio input with no context caching discount, output audio/text, reasoning thoughts, and unpriced Live Avatar `VIDEO` token flagging) and **Cascade Mode** (STT audio seconds, LLM tokens with 90% implicit prefix caching discount, and TTS audio tokens/characters).
 
 9. **Inspect Live Observability & Telemetry:**
    Click **Observability** at the top right to open the telemetry drawer for live TTFB gauges, turn-by-turn latency stage waterfalls, and direct links to public **LangSmith** trace graphs. The header also displays the live **Studio Visit Counter** backed by Google Cloud Firestore (`v2v-demo-visits`).
@@ -152,7 +152,9 @@ cd gemini_live_pipecat
    CLONE_TTS_VOICE_KEY_MALE="/path/to/voice_cloning_key_m.txt"
    CLONE_TTS_VOICE_KEY_FEMALE="/path/to/voice_cloning_key_f.txt"
    GEMINI_TTS_VOICE_KEY_MALE="/path/to/gemini_3_8_voicekey_m.txt"
+   GEMINI_TTS_VOICE_KEY_FEMALE="/path/to/gemini_3_8_voicekey_f.txt"
    GEMINI_LIVE_VOICE_SAMPLE_MALE="/path/to/manish_reference_24k.wav"
+   GEMINI_LIVE_VOICE_SAMPLE_FEMALE="/path/to/female_reference_24k.wav"
 
    # Optional: LangSmith Tracing Configuration
    LANGSMITH_API_KEY="lsv2_pt_..."

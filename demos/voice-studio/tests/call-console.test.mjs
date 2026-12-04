@@ -538,4 +538,25 @@ test('buildPostCallSummary formats final cost, tokens, duration, median TTFB, an
   });
   assert.equal(cachedCascadeSummary.costLabel, '4.11¢');
   assert.equal(cachedCascadeSummary.tokensDetail, '43,425 in · 450 out · 60% cache');
+
+  // Gemini Live does not get caching discounts, so Live summaries must never show "% cache".
+  const liveSummaryWithCachedField = cc.buildPostCallSummary({
+    engine: 'live',
+    engineLabel: 'gemini-3.8-live',
+    duration: '05:00',
+    turnCount: 3,
+    messages: [{ role: 'assistant', metrics: { liveLatency: 0.4 } }],
+    tokenCount: 10000,
+    tokenSplit: { ...pricing.EMPTY_TOKEN_SPLIT, audioIn: 6000, textIn: 3000, cachedIn: 4000, audioOut: 1000 },
+    sessionCostUSD: 0.03225,
+    sessionCostBounds: { estimated: false, incomplete: false },
+    cascadeCost: null,
+    lastTTFB: 400,
+    interruptCount: 0,
+    gateStats: { count: 0, ignoredCount: 0 },
+  });
+  assert.equal(liveSummaryWithCachedField.tokensDetail, '9,000 in · 1,000 out');
+
+  assert.equal(cc.formatVoiceShortLabel('Gemini-Clone-Female'), 'Female · Gemini Clone');
+  assert.equal(cc.formatVoiceShortLabel('Gemini-Clone-Male'), 'Manish · Gemini Clone');
 });

@@ -83,7 +83,7 @@ function TurnMetricChips({
   const split = metrics?.usage ? accumulateSplit(EMPTY_TOKEN_SPLIT, metrics.usage) : null;
   const inTok = split ? totalIn(split) : 0;
   const outTok = split ? totalOut(split) : 0;
-  const cacheTok = split ? split.cachedIn : 0;
+  const cacheTok = isCascade && split ? split.cachedIn : 0;
   const hasCost = typeof metrics?.turnCostUSD === "number" && metrics.turnCostUSD > 0;
   const hasCascadeStage = isCascade && (sttMs !== null || llmMs !== null || ttsMs !== null);
 

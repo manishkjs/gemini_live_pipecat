@@ -219,7 +219,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   personaId: "debt-collector",
   tone: "professional",
   model: "gemini-3.8-live",
-  voice: "Gacrux",
+  voice: "Gemini-Clone-Female",
   language: "hi-IN",
   instructions: "",
   sttModel: "gemini-3.5-transcribe-live-aistudio",
@@ -582,6 +582,7 @@ export const TTS_PACE_OPTIONS: [string, string][] = [
 ];
 
 export const GEMINI_VOICES: [string, string][] = [
+  ["Gemini-Clone-Female", "Female · Gemini Voice Clone"],
   ["Gemini-Clone-Male", "Manish · Gemini Voice Clone (Male)"],
   ["Custom-Live-Voice", "Record / Upload Your Voice (Gemini 3.8 Clone)"],
   ["Gacrux", "Gacrux (Female - Gemini 3.8 Default)"],
@@ -788,7 +789,7 @@ export function reconcileVoiceForLiveModel(
   const cleanModel = (nextModel || "").trim().toLowerCase();
   if (isGeminiClonedVoice(currentVoice)) {
     const supportsClone = isGemini4LiveModel(cleanModel) || cleanModel === "gemini-3.8-live";
-    return supportsClone ? currentVoice : "Puck";
+    return supportsClone ? currentVoice : currentVoice === "Gemini-Clone-Female" ? "Aoede" : "Puck";
   }
   if (isLiveCustomVoice(currentVoice)) {
     return cleanModel === "gemini-3.8-live" ? currentVoice : "Puck";
@@ -842,6 +843,7 @@ export const CHIRP_HD_VOICES: [string, string][] = [
  *   mono reference WAV via `ReplicatedVoiceConfig`.
  */
 export const GEMINI_CLONE_VOICES: [string, string][] = [
+  ["Gemini-Clone-Female", "Female · Gemini Voice Clone"],
   ["Gemini-Clone-Male", "Manish · Gemini Voice Clone (Male)"],
 ];
 export const GEMINI_CLONE_TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
@@ -890,7 +892,11 @@ export function reconcileVoiceForEngine(
   nextEngine: Engine,
 ): string {
   const fallback = getPersona(settings.personaId).defaultVoice || DEFAULT_SETTINGS.voice;
-  const nonCloneFallback = isGeminiClonedVoice(fallback) ? "Puck" : fallback;
+  const nonCloneFallback = isGeminiClonedVoice(fallback)
+    ? fallback === "Gemini-Clone-Female"
+      ? "Aoede"
+      : "Puck"
+    : fallback;
   if (nextEngine === "live") {
     if (settings.voice.includes("Chirp") || isLibraryVoice(settings.voice)) {
       return fallback;

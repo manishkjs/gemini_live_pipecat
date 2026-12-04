@@ -413,7 +413,6 @@ export default function ObservabilityDrawer({
       return [
         { label: "Audio in", value: sessionTokenSplit.audioIn, ratio: sessionTokenSplit.audioIn / denom },
         { label: "Text in", value: sessionTokenSplit.textIn, ratio: sessionTokenSplit.textIn / denom },
-        { label: "Cached", value: sessionTokenSplit.cachedIn, ratio: sessionTokenSplit.cachedIn / denom },
         { label: "Audio out", value: sessionTokenSplit.audioOut, ratio: sessionTokenSplit.audioOut / denom },
         { label: "Text out", value: sessionTokenSplit.textOut, ratio: sessionTokenSplit.textOut / denom },
       ].filter((r) => r.value > 0 || r.label === "Audio in" || r.label === "Audio out");
@@ -448,13 +447,18 @@ export default function ObservabilityDrawer({
       if (rate) {
         const b = computeLiveCostBreakdown(rate, sessionTokenSplit);
         const textInTotalUsd = b.textInUSD + b.residualUSD;
-        const denom = Math.max(0.000001, b.knownUSD + b.residualUSD);
+        const denom = Math.max(0.000001, b.knownUSD + b.residualUSD + b.residualOutUSD);
         return [
           { key: "audio-in", label: "Audio in", value: formatCents(b.audioInUSD), ratio: b.audioInUSD / denom },
-          { key: "cached-in", label: "Context cache", value: formatCents(b.cachedInUSD), ratio: b.cachedInUSD / denom },
           { key: "text-in", label: "Text / tools in", value: formatCents(textInTotalUsd), ratio: textInTotalUsd / denom },
           { key: "audio-out", label: "Audio out", value: formatCents(b.audioOutUSD), ratio: b.audioOutUSD / denom },
           { key: "text-out", label: "Text / thoughts", value: formatCents(b.textOutUSD), ratio: b.textOutUSD / denom },
+          {
+            key: "residual-out",
+            label: "Output (unattributed)",
+            value: formatCents(b.residualOutUSD),
+            ratio: b.residualOutUSD / denom,
+          },
         ].filter((r) => r.ratio > 0 || r.key === "audio-in" || r.key === "audio-out");
       }
     }
@@ -562,7 +566,10 @@ export default function ObservabilityDrawer({
               <section className="cs-sec">
                 <h3>Live meters</h3>
                 <p className="cs-empty">
-                  Audio-to-audio TTFB (P50 / P90 / Max), per-turn input/output/cached token counts,
+                  Audio-to-audio TTFB (P50 / P90 / Max),{" "}
+                  {engine === "cascade"
+                    ? "per-turn input/output/cached token counts,"
+                    : "per-turn audio/text input and output token counts,"}{" "}
                   session cost in ¢, and barge-in cuts stream here once the call starts.
                 </p>
               </section>

@@ -197,14 +197,24 @@ test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cas
     'switching from Cascade (Gemini-Clone-Male) to Live preserves Manish cloned voice for Gemini 3.8 Live',
   );
   assert.equal(
+    reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Gemini-Clone-Female', ttsModel: 'gemini-3.8-flash-tts' }, 'live'),
+    'Gemini-Clone-Female',
+    'switching from Cascade (Gemini-Clone-Female) to Live preserves female cloned voice',
+  );
+  assert.equal(
     reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Custom-Live-Voice', ttsModel: 'gemini-3.8-flash-lite-tts' }, 'cascade'),
-    'Aoede',
-    'switching from Live (Custom-Live-Voice) to Cascade falls back to the persona default voice',
+    'Gemini-Clone-Female',
+    'switching from Live (Custom-Live-Voice) to Cascade on 3.8 TTS falls back to persona default female clone',
   );
   assert.equal(
     reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Gemini-Clone-Male', ttsModel: 'gemini-3.1-flash-tts-preview' }, 'cascade'),
     'Aoede',
-    'switching TTS model away from 3.8 falls back to the persona default voice',
+    'switching TTS model away from 3.8 falls back safely to a non-clone Gemini voice',
+  );
+  assert.equal(
+    reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Gemini-Clone-Female', ttsModel: 'gemini-3.1-flash-tts-preview' }, 'cascade'),
+    'Aoede',
+    'switching female clone away from 3.8 TTS falls back safely to Aoede',
   );
   assert.equal(
     reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Gemini-Clone-Male', ttsModel: 'google-tts' }, 'cascade'),
@@ -213,8 +223,8 @@ test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cas
   );
   assert.equal(
     reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Custom-Male', ttsModel: 'gemini-3.8-flash-lite-tts' }, 'cascade'),
-    'Aoede',
-    'switching from Live (Chirp Custom-Male) to Cascade on Gemini 3.8 TTS falls back to a Gemini voice',
+    'Gemini-Clone-Female',
+    'switching from Live (Chirp Custom-Male) to Cascade on Gemini 3.8 TTS falls back to persona default female clone',
   );
 });
 test('3.8 TTS performance markup is hidden from the transcript but words are kept', async () => {
@@ -372,13 +382,17 @@ test('in a browser, the configured backend host and the page host are both allow
   });
 });
 
-test('every prepared persona defines an appropriate default voice', () => {
+test('every prepared persona defines a gender-matched Gemini clone default voice', () => {
+  assert.equal(DEFAULT_SETTINGS.voice, 'Gemini-Clone-Female');
+  const maleIds = new Set(['storyteller', 'car-negotiator']);
   for (const persona of PERSONAS) {
-    assert.ok(typeof persona.defaultVoice === 'string' && persona.defaultVoice.length > 0);
+    const expected = maleIds.has(persona.id) ? 'Gemini-Clone-Male' : 'Gemini-Clone-Female';
+    assert.equal(
+      persona.defaultVoice,
+      expected,
+      `${persona.id} should default to ${expected}`,
+    );
   }
-  assert.equal(PERSONAS.find(p => p.id === 'storyteller').defaultVoice, 'Gemini-Clone-Male');
-  assert.equal(PERSONAS.find(p => p.id === 'car-negotiator').defaultVoice, 'Gemini-Clone-Male');
-  assert.equal(PERSONAS.find(p => p.id === 'debt-collector').defaultVoice, 'Aoede');
 });
 
 // Public asset references must survive a fresh clone without external image hosting.
@@ -491,17 +505,23 @@ test('every built-in persona has a tailored Voice Design entry and Abhay uses Ex
   assert.equal(abhay.ttsAccent, 'Indian');
   assert.match(abhay.ttsVoicePrompt, /dealer/i);
 
-  // Switching personas preserves explicit clone/Chirp overrides, follows persona defaults
-  // for stock voices, and restores a female persona's default when leaving a male persona's default clone.
+  // Switching personas keeps male clone on male personas (Kabir/Abhay) and female clone on female personas,
+  // while preserving explicit overrides (e.g. choosing Manish on a female persona).
   assert.equal(reconcileVoiceForPersona('Gemini-Clone-Male', 'car-negotiator'), 'Gemini-Clone-Male');
   assert.equal(reconcileVoiceForPersona('Custom-Male', 'storyteller'), 'Custom-Male');
   assert.equal(reconcileVoiceForPersona('hi-IN-Chirp3-HD-Sulafat', 'car-negotiator'), 'hi-IN-Chirp3-HD-Sulafat');
   assert.equal(reconcileVoiceForPersona('Puck', 'car-negotiator'), 'Gemini-Clone-Male');
   assert.equal(reconcileVoiceForPersona('Fenrir', 'storyteller'), 'Gemini-Clone-Male');
+  assert.equal(reconcileVoiceForPersona('Aoede', 'debt-collector'), 'Gemini-Clone-Female');
   assert.equal(
     reconcileVoiceForPersona('Gemini-Clone-Male', 'travel-concierge', 'car-negotiator'),
-    'Sulafat',
-    'Leaving a male persona whose default is Gemini-Clone-Male restores the female persona default',
+    'Gemini-Clone-Female',
+    'Switching from male persona (default Manish clone) to female persona switches cleanly to Female clone',
+  );
+  assert.equal(
+    reconcileVoiceForPersona('Gemini-Clone-Female', 'car-negotiator', 'debt-collector'),
+    'Gemini-Clone-Male',
+    'Switching from female persona (default Female clone) to male persona switches cleanly to Manish clone',
   );
   assert.equal(
     reconcileVoiceForPersona('Gemini-Clone-Male', 'travel-concierge', 'debt-collector'),
@@ -509,7 +529,7 @@ test('every built-in persona has a tailored Voice Design entry and Abhay uses Ex
     'Explicit Gemini-Clone-Male override chosen on a female persona stays active across persona switches',
   );
 
-  // Male persona default clone falls back safely to Puck on legacy non-3.8 Cascade TTS models
+  // Male persona default clone falls back to Puck and female default falls back to Aoede on legacy non-3.8 TTS
   const { reconcileVoiceForEngine } = await import('../src/lib/voice-session.ts');
   assert.equal(
     reconcileVoiceForEngine({ personaId: 'car-negotiator', voice: 'Gemini-Clone-Male', ttsModel: 'gemini-3.1-flash-tts-preview' }, 'cascade'),
@@ -517,6 +537,25 @@ test('every built-in persona has a tailored Voice Design entry and Abhay uses Ex
   );
   assert.equal(
     reconcileVoiceForEngine({ personaId: 'storyteller', voice: 'Custom-Male', ttsModel: 'gemini-2.5-flash-preview-tts' }, 'cascade'),
+    'Puck',
+  );
+  assert.equal(
+    reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Gemini-Clone-Female', ttsModel: 'gemini-3.1-flash-tts-preview' }, 'cascade'),
+    'Aoede',
+  );
+  // Female clone reconciles safely to Aoede on non-clone Live models (e.g. 3.1 Live), and persona
+  // switching on non-clone Live models keeps the model and picks Aoede/Puck instead of forcing 3.8 Live.
+  const { reconcileVoiceForLiveModel, resolveLiveModelForVoiceSelection } = await import('../src/lib/voice-session.ts');
+  assert.equal(resolveLiveModelForVoiceSelection('gemini-4-live', 'Gemini-Clone-Female'), 'gemini-4-live');
+  assert.equal(reconcileVoiceForLiveModel('gemini-4-live', 'Gemini-Clone-Female'), 'Gemini-Clone-Female');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.8-live', 'Gemini-Clone-Female'), 'Gemini-Clone-Female');
+  assert.equal(reconcileVoiceForLiveModel('gemini-3.1-flash-live-preview', 'Gemini-Clone-Female'), 'Aoede');
+  assert.equal(
+    reconcileVoiceForLiveModel('gemini-3.8-live-aistudio', reconcileVoiceForPersona('Aoede', 'ai-companion', 'debt-collector')),
+    'Aoede',
+  );
+  assert.equal(
+    reconcileVoiceForLiveModel('gemini-3.8-live-aistudio', reconcileVoiceForPersona('Aoede', 'car-negotiator', 'debt-collector')),
     'Puck',
   );
 });
