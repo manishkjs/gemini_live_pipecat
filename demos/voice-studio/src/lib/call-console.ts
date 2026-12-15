@@ -2,7 +2,16 @@ import type { CascadeCost } from "./cascade-cost.ts";
 import type { Persona, PersonaId } from "./personas.ts";
 import { formatTokens, totalIn, totalOut, type TokenSplit } from "./pricing.ts";
 import type { Message, Phase } from "./studio-types.ts";
-import { isAvatarActive, isClonedVoice, isGeminiClonedVoice, isLibraryVoice, isLiveCustomVoice, type SessionSettings } from "./voice-session.ts";
+import {
+  isAvatarActive,
+  isClonedVoice,
+  isGeminiClonedVoice,
+  isLibraryVoice,
+  isLiveCustomVoice,
+  resolveEffectiveVadMode,
+  resolveNoiseLane,
+  type SessionSettings,
+} from "./voice-session.ts";
 
 export interface ScenarioStage {
   readonly num: string;
@@ -203,11 +212,15 @@ export function getScenarioStages(persona: Persona): readonly ScenarioStage[] {
 export function getPipelineNodes(
   settings: SessionSettings,
 ): readonly [PipelineNode, PipelineNode, PipelineNode] {
+  const effectiveVad = resolveEffectiveVadMode(settings);
+  const effectiveLane = resolveNoiseLane(settings);
   const vadLabel =
-    settings.vadMode === "gemini"
+    effectiveVad === "gemini"
       ? "Gemini server VAD"
-      : settings.vadMode === "silero"
-        ? "Silero local VAD"
+      : effectiveVad === "silero"
+        ? effectiveLane === "split"
+          ? "Split-Lane Silero VAD"
+          : "Silero local VAD"
         : "Silero + Gemini VAD";
 
   if (settings.engine === "cascade") {
@@ -454,6 +467,7 @@ export interface TurnLatencyMetrics {
   readonly sttLatency?: number;
   readonly llmLatency?: number;
   readonly ttsLatency?: number;
+  readonly turnTtfb?: number;
   readonly interruptedMs?: number;
 }
 
@@ -461,13 +475,18 @@ function finiteNonNegative(value: number | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function finitePositive(value: number | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 /**
  * Computes end-to-end turn Time-To-First-Byte (TTFB) in seconds.
  *
- * In `cascade` mode, total TTFB sums all active pipeline stage latencies (`STT + LLM + TTS`) once
- * TTS emits its first audio byte (or if a turn was interrupted after LLM started), preventing
- * partial `STT + LLM` subtotals from flashing prematurely. In `live` mode, `llmLatency` (`ttft`)
- * is single-hop Live TTFB.
+ * In `cascade` mode, prefers the server-measured end-to-end `turnTtfb` (speech end to first
+ * audible audio emission, including VAD, STT finalization, SmartTurn, LLM, sentence build, and
+ * TTS). When `turnTtfb` is absent (for example, synthetic opening greetings), falls back to
+ * summing active stage latencies (`STT + LLM + TTS`) once TTS emits its first audio byte (or if
+ * interrupted after LLM started). In `live` mode, `llmLatency` (`ttft`) is single-hop Live TTFB.
  */
 export function computeTurnTtfbSeconds(
   metrics: TurnLatencyMetrics | undefined,
@@ -479,6 +498,10 @@ export function computeTurnTtfbSeconds(
   const llm = finiteNonNegative(metrics.llmLatency);
   if (engine === "live") {
     return llm;
+  }
+  const measuredTurnTtfb = finitePositive(metrics.turnTtfb);
+  if (measuredTurnTtfb !== null) {
+    return measuredTurnTtfb;
   }
   const stt = finiteNonNegative(metrics.sttLatency);
   const tts = finiteNonNegative(metrics.ttsLatency);

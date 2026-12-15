@@ -74,6 +74,8 @@ def rate_card(stage, model, provider, region="global", at=None):
             values = tuple(str(Decimal(v) * Decimal("1.1")) for v in values)
         card.update(dict(zip(("text_in", "audio_in", "text_out", "cached_text_in", "cached_audio_in"), values)))
         card["source"] = SOURCES[provider]
+    elif stage == "stt" and model == "gemini-transcribe-live-1" and provider in ("vertex", "gemini"):
+        card.update(audio_in="2.50", text_out="15.00", source=SOURCES[provider])
     elif stage == "stt" and model in ("gemini-3.5-transcribe-live", "gemini-3.5-transcribe-live-preview") and provider in ("vertex", "gemini"):
         card.update(audio_in="3.50", text_out="21.00", source=SOURCES[provider])
     elif stage == "stt" and provider == "cloud-speech-v2" and model in ("chirp_3", "chirp_2", "latest_long", "latest_short", "telephony"):

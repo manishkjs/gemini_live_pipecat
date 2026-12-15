@@ -28,6 +28,20 @@ RUN rm -f /app/*sa_key*.json /app/.env /app/*credentials*.json /app/voice_clonin
 COPY --from=client /app/demos/voice-studio/dist ./demos/voice-studio/dist
 COPY --from=client /app/demos/voice-studio/dist ./client/dist
 
+# Bundled Apache-2.0 DPDFNet baseline model for zero-cold-start split-lane denoising.
+ENV DPDFNET_MODEL_PATH="/app/assets/models/dpdfnet_baseline.onnx"
+
+# Prevent native BLAS / ONNX / Krisp libraries from spawning thread pools per container.
+ENV OPENBLAS_NUM_THREADS=1
+
+# Optional licensed Krisp VIVA wheel (fail-open when absent; drop wheel + .kef into server/dep/).
+RUN if ls /app/dep/krisp_audio-*.whl >/dev/null 2>&1; then \
+      pip install --no-cache-dir /app/dep/krisp_audio-*.whl; \
+    else \
+      echo "krisp: no wheel in server/dep/, continuing with open-source denoiser chain"; \
+    fi
+ENV KRISP_VIVA_FILTER_MODEL_PATH="/app/dep/krisp-viva-vi-tel-v2.kef"
+
 # Voice cloning keys and reference WAV samples are NOT baked into the image. Cloud Run mounts them read-only
 # from gs://deep-clock-339817-v2v-demo-keys at /keys (see gemini-live SKILL.md deploy command).
 ENV CLONE_TTS_VOICE_KEY_MALE="/keys/voice_cloning_key_m.txt"

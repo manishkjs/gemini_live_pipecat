@@ -620,6 +620,35 @@ test('ambient sound mixer settings default to office at 10% with tool typing and
   }
 });
 
+test('Gemini Transcribe Live 1 appears in both Vertex AI and AI Studio Cascade STT dropdown groups and serializes cleanly', async () => {
+  const { CASCADE_STT_MODEL_GROUPS } = await import('../src/lib/voice-session.ts');
+
+  const vertexGroup = CASCADE_STT_MODEL_GROUPS.find((g) => g.label.includes('Vertex AI'));
+  const aiStudioGroup = CASCADE_STT_MODEL_GROUPS.find((g) => g.label.includes('AI Studio'));
+  assert.ok(vertexGroup, 'Expected Vertex AI STT dropdown group');
+  assert.ok(aiStudioGroup, 'Expected AI Studio STT dropdown group');
+
+  assert.ok(
+    vertexGroup.options.some(([val]) => val === 'gemini-transcribe-live-1'),
+    'Expected gemini-transcribe-live-1 in Vertex AI STT group',
+  );
+  assert.ok(
+    aiStudioGroup.options.some(([val]) => val === 'gemini-transcribe-live-1-aistudio'),
+    'Expected gemini-transcribe-live-1-aistudio in AI Studio STT group',
+  );
+
+  for (const sttModel of ['gemini-transcribe-live-1', 'gemini-transcribe-live-1-aistudio']) {
+    const req = buildConnectRequest({
+      ...DEFAULT_SETTINGS,
+      backendUrl: 'https://voice.example.com',
+      engine: 'cascade',
+      sttModel,
+    });
+    assert.equal(req.url.searchParams.get('bot_type'), 'tts-llm-stt');
+    assert.equal(req.url.searchParams.get('stt_model'), sttModel);
+  }
+});
+
 
 
 

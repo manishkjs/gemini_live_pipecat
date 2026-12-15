@@ -38,6 +38,25 @@ class TestTranscribeLiveEstimate(unittest.TestCase):
         self.assertTrue(stt["estimated"])
         self.assertEqual(stt["issues"], [])
 
+    def test_transcribe_live_1_estimated_cost_on_vertex_us_and_ai_studio(self):
+        # 60s audio -> 1500 tok * $2.50/M = 0.00375 ; 300 chars -> 100 tok * $15/M = 0.0015
+        for provider, region in (("vertex", "us"), ("gemini", "us-central1")):
+            ledger = CascadeCostLedger("call")
+            ledger.begin(
+                "stt",
+                "gemini-transcribe-live-1",
+                provider,
+                region,
+                complete=True,
+                estimated=True,
+                usage={"audio_seconds": 60.0, "transcript_chars": 300},
+            )
+            stt = ledger.snapshot()["stages"][0]
+            self.assertEqual(stt["known_usd"], "0.00525")
+            self.assertTrue(stt["complete"])
+            self.assertTrue(stt["estimated"])
+            self.assertEqual(stt["issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

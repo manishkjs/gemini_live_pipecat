@@ -111,8 +111,27 @@ def resolve_ambient_asset_paths(assets_dir: Optional[Path] = None) -> dict[str, 
     return paths
 
 
+def _resample_mono_int16(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Resample mono int16 PCM cleanly from ``src_rate`` to ``dst_rate``."""
+    if src_rate == dst_rate or samples.size == 0:
+        return samples
+    float_in = samples.astype(np.float32) / 32768.0
+    try:
+        import soxr
+
+        resampled = soxr.resample(float_in, src_rate, dst_rate, quality="HQ")
+    except Exception:
+        target_len = max(1, int(round(samples.size * float(dst_rate) / float(src_rate))))
+        src_x = np.arange(samples.size, dtype=np.float64)
+        dst_x = np.linspace(0.0, max(0, samples.size - 1), target_len, dtype=np.float64)
+        resampled = np.interp(dst_x, src_x, float_in).astype(np.float32)
+    return np.clip(np.rint(resampled * 32768.0), -32768, 32767).astype(np.int16)
+
+
 def _load_cached_mono_int16(file_path: str, expected_sample_rate: int) -> Optional[np.ndarray]:
     """Decode and cache a mono int16 numpy array for `file_path` at `expected_sample_rate`."""
+    if expected_sample_rate <= 0:
+        return None
     cache_key = (file_path, expected_sample_rate)
     with _CACHE_LOCK:
         cached = _DECODED_AUDIO_CACHE.get(cache_key)
@@ -125,24 +144,47 @@ def _load_cached_mono_int16(file_path: str, expected_sample_rate: int) -> Option
         logger.error("[AmbientMixer] Unable to read audio asset {}: {}", file_path, exc)
         return None
 
+    arr = np.asarray(data, dtype=np.int16)
+    if arr.ndim == 2:
+        arr = arr[:, 0]
     if sample_rate != expected_sample_rate:
-        logger.warning(
-            "[AmbientMixer] Asset {} sample rate {} != {}; skipping.",
+        if sample_rate <= 0:
+            logger.warning(
+                "[AmbientMixer] Asset {} has invalid sample rate {}; skipping.",
+                file_path,
+                sample_rate,
+            )
+            return None
+        logger.info(
+            "[AmbientMixer] Resampling asset {} from {} Hz to {} Hz for cached playback.",
             file_path,
             sample_rate,
             expected_sample_rate,
         )
-        return None
+        arr = _resample_mono_int16(arr, sample_rate, expected_sample_rate)
 
-    arr = np.asarray(data, dtype=np.int16)
-    if arr.ndim == 2:
-        arr = arr[:, 0]
     arr = np.ascontiguousarray(arr, dtype=np.int16)
     arr.setflags(write=False)
 
     with _CACHE_LOCK:
         _DECODED_AUDIO_CACHE[cache_key] = arr
     return arr
+
+
+def warm_ambient_asset_cache(
+    sample_rates: tuple[int, ...] = (24000,),
+    assets_dir: Optional[Path] = None,
+) -> int:
+    """Pre-decode ambient `.ogg` assets into RAM so first call has <1 ms mixer startup."""
+    paths = resolve_ambient_asset_paths(assets_dir)
+    loaded = 0
+    for sr in sample_rates:
+        if sr <= 0:
+            continue
+        for file_path in paths.values():
+            if _load_cached_mono_int16(file_path, sr) is not None:
+                loaded += 1
+    return loaded
 
 
 def _read_loop_chunk(

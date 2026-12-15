@@ -14,8 +14,13 @@ import {
   reconcileVoiceForPersona,
   supportsGeminiClone,
   newSessionId,
+  parseNoiseLaneRmsPayload,
+  parseNoiseLaneStatusPayload,
   transcriptText,
   type Engine,
+  type NoiseLaneRmsSample,
+  type NoiseLaneRmsSnapshot,
+  type NoiseLaneStatus,
   type SessionSettings,
 } from "@/lib/voice-session";
 import { getPersona, type PersonaId } from "@/lib/personas";
@@ -196,6 +201,72 @@ export function useVoiceSession() {
     readonly lastLatencyMs: number | null;
   }>({ count: 0, totalInputTokens: 0, totalOutputTokens: 0, lastLatencyMs: null });
   const [gateStats, setGateStats] = useState<BackgroundGateStats>(EMPTY_BACKGROUND_GATE_STATS);
+  const [noiseLaneStatus, setNoiseLaneStatus] = useState<NoiseLaneStatus | null>(null);
+  const noiseLaneRmsRef = useRef<NoiseLaneRmsSnapshot>({
+    seq: 0,
+    lastBatch: [],
+    samples: [],
+    noiseLane: "off",
+    denoiser: "none",
+    active: false,
+    overcap: false,
+    breakerOpen: false,
+    rmsDropDb: 0,
+    rawOnlyStarts: 0,
+    lastReceivedAt: 0,
+  });
+  const noiseLaneRmsListeners = useRef(new Set<() => void>());
+  const resetNoiseLaneRms = useCallback(() => {
+    noiseLaneRmsRef.current = {
+      seq: 0,
+      lastBatch: [],
+      samples: [],
+      noiseLane: "off",
+      denoiser: "none",
+      active: false,
+      overcap: false,
+      breakerOpen: false,
+      rmsDropDb: 0,
+      rawOnlyStarts: 0,
+      lastReceivedAt: 0,
+    };
+    for (const listener of noiseLaneRmsListeners.current) {
+      listener();
+    }
+  }, []);
+  const publishNoiseLaneRms = useCallback((rawPayload: unknown) => {
+    const parsed = parseNoiseLaneRmsPayload(rawPayload);
+    if (parsed === null || parsed.samples.length === 0) return;
+    const prev = noiseLaneRmsRef.current;
+    const merged: NoiseLaneRmsSample[] = [...prev.samples, ...parsed.samples];
+    const trimmed = merged.length > 220 ? merged.slice(merged.length - 220) : merged;
+    noiseLaneRmsRef.current = {
+      seq: prev.seq + 1,
+      lastBatch: parsed.samples,
+      samples: trimmed,
+      noiseLane: parsed.noiseLane,
+      denoiser: parsed.denoiser,
+      active: parsed.active,
+      overcap: parsed.overcap,
+      breakerOpen: parsed.breakerOpen,
+      rmsDropDb: parsed.rmsDropDb,
+      rawOnlyStarts: parsed.rawOnlyStarts,
+      lastReceivedAt: performance.now(),
+    };
+    for (const listener of noiseLaneRmsListeners.current) {
+      listener();
+    }
+  }, []);
+  const subscribeNoiseLaneRms = useCallback((listener: () => void) => {
+    noiseLaneRmsListeners.current.add(listener);
+    return () => {
+      noiseLaneRmsListeners.current.delete(listener);
+    };
+  }, []);
+  const getNoiseLaneRmsSnapshot = useCallback(
+    (): NoiseLaneRmsSnapshot => noiseLaneRmsRef.current,
+    [],
+  );
 
   const clearDockEmotion = useCallback(() => {
     if (dockEmotionTimer.current) {
@@ -504,6 +575,8 @@ export function useVoiceSession() {
     setLiveEmotion(null);
     setEmotionStats({ count: 0, totalInputTokens: 0, totalOutputTokens: 0, lastLatencyMs: null });
     setGateStats(EMPTY_BACKGROUND_GATE_STATS);
+    setNoiseLaneStatus(null);
+    resetNoiseLaneRms();
     seenEvents.current.clear();
     setSessionCostBounds({ minUSD: 0, maxUSD: 0, estimated: false, complete: true, incomplete: false });
     starting.current = false;
@@ -624,6 +697,7 @@ export function useVoiceSession() {
         llmLatency: patch.llmLatency ?? prev?.llmLatency,
         ttsLatency: patch.ttsLatency ?? prev?.ttsLatency,
         sttLatency: patch.sttLatency ?? prev?.sttLatency,
+        turnTtfb: patch.turnTtfb ?? prev?.turnTtfb,
         turnCostUSD: patch.turnCostUSD ?? prev?.turnCostUSD,
         costIncomplete: patch.costIncomplete ?? prev?.costIncomplete,
         usage: patch.usage ?? prev?.usage,
@@ -662,6 +736,7 @@ export function useVoiceSession() {
               llmLatency: metrics.llmLatency ?? prev?.llmLatency,
               ttsLatency: metrics.ttsLatency ?? prev?.ttsLatency,
               sttLatency: metrics.sttLatency ?? prev?.sttLatency,
+              turnTtfb: metrics.turnTtfb ?? prev?.turnTtfb,
               turnCostUSD: metrics.turnCostUSD ?? prev?.turnCostUSD,
               costIncomplete: metrics.costIncomplete ?? prev?.costIncomplete,
               usage: metrics.usage ?? prev?.usage,
@@ -929,17 +1004,47 @@ export function useVoiceSession() {
                 }
               }
             }
-          } else if (["stt_latency", "llm_latency", "tts_latency"].includes(type)) {
+          } else if (["stt_latency", "llm_latency", "tts_latency", "turn_ttfb"].includes(type)) {
             const value = typeof val === "number" ? val : val?.value;
             if (!Number.isFinite(value) || value < 0) return;
             if (type === "stt_latency") {
+              if (value <= 0) return;
               setLastSTT(Math.round(value * 1000));
+              // Only backfill when pipecat-session explicitly marks a late stt_latency for
+              // the current turn (never on normal pre-transcript stt_latency).
+              if (val?.backfill_user === true) {
+                const targetAssistantId =
+                  typeof val?.assistant_response_id === "string" ? val.assistant_response_id : null;
+                setMessages((items) => {
+                  for (let i = items.length - 1; i >= 0; i -= 1) {
+                    if (items[i].role === "assistant") {
+                      if (targetAssistantId && items[i].metrics?.responseId === targetAssistantId) {
+                        continue;
+                      }
+                      return items;
+                    }
+                    if (items[i].metrics?.sttLatency !== undefined) return items;
+                    const next = [...items];
+                    next[i] = { ...items[i], metrics: { ...items[i].metrics, sttLatency: value } };
+                    return next;
+                  }
+                  return items;
+                });
+                if (targetAssistantId) {
+                  updateResponse(targetAssistantId, { sttLatency: value });
+                }
+              }
               return;
             }
             if (type === "tts_latency") {
               setLastTTS(Math.round(value * 1000));
             }
-            const field = type === "llm_latency" ? "llmLatency" : "ttsLatency";
+            const field =
+              type === "llm_latency"
+                ? "llmLatency"
+                : type === "tts_latency"
+                  ? "ttsLatency"
+                  : "turnTtfb";
             if (val?.response_id) {
               updateResponse(val.response_id, { [field]: value });
             } else {
@@ -1149,6 +1254,13 @@ export function useVoiceSession() {
               }
               pendingCallerEmotion.current = { reading, recordedAt: now };
             }
+          } else if (type === "noise_lane_status") {
+            const parsedStatus = parseNoiseLaneStatusPayload(val);
+            if (parsedStatus !== null) {
+              setNoiseLaneStatus(parsedStatus);
+            }
+          } else if (type === "noise_lane_rms") {
+            publishNoiseLaneRms(val);
           } else if (type === "background_gate") {
             const now = performance.now();
             const { reading: gateReading, transcript: gateTranscript } =
@@ -1446,7 +1558,8 @@ export function useVoiceSession() {
     latency, track, partialUser, settingsOpen, showInlineEditor,
     playingSample, subscribeAudioLevel, getAudioLevel,
     turnCount, lastSTT, lastTTFB, lastTTS, tokenCount, tokenSplit, sessionCostUSD, sessionCostBounds, cascadeCost, interruptCount,
-    liveEmotion, dockEmotion, emotionStats, gateStats,
+    liveEmotion, dockEmotion, emotionStats, gateStats, noiseLaneStatus,
+    subscribeNoiseLaneRms, getNoiseLaneRmsSnapshot,
     compressionEvent, dismissCompressionToast, triggerCompressionToast,
     toolInjection, dismissToolInjection,
     avatarStream, avatarFallbackNotice, setAvatarFallbackNotice, voiceFallbackNotice, setVoiceFallbackNotice,

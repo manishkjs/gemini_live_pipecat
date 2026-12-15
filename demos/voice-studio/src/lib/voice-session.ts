@@ -28,6 +28,185 @@ export const VAD_MODES: [VadMode, string][] = [
   ["silero", "Silero VAD Only (Pipecat Local VAD)"],
 ];
 
+export type NoiseLaneMode = "off" | "split" | "inline";
+
+export const NOISE_LANE_MODES: readonly [NoiseLaneMode, string][] = [
+  ["split", "Split-Lane (VAD only)"],
+  ["inline", "Inline (VAD + Model)"],
+  ["off", "Off"],
+];
+
+export type DenoiserBackend = "auto" | "krisp" | "aic" | "dpdfnet" | "none";
+
+export const DENOISER_OPTIONS: readonly [DenoiserBackend, string][] = [
+  ["auto", "Auto (Krisp -> AIC -> DPDFNet)"],
+  ["dpdfnet", "DPDFNet Baseline (Apache 2.0, CPU)"],
+  ["krisp", "Krisp VIVA (Licensed, Phase 1b)"],
+  ["aic", "ai-coustics (Licensed, Phase 1b)"],
+  ["none", "None (Passthrough)"],
+];
+
+/** Returns true when a string is one of the supported denoiser backend values. */
+export function isDenoiserBackend(value: string): value is DenoiserBackend {
+  return (
+    value === "auto" ||
+    value === "krisp" ||
+    value === "aic" ||
+    value === "dpdfnet" ||
+    value === "none"
+  );
+}
+
+export interface NoiseLaneStatus {
+  readonly noiseLane: NoiseLaneMode;
+  readonly denoiser: string;
+  readonly requestedDenoiser: string;
+  readonly fallbackFrom: string | null;
+  readonly active: boolean;
+  readonly reason: string;
+  readonly delayMs: number;
+  readonly denoiseMsP50: number;
+  readonly denoiseMsP99: number;
+  readonly framesProcessed: number;
+  readonly failOpenFrames: number;
+  readonly breakerTripped: boolean;
+  readonly breakerOpen: boolean;
+  readonly splitLaneOvercap: boolean;
+  readonly activeSessions: number;
+  readonly maxSessions: number;
+  readonly rmsDropDb: number;
+  readonly prerollMs: number;
+  readonly rawOnlyStarts: number;
+  readonly controlOnlyStarts: number;
+}
+
+function readObjectField(obj: object, key: string): unknown {
+  if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+    return undefined;
+  }
+  return Object.getOwnPropertyDescriptor(obj, key)?.value;
+}
+
+/** Parses an RTVI `noise_lane_status` payload into a typed status snapshot. */
+export function parseNoiseLaneStatusPayload(raw: unknown): NoiseLaneStatus | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawLane = readObjectField(raw, "noise_lane");
+  if (rawLane !== "off" && rawLane !== "split" && rawLane !== "inline") {
+    return null;
+  }
+  const noiseLane: NoiseLaneMode = rawLane;
+  const str = (key: string, fallback: string): string => {
+    const value = readObjectField(raw, key);
+    return typeof value === "string" ? value : fallback;
+  };
+  const num = (key: string, fallback = 0): number => {
+    const value = readObjectField(raw, key);
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  };
+  const rawFallback = readObjectField(raw, "fallback_from");
+  return {
+    noiseLane,
+    denoiser: str("denoiser", "none"),
+    requestedDenoiser: str("requested_denoiser", "auto"),
+    fallbackFrom: typeof rawFallback === "string" ? rawFallback : null,
+    active: Boolean(readObjectField(raw, "active")),
+    reason: str("reason", ""),
+    delayMs: num("delay_ms"),
+    denoiseMsP50: num("denoise_ms_p50"),
+    denoiseMsP99: num("denoise_ms_p99"),
+    framesProcessed: num("frames_processed"),
+    failOpenFrames: num("fail_open_frames"),
+    breakerTripped: Boolean(readObjectField(raw, "breaker_tripped")),
+    breakerOpen: Boolean(readObjectField(raw, "breaker_open")),
+    splitLaneOvercap: Boolean(readObjectField(raw, "split_lane_overcap")),
+    activeSessions: num("active_sessions"),
+    maxSessions: num("max_sessions"),
+    rmsDropDb: num("rms_drop_db"),
+    prerollMs: num("preroll_ms"),
+    rawOnlyStarts: num("raw_only_starts"),
+    controlOnlyStarts: num("control_only_starts"),
+  };
+}
+
+export interface NoiseLaneRmsSample {
+  readonly raw: number;
+  readonly clean: number;
+  readonly rawVad: boolean;
+  readonly cleanVad: boolean;
+}
+
+export interface NoiseLaneRmsFrame {
+  readonly noiseLane: NoiseLaneMode;
+  readonly denoiser: string;
+  readonly active: boolean;
+  readonly overcap: boolean;
+  readonly breakerOpen: boolean;
+  readonly rmsDropDb: number;
+  readonly rawOnlyStarts: number;
+  readonly samples: readonly NoiseLaneRmsSample[];
+}
+
+export interface NoiseLaneRmsSnapshot {
+  readonly seq: number;
+  readonly lastBatch: readonly NoiseLaneRmsSample[];
+  readonly samples: readonly NoiseLaneRmsSample[];
+  readonly noiseLane: NoiseLaneMode;
+  readonly denoiser: string;
+  readonly active: boolean;
+  readonly overcap: boolean;
+  readonly breakerOpen: boolean;
+  readonly rmsDropDb: number;
+  readonly rawOnlyStarts: number;
+  readonly lastReceivedAt: number;
+}
+
+/** Converts normalized linear PCM16 RMS ([0, 1]) to a perceptual [0, 1] display level (-58 to -6 dBFS). */
+export function rmsToDisplayLevel(rms: number): number {
+  if (!Number.isFinite(rms) || rms <= 0) return 0;
+  const db = 20 * Math.log10(Math.max(rms, 1e-4));
+  const minDb = -58;
+  const maxDb = -6;
+  return Math.max(0, Math.min(1, (db - minDb) / (maxDb - minDb)));
+}
+
+/** Parses an RTVI `noise_lane_rms` (~10 Hz) payload into typed dual-lane RMS samples. */
+export function parseNoiseLaneRmsPayload(raw: unknown): NoiseLaneRmsFrame | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawLane = readObjectField(raw, "noise_lane");
+  if (rawLane !== "off" && rawLane !== "split" && rawLane !== "inline") {
+    return null;
+  }
+  const rawSamples = readObjectField(raw, "samples");
+  if (!Array.isArray(rawSamples)) return null;
+  const samples: NoiseLaneRmsSample[] = [];
+  for (const entry of rawSamples) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const rawVal = Number(entry[0]);
+    const cleanVal = Number(entry[1]);
+    if (!Number.isFinite(rawVal) || !Number.isFinite(cleanVal)) continue;
+    samples.push({
+      raw: Math.max(0, Math.min(1, rawVal)),
+      clean: Math.max(0, Math.min(1, cleanVal)),
+      rawVad: Boolean(entry[2]),
+      cleanVad: Boolean(entry[3]),
+    });
+  }
+  const denoiserVal = readObjectField(raw, "denoiser");
+  const rmsDropVal = readObjectField(raw, "rms_drop_db");
+  const rawOnlyVal = readObjectField(raw, "raw_only_starts");
+  return {
+    noiseLane: rawLane,
+    denoiser: typeof denoiserVal === "string" ? denoiserVal : "none",
+    active: Boolean(readObjectField(raw, "active")),
+    overcap: Boolean(readObjectField(raw, "overcap")),
+    breakerOpen: Boolean(readObjectField(raw, "breaker_open")),
+    rmsDropDb: typeof rmsDropVal === "number" && Number.isFinite(rmsDropVal) ? rmsDropVal : 0,
+    rawOnlyStarts:
+      typeof rawOnlyVal === "number" && Number.isFinite(rawOnlyVal) ? Math.max(0, Math.round(rawOnlyVal)) : 0,
+    samples,
+  };
+}
+
 export type AmbientSound = "off" | "callcenter" | "office" | "cafe";
 
 export const DEFAULT_AMBIENT_VOLUME = 0.10;
@@ -171,6 +350,10 @@ export type SessionSettings = {
   emotionPerception?: boolean;
   /** Whether background speech & side-talk gating (`gemini-decision-1`) is active. Defaults to false. */
   ignoreBackground?: boolean;
+  /** Audio denoising lane topology (`split` for VAD-only denoising, `inline`, or `off`). */
+  noiseLane?: NoiseLaneMode;
+  /** Preferred denoiser backend (`auto`, `krisp`, `aic`, `dpdfnet`, `none`). */
+  denoiser?: DenoiserBackend;
   /** Optional vocal delivery style prompt for Gemini 4 Live (preset or custom natural language). */
   voiceStyle?: string;
   /** Optional proactive audio flag (`proactivity.proactive_audio`) for Gemini 4 Live. */
@@ -246,6 +429,8 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   avatarCustomImage: "",
   emotionPerception: true,
   ignoreBackground: false,
+  noiseLane: "split",
+  denoiser: "auto",
   voiceStyle: "",
   proactiveAudio: false,
   ambientSound: "office",
@@ -451,6 +636,7 @@ export const CASCADE_STT_MODEL_GROUPS: { label: string; options: [string, string
   {
     label: "Vertex AI & Google Cloud (STT)",
     options: [
+      ["gemini-transcribe-live-1", "gemini-transcribe-live-1 (Vertex AI US · GA)"],
       ["gemini-3.5-transcribe-live-preview", "gemini-3.5-transcribe-live-preview (Vertex AI Global)"],
       ["chirp_3", "chirp_3 (Vertex / Cloud Speech v2 Multilingual)"],
       ["chirp_2", "chirp_2 (Vertex / Cloud Speech v2 - us-central1)"],
@@ -461,6 +647,7 @@ export const CASCADE_STT_MODEL_GROUPS: { label: string; options: [string, string
   {
     label: "AI Studio (Gemini Live STT)",
     options: [
+      ["gemini-transcribe-live-1-aistudio", "gemini-transcribe-live-1 (AI Studio · GA)"],
       ["gemini-3.5-transcribe-live-aistudio", "gemini-3.5-transcribe-live (AI Studio - Default)"],
     ],
   },
@@ -1075,17 +1262,37 @@ export function buildPersonaPromptUrl(settings: SessionSettings, phase?: string)
 
 
 
+/** Single source of truth for the active noise-lane topology (defaults to Split-Lane). */
+export function resolveNoiseLane(
+  settings: Pick<SessionSettings, "noiseLane"> | null | undefined,
+): NoiseLaneMode {
+  const mode = settings?.noiseLane;
+  if (mode === "off" || mode === "split" || mode === "inline") {
+    return mode;
+  }
+  return "split";
+}
+
+/** Resolves the effective VAD mode after accounting for split-lane and background-gate locks. */
+export function resolveEffectiveVadMode(
+  settings: Pick<SessionSettings, "engine" | "ignoreBackground" | "noiseLane" | "vad" | "vadMode">,
+): VadMode {
+  const lane = resolveNoiseLane(settings);
+  if (lane === "split" || (settings.engine === "live" && settings.ignoreBackground)) {
+    return "silero";
+  }
+  if (settings.vad === false && (!settings.vadMode || settings.vadMode === "both")) {
+    return "gemini";
+  }
+  return settings.vadMode ?? "both";
+}
+
 export function buildConnectUrl(settings: SessionSettings): URL {
   buildSessionInstructions(settings);
   const targetUrl = settings.backendUrl?.trim() || getDefaultBackendUrl();
   const url = validatedBackendUrl(targetUrl);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/connect`;
-  const effectiveVadMode: VadMode =
-    settings.engine === "live" && settings.ignoreBackground
-      ? "silero"
-      : settings.vad === false && (!settings.vadMode || settings.vadMode === "both")
-        ? "gemini"
-        : (settings.vadMode ?? "both");
+  const effectiveVadMode: VadMode = resolveEffectiveVadMode(settings);
   const effectiveVadStr = effectiveVadMode === "gemini" ? "false" : "true";
   const ignoreBackgroundStr = settings.ignoreBackground ? "true" : "false";
   if (settings.engine === "live") {
@@ -1139,6 +1346,11 @@ export function buildConnectUrl(settings: SessionSettings): URL {
       params.ambient_volume = normalizeAmbientVolume(settings.ambientVolume).toFixed(2);
       params.ambient_typing_on_tools = settings.ambientTypingOnTools ? "true" : "false";
     }
+    const noiseLane = resolveNoiseLane(settings);
+    if (noiseLane !== "off") {
+      params.noise_lane = noiseLane;
+      params.denoiser = settings.denoiser ?? "auto";
+    }
     url.search = new URLSearchParams(params).toString();
   } else if (settings.engine === "cascade") {
     const cascadeParams: Record<string, string> = {
@@ -1156,6 +1368,11 @@ export function buildConnectUrl(settings: SessionSettings): URL {
       skip_stt: settings.skipStt && supportsCascadeAudioInput(settings.llmModel) ? "true" : "false",
       persona_id: settings.personaId,
     };
+    const cascadeNoiseLane = resolveNoiseLane(settings);
+    if (cascadeNoiseLane !== "off") {
+      cascadeParams.noise_lane = cascadeNoiseLane;
+      cascadeParams.denoiser = settings.denoiser ?? "auto";
+    }
     if (settings.sessionId) cascadeParams.session_id = settings.sessionId;
     if (settings.ttsStyle) cascadeParams.tts_style = settings.ttsStyle;
     if (settings.ttsAccent) cascadeParams.tts_accent = settings.ttsAccent;

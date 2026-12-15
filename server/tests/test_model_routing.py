@@ -11,9 +11,53 @@ from agent import validate_stt_model, validate_llm_model, validate_tts_model
 
 class TestModelRouting(unittest.TestCase):
     def test_stt_model_validation(self):
-        # Gemini 3.5 Transcribe Live
+        from agent import is_gemini_transcribe_live_model, resolve_transcribe_live_route
+
+        # Gemini Transcribe Live 1 (GA: Vertex AI US/EU + AI Studio)
+        self.assertEqual(validate_stt_model("gemini-transcribe-live-1"), "gemini-transcribe-live-1")
+        self.assertEqual(
+            validate_stt_model("gemini-transcribe-live-1-aistudio"),
+            "gemini-transcribe-live-1-aistudio",
+        )
+        self.assertTrue(is_gemini_transcribe_live_model("gemini-transcribe-live-1"))
+        self.assertTrue(is_gemini_transcribe_live_model("gemini-transcribe-live-1-aistudio"))
+        self.assertFalse(is_gemini_transcribe_live_model("chirp_3"))
+        self.assertFalse(is_gemini_transcribe_live_model("gemini-transcribe-1"))
+
+        # Vertex AI gemini-transcribe-live-1 must stay on Vertex AI (even when GEMINI_API_KEY is set),
+        # keep its exact GA model name (no -preview), and map to supported multi-regions us/eu only.
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1", location="us-central1", has_api_key=True),
+            (False, "gemini-transcribe-live-1", "us"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1", location="global", has_api_key=True),
+            (False, "gemini-transcribe-live-1", "us"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1", location="europe-west4", has_api_key=True),
+            (False, "gemini-transcribe-live-1", "eu"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1-aistudio", location="us-central1", has_api_key=True),
+            (True, "gemini-transcribe-live-1", "us-central1"),
+        )
+
+        # Gemini 3.5 Transcribe Live (legacy routing preserved)
         self.assertEqual(validate_stt_model("gemini-3.5-transcribe-live"), "gemini-3.5-transcribe-live")
         self.assertEqual(validate_stt_model("gemini-3.5-transcribe-live-aistudio"), "gemini-3.5-transcribe-live-aistudio")
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-3.5-transcribe-live-preview", location="us-central1", has_api_key=True),
+            (False, "gemini-3.5-transcribe-live-preview", "global"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-3.5-transcribe-live", location="us-central1", has_api_key=True),
+            (True, "gemini-3.5-transcribe-live", "us-central1"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-3.5-transcribe-live", location="us-central1", has_api_key=False),
+            (False, "gemini-3.5-transcribe-live-preview", "global"),
+        )
         # Legacy Cloud Speech v2 models
         self.assertEqual(validate_stt_model("chirp_3"), "chirp_3")
         self.assertEqual(validate_stt_model("chirp_2"), "chirp_2")

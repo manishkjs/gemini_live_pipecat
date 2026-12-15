@@ -4,10 +4,11 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { GlassButton, GlassTabs } from "@/components/liquid-glass";
 import { useVoiceSession } from "@/hooks/use-voice-session";
 import { getPersonaUiAccent } from "@/lib/call-console";
+import { preloadPipecatModules } from "@/lib/pipecat-session";
 import {
   buildVisitsUrl,
   fallbackHeadline,
@@ -15,19 +16,29 @@ import {
   newSessionId,
 } from "@/lib/voice-session";
 import ObservabilityDrawer from "./observability-drawer";
+import AmbientBackdrop from "./studio/ambient-backdrop";
 import CallDock from "./studio/call-dock";
 import CastRail from "./studio/cast-rail";
-import { BrandWaveIcon, CloseIcon, ConsoleActivityIcon, SlidersIcon, SparklesIcon } from "./studio/console-icons";
+import {
+  BrandWaveIcon,
+  CloseIcon,
+  ConsoleActivityIcon,
+  PhoneCallIcon,
+  SlidersIcon,
+  SparklesIcon,
+} from "./studio/console-icons";
 import ContextCompressionToast from "./studio/context-compression-toast";
 import LiveCallStage from "./studio/live-call-stage";
 import PreCallCard from "./studio/pre-call-card";
 import SettingsDialog from "./studio/settings-dialog";
 import ToolInjectionToast from "./studio/tool-injection-toast";
+import VobizCallDialog from "./studio/vobiz-call-dialog";
 import WhatsNewModal, {
   persistWhatsNewDismissed,
   readWhatsNewDismissed,
 } from "./studio/whats-new-modal";
 import "./voice-studio.css";
+import "./liquid-glass-theme.css";
 
 const PAGE_LOAD_VISIT_ID = newSessionId();
 
@@ -47,6 +58,7 @@ function formatElapsed(sec: number): string {
 export default function VoiceStudio({ sourceDownload = false }: { sourceDownload?: boolean }) {
   const studio = useVoiceSession();
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [vobizOpen, setVobizOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(() => !readWhatsNewDismissed());
   const [visitCount, setVisitCount] = useState<number | null>(null);
   const [flash, setFlash] = useState<FlashNotice | null>(null);
@@ -114,6 +126,25 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
     };
   }, [active]);
 
+  // Preload Pipecat WebSocket SDK chunks during idle time so first Start Call is instant.
+  useEffect(() => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const trigger = () => {
+      void preloadPipecatModules().catch(() => {});
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(trigger, { timeout: 1500 });
+      return () => {
+        win.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(trigger, 300);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   // Track responsive <=900px breakpoint for Session console sheet behavior.
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 900px)");
@@ -129,19 +160,30 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
     requestAnimationFrame(() => document.getElementById("btn-whats-new")?.focus());
   }, []);
 
+  const closeVobiz = useCallback(() => {
+    setVobizOpen(false);
+    requestAnimationFrame(() => document.getElementById("btn-vobiz-call")?.focus());
+  }, []);
+
   // Manage background inert state & Escape / Tab focus trap for modal layers.
-  const mobileConsoleModal = consoleOpen && isMobileViewport && !settingsOpen && !whatsNewOpen;
+  const mobileConsoleModal =
+    consoleOpen && isMobileViewport && !settingsOpen && !whatsNewOpen && !vobizOpen;
   useEffect(() => {
     const mainEl = mainColRef.current;
     if (mainEl) {
       (mainEl as HTMLDivElement & { inert?: boolean }).inert =
-        whatsNewOpen || settingsOpen || mobileConsoleModal;
+        whatsNewOpen || settingsOpen || vobizOpen || mobileConsoleModal;
     }
-  }, [whatsNewOpen, settingsOpen, mobileConsoleModal]);
+  }, [whatsNewOpen, settingsOpen, vobizOpen, mobileConsoleModal]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (vobizOpen) {
+          e.preventDefault();
+          closeVobiz();
+          return;
+        }
         if (whatsNewOpen) {
           e.preventDefault();
           closeWhatsNew();
@@ -160,13 +202,15 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
       }
 
       if (e.key === "Tab") {
-        const modalRoot = whatsNewOpen
-          ? document.getElementById("whats-new-dialog")
-          : settingsOpen
-            ? document.getElementById("settings-dialog")
-            : mobileConsoleModal
-              ? document.getElementById("console-rail")
-              : null;
+        const modalRoot = vobizOpen
+          ? document.getElementById("vobiz-call-dialog")
+          : whatsNewOpen
+            ? document.getElementById("whats-new-dialog")
+            : settingsOpen
+              ? document.getElementById("settings-dialog")
+              : mobileConsoleModal
+                ? document.getElementById("console-rail")
+                : null;
         if (!modalRoot) return;
         const focusables = Array.from(
           modalRoot.querySelectorAll<HTMLElement>(
@@ -191,7 +235,16 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [closeWhatsNew, consoleOpen, mobileConsoleModal, setSettingsOpen, settingsOpen, whatsNewOpen]);
+  }, [
+    closeVobiz,
+    closeWhatsNew,
+    consoleOpen,
+    mobileConsoleModal,
+    setSettingsOpen,
+    settingsOpen,
+    vobizOpen,
+    whatsNewOpen,
+  ]);
 
   // Record studio visit non-blockingly.
   useEffect(() => {
@@ -239,23 +292,6 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
     chooseEngine(target);
   };
 
-  const handleEngineKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    if (active) {
-      triggerFlash("End call first", "warn", 2200);
-      return;
-    }
-    if (flashTimerRef.current) {
-      clearTimeout(flashTimerRef.current);
-      flashTimerRef.current = null;
-    }
-    setFlash(null);
-    const next = settings.engine === "live" ? "cascade" : "live";
-    chooseEngine(next);
-    document.getElementById(next === "live" ? "seg-live" : "seg-cascade")?.focus();
-  };
-
   const handleSwitchToLiveForAvatar = async () => {
     if (active) {
       await endSession();
@@ -264,7 +300,6 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
       triggerFlash("Switched to Gemini Live", "info", 1600);
     } else {
       chooseEngine("live");
-      requestAnimationFrame(() => document.getElementById("seg-live")?.focus());
     }
   };
 
@@ -293,6 +328,7 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
         id="app"
         style={{ "--persona": personaAccent } as CSSProperties}
       >
+        <AmbientBackdrop personaAccent={personaAccent} isLiveCall={active} />
         <div ref={mainColRef} className="main-col" id="main-col">
           <header className="topbar">
             <a
@@ -315,35 +351,19 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
               <span className="brand-name">Voice Studio</span>
             </a>
 
-            <div className="segmented-control" role="radiogroup" aria-label="Voice engine">
-              <button
-                type="button"
-                role="radio"
-                id="seg-live"
-                aria-checked={!isCascade}
-                aria-disabled={active && isCascade ? true : undefined}
-                title={active && isCascade ? "End session to switch engine" : undefined}
-                tabIndex={!isCascade ? 0 : -1}
-                className="seg-btn"
-                onClick={() => handleEngineClick("live")}
-                onKeyDown={handleEngineKeyDown}
-              >
-                Gemini Live
-              </button>
-              <button
-                type="button"
-                role="radio"
-                id="seg-cascade"
-                aria-checked={isCascade}
-                aria-disabled={active && !isCascade ? true : undefined}
-                title={active && !isCascade ? "End session to switch engine" : undefined}
-                tabIndex={isCascade ? 0 : -1}
-                className="seg-btn"
-                onClick={() => handleEngineClick("cascade")}
-                onKeyDown={handleEngineKeyDown}
-              >
-                Cascade STT · TTS
-              </button>
+            <div className="topbar-engine-tabs">
+              <GlassTabs<"live" | "cascade">
+                aria-label="Voice engine"
+                size="md"
+                value={settings.engine}
+                onValueChange={(next) => handleEngineClick(next)}
+                highlightClassName="bg-[#38bdf8]/22 border border-[#38bdf8]/45"
+                className="glass-engine-tabs"
+                options={[
+                  { value: "live", label: "Gemini Live" },
+                  { value: "cascade", label: "Cascade STT · TTS" },
+                ]}
+              />
             </div>
 
             <div className="topbar-right">
@@ -358,34 +378,60 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
               </span>
 
               {sourceDownload && (
-                <a href="/voice-studio-source.zip" download className="ghost-btn">
-                  <span className="btn-text">Source</span>
-                </a>
+                <GlassButton asChild size="sm" pull={false} className="topbar-glass-btn">
+                  <a href="/voice-studio-source.zip" download>
+                    <span className="btn-text">Source</span>
+                  </a>
+                </GlassButton>
               )}
 
-              <button
-                type="button"
-                className="ghost-btn"
+              <GlassButton
+                id="btn-vobiz-call"
+                size="sm"
+                pull={false}
+                material={vobizOpen ? "tinted" : "clear"}
+                icon={<PhoneCallIcon size={14} />}
+                iconPosition="start"
+                aria-label="Call Phone"
+                title="Call Indian phone via Vobiz.ai"
+                aria-haspopup="dialog"
+                aria-expanded={vobizOpen}
+                aria-controls="vobiz-call-dialog"
+                className={`topbar-glass-btn topbar-vobiz-btn ${vobizOpen ? "bg-[#38bdf8]/25 text-[#7dd3fc]" : ""}`}
+                onClick={() => setVobizOpen(true)}
+              >
+                <span className="btn-text">Call Phone</span>
+              </GlassButton>
+
+              <GlassButton
                 id="btn-whats-new"
+                size="sm"
+                pull={false}
+                icon={<SparklesIcon size={14} />}
+                iconPosition="start"
                 aria-label="What's new"
                 title="What's new in this demo"
                 aria-haspopup="dialog"
                 aria-expanded={whatsNewOpen}
                 aria-controls="whats-new-dialog"
+                className="topbar-glass-btn"
                 onClick={() => setWhatsNewOpen(true)}
               >
-                <SparklesIcon />
                 <span className="btn-text">What&apos;s new</span>
-              </button>
+              </GlassButton>
 
-              <button
-                type="button"
-                className="ghost-btn"
+              <GlassButton
                 id="btn-console"
+                size="sm"
+                pull={false}
+                material={consoleOpen ? "tinted" : "clear"}
+                icon={<ConsoleActivityIcon size={14} />}
+                iconPosition="start"
                 aria-label="Observability"
                 title="Observability"
                 aria-expanded={consoleOpen}
                 aria-controls="console-rail"
+                className={`topbar-glass-btn ${consoleOpen ? "bg-[#38bdf8]/25 text-[#7dd3fc]" : ""}`}
                 onClick={() => {
                   const next = !consoleOpen;
                   setConsoleOpen(next);
@@ -396,22 +442,26 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
                   }
                 }}
               >
-                <ConsoleActivityIcon />
                 <span className="btn-text">Observability</span>
-              </button>
+              </GlassButton>
 
-              <button
-                type="button"
-                className="ghost-btn"
+              <GlassButton
                 id="btn-settings"
+                size="sm"
+                pull={false}
+                material={settingsOpen ? "tinted" : "clear"}
+                icon={<SlidersIcon size={14} />}
+                iconPosition="start"
+                aria-label="Settings"
+                title="Session configuration"
                 aria-expanded={settingsOpen}
                 aria-haspopup="dialog"
                 aria-controls="settings-dialog"
+                className={`topbar-glass-btn ${settingsOpen ? "bg-[#38bdf8]/25 text-[#7dd3fc]" : ""}`}
                 onClick={() => setSettingsOpen(!settingsOpen)}
               >
-                <SlidersIcon />
                 <span className="btn-text">Settings</span>
-              </button>
+              </GlassButton>
             </div>
           </header>
 
@@ -429,7 +479,10 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
                 onOpenObservability={() => setConsoleOpen(true)}
               />
             ) : (
-              <PreCallCard studio={studio} />
+              <PreCallCard
+                studio={studio}
+                onOpenVobiz={() => setVobizOpen(true)}
+              />
             )}
           </main>
 
@@ -506,7 +559,7 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
           engine={settings.engine}
           active={active}
           isMobileModal={mobileConsoleModal}
-          inert={whatsNewOpen || settingsOpen}
+          inert={whatsNewOpen || settingsOpen || vobizOpen}
           persona={persona}
           settings={settings}
           messages={messages}
@@ -524,10 +577,20 @@ export default function VoiceStudio({ sourceDownload = false }: { sourceDownload
           liveEmotion={studio.liveEmotion}
           emotionStats={studio.emotionStats}
           gateStats={studio.gateStats}
+          noiseLaneStatus={studio.noiseLaneStatus}
+          subscribeNoiseLaneRms={studio.subscribeNoiseLaneRms}
+          getNoiseLaneRmsSnapshot={studio.getNoiseLaneRmsSnapshot}
+          muted={studio.muted}
         />
       </div>
 
       <SettingsDialog studio={studio} />
+
+      <VobizCallDialog
+        open={vobizOpen}
+        onClose={closeVobiz}
+        studio={studio}
+      />
 
       <ContextCompressionToast
         event={studio.compressionEvent}

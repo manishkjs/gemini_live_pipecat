@@ -1408,6 +1408,13 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                 self._unanswered_addressed_turn and not self._inflight_entries
             ):
                 self._unanswered_addressed_turn = False
+                if (
+                    turn_origin is not None
+                    and getattr(turn_origin, "status", None) is None
+                    and frame.metadata.get(ORIGIN_KEY) is None
+                ):
+                    frame.metadata[ORIGIN_KEY] = turn_origin
+                    frame.metadata["turn_id"] = turn_origin.turn_id
                 await self.push_frame(frame, direction)
             return
 

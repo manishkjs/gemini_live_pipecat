@@ -12,6 +12,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from processors.turn_telemetry import ORIGIN_KEY
 from loguru import logger
 from cascade_metering import billed_duration, publish_cost
 
@@ -25,12 +26,13 @@ class AudioAccumulator(FrameProcessor):
         stt_languages=None,
         cost_meter=None,
         enable_parallel_stt=False,
+        preroll_frames: int = 15,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._context = context
         self._audio_frames = []
-        self._preroll_frames = collections.deque(maxlen=15)
+        self._preroll_frames = collections.deque(maxlen=max(1, int(preroll_frames)))
         self._accumulating = False
         self._project_id = project_id
         self._stt_languages = stt_languages or ["en-US"]
@@ -207,7 +209,12 @@ class AudioAccumulator(FrameProcessor):
                     "data": tx_payload,
                 }))
 
-                await self.push_frame(LLMContextFrame(self._context))
+                ctx_frame = LLMContextFrame(self._context)
+                turn_origin = frame.metadata.get(ORIGIN_KEY)
+                if turn_origin is not None and getattr(turn_origin, "status", None) is None:
+                    ctx_frame.metadata[ORIGIN_KEY] = turn_origin
+                    ctx_frame.metadata["turn_id"] = turn_origin.turn_id
+                await self.push_frame(ctx_frame)
 
                 if self._enable_parallel_stt:
                     self._stt_task = asyncio.create_task(

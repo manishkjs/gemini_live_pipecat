@@ -1,0 +1,1352 @@
+/* ==========================================================================
+   VOICE STUDIO · LIQUID GLASS OBSIDIAN THEME
+   - Deep obsidian canvas (#060911) with real-DOM Ambient Light Field so WebGL2
+     Liquid Glass dom-snapshot faithfully refracts light blooms & optical arcs.
+   - Crisp CSS frosted fallbacks (:not([data-glass-ready])) matching WebGL2 look.
+   - Anti-slop discipline: neutral obsidian structure, semantic emerald/amber/rose,
+     single sky-cyan primary accent (#38bdf8), 3-level high-contrast ink hierarchy.
+   ========================================================================== */
+
+:root {
+  --bg-0: #04070d;
+  --bg: #060911;
+  --bg-2: rgba(13, 21, 36, 0.58);
+  --bg-3: rgba(19, 30, 50, 0.66);
+  --bg-4: rgba(28, 42, 66, 0.72);
+  --bg-user: rgba(17, 46, 76, 0.58);
+  --hover-bg: rgba(219, 238, 255, 0.08);
+  --line: rgba(219, 238, 255, 0.11);
+  --line-2: rgba(219, 238, 255, 0.19);
+  --ink: #f4f7fb;
+  --ink-2: #bcc9dc;
+  --ink-3: #8798b0;
+  --overlay-scrim: rgba(4, 7, 14, 0.68);
+  --shadow-elevated: rgba(0, 0, 0, 0.58);
+  --glass-specular: rgba(255, 255, 255, 0.15);
+  --glass-surface: rgba(11, 19, 34, 0.60);
+  --glass-surface-strong: rgba(10, 17, 30, 0.76);
+}
+
+/* ── App Canvas & Luminous Ambient Light Field ──────────────────────────── */
+.app {
+  position: relative;
+  background: #060911;
+  overflow: hidden;
+}
+
+.ambient-field {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 85% 60% at 50% -8%, rgba(56, 189, 248, 0.10), transparent 62%),
+    linear-gradient(180deg, #070b15 0%, #050810 52%, #060b14 100%);
+}
+
+.ambient-orb {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.ambient-orb--persona {
+  top: -120px;
+  left: 14%;
+  width: 820px;
+  height: 640px;
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, var(--ambient-persona, #38bdf8) 32%, transparent) 0%,
+    color-mix(in srgb, var(--ambient-persona, #38bdf8) 14%, transparent) 44%,
+    transparent 74%
+  );
+  animation: ambientDriftA 22s ease-in-out infinite alternate;
+}
+
+.ambient-orb--cyan {
+  bottom: -160px;
+  right: 6%;
+  width: 800px;
+  height: 660px;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(56, 189, 248, 0.26) 0%,
+    rgba(14, 165, 233, 0.11) 46%,
+    transparent 74%
+  );
+  animation: ambientDriftB 26s ease-in-out infinite alternate;
+}
+
+.ambient-orb--emerald {
+  bottom: -150px;
+  left: -90px;
+  width: 680px;
+  height: 560px;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(16, 185, 129, 0.22) 0%,
+    rgba(16, 185, 129, 0.08) 46%,
+    transparent 74%
+  );
+  animation: ambientDriftC 28s ease-in-out infinite alternate;
+}
+
+.ambient-orb--top-rim {
+  top: 18%;
+  right: 18%;
+  width: 560px;
+  height: 440px;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(224, 242, 254, 0.12) 0%,
+    rgba(125, 211, 252, 0.05) 48%,
+    transparent 74%
+  );
+}
+
+.ambient-field.is-live .ambient-orb--emerald {
+  opacity: 1.25;
+}
+
+.ambient-arcs {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.9;
+}
+
+@keyframes ambientDriftA {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(32px, 18px, 0) scale(1.05); }
+}
+
+@keyframes ambientDriftB {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(-28px, -20px, 0) scale(1.06); }
+}
+
+@keyframes ambientDriftC {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(24px, -16px, 0) scale(1.04); }
+}
+
+.main-col {
+  z-index: 1;
+  background: transparent;
+}
+
+/* Remove old flat pseudo-element bloom on .stage so AmbientBackdrop owns depth */
+.stage::before {
+  display: none;
+}
+
+/* ── Floating Frosted Glass Topbar ──────────────────────────────────────── */
+.topbar {
+  height: 58px;
+  margin: 12px 20px 0;
+  padding: 0 18px;
+  border-radius: 16px;
+  border: 1px solid rgba(219, 238, 255, 0.15);
+  background: rgba(11, 18, 32, 0.62);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  backdrop-filter: blur(20px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 12px 32px rgba(0, 0, 0, 0.34);
+  z-index: 10;
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: linear-gradient(145deg, #38bdf8, #0284c7);
+  color: #04101a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    0 4px 14px rgba(56, 189, 248, 0.32);
+}
+
+.topbar-engine-tabs {
+  justify-self: center;
+  display: flex;
+  align-items: center;
+}
+
+.glass-engine-tabs {
+  border: 1px solid rgba(219, 238, 255, 0.14);
+  background: rgba(6, 11, 22, 0.52) !important;
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: blur(12px) saturate(150%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.topbar-right {
+  gap: 8px;
+}
+
+.topbar-glass-btn {
+  height: 32px !important;
+  padding-inline: 12px !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  border-color: rgba(219, 238, 255, 0.16) !important;
+  background-color: rgba(255, 255, 255, 0.06) !important;
+  color: #e6eef9 !important;
+}
+
+.topbar-glass-btn:hover {
+  color: #ffffff !important;
+}
+
+.topbar-vobiz-btn {
+  border-color: rgba(56, 189, 248, 0.32) !important;
+  color: #bae6fd !important;
+}
+
+.session-chip {
+  height: 32px;
+  border-radius: 999px;
+  padding: 0 12px;
+  background: rgba(9, 16, 30, 0.56);
+  border: 1px solid rgba(219, 238, 255, 0.14);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+/* ── Liquid Glass Cast Rail ─────────────────────────────────────────────── */
+.cast-rail {
+  padding: 12px 20px 2px;
+  border-bottom: none;
+  z-index: 4;
+}
+
+.cast-scroller {
+  gap: 10px;
+  padding: 4px 4px 10px;
+}
+
+.cast-item {
+  position: relative;
+  width: 110px;
+  padding: 10px 8px 9px;
+  border-radius: 16px;
+  background: rgba(12, 20, 36, 0.44);
+  border: 1px solid rgba(219, 238, 255, 0.10);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 6px 18px rgba(0, 0, 0, 0.22);
+  color: var(--ink-2);
+  transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease, color 0.16s ease;
+}
+
+.cast-item:hover {
+  background: rgba(18, 30, 52, 0.58);
+  border-color: rgba(219, 238, 255, 0.24);
+  color: #ffffff;
+}
+
+.cast-item.is-selected {
+  background: rgba(15, 29, 52, 0.64);
+  border-color: rgba(125, 211, 252, 0.48);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 10px 26px rgba(14, 165, 233, 0.16);
+  color: #ffffff;
+}
+
+.cast-portrait {
+  width: 52px;
+  height: 52px;
+  background: rgba(8, 13, 24, 0.72);
+  border: 2px solid rgba(219, 238, 255, 0.16);
+}
+
+.cast-item[aria-selected="true"] .cast-portrait {
+  border-color: var(--item-accent, var(--accent));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--item-accent, var(--accent)) 24%, transparent);
+}
+
+.cast-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.cast-role {
+  font-size: 11px;
+  color: var(--ink-3);
+  max-width: 96px;
+}
+
+.cast-item.is-selected .cast-role {
+  color: var(--ink-2);
+}
+
+/* ── Pre-Call Hero Liquid Glass Card ────────────────────────────────────── */
+.call-card {
+  width: min(920px, calc(100% - 40px));
+  margin: auto;
+  padding: 26px 28px;
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+  color: var(--ink);
+}
+
+.call-card:not([data-glass-ready]) {
+  background: rgba(12, 20, 36, 0.62) !important;
+  border: 1px solid rgba(219, 238, 255, 0.20) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(165%) !important;
+  backdrop-filter: blur(20px) saturate(165%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 24px 60px rgba(0, 0, 0, 0.44);
+}
+
+.cc-portrait {
+  background: rgba(7, 12, 22, 0.78);
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--persona) 22%, rgba(0, 0, 0, 0.45));
+}
+
+.cc-sample-glass {
+  border-color: rgba(219, 238, 255, 0.16) !important;
+  background-color: rgba(255, 255, 255, 0.07) !important;
+  color: #dce7f7 !important;
+}
+
+.cc-header-row {
+  align-items: center;
+}
+
+.cc-name {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+
+.cc-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: blur(12px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 4px 12px rgba(0, 0, 0, 0.24);
+}
+
+.cc-engine-badge.is-live {
+  background: rgba(14, 165, 233, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #e0f2fe;
+}
+
+.cc-engine-badge.is-cascade {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  color: #d1fae5;
+}
+
+.cc-engine-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cc-engine-badge.is-live .cc-engine-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+}
+
+.cc-engine-badge.is-cascade .cc-engine-dot {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+}
+
+.cc-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cc-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font: 500 11.5px var(--mono);
+  white-space: nowrap;
+  color: var(--ink-2);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(219, 238, 255, 0.12);
+}
+
+.cc-meta-pill.is-model {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.26);
+}
+
+.cc-meta-pill.is-lane {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.cc-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.cc-primary-cta {
+  height: 44px !important;
+  padding-inline: 22px !important;
+  font-weight: 600 !important;
+  box-shadow: 0 10px 28px rgba(56, 189, 248, 0.26);
+}
+
+.cc-vobiz-cta {
+  height: 44px !important;
+  padding-inline: 20px !important;
+  border-color: rgba(219, 238, 255, 0.22) !important;
+  background-color: rgba(255, 255, 255, 0.08) !important;
+  color: #f1f6fd !important;
+}
+
+.cc-quote {
+  border-left: 2px solid rgba(56, 189, 248, 0.55);
+  border-top: 1px solid rgba(219, 238, 255, 0.09);
+  border-right: 1px solid rgba(219, 238, 255, 0.09);
+  border-bottom: 1px solid rgba(219, 238, 255, 0.09);
+  background: rgba(6, 11, 22, 0.44);
+  border-radius: 12px;
+}
+
+.cc-glass-tabs-wrap {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.cc-glass-tabs {
+  background: rgba(6, 11, 22, 0.46) !important;
+  border: 1px solid rgba(219, 238, 255, 0.11);
+}
+
+.tl-step {
+  border-top-color: rgba(219, 238, 255, 0.16);
+}
+
+.tl-step::before {
+  background: #7dd3fc;
+  box-shadow: 0 0 0 3px rgba(10, 17, 30, 0.9);
+}
+
+.prompt-box,
+.pipe-node {
+  background: rgba(6, 11, 22, 0.48);
+  border: 1px solid rgba(219, 238, 255, 0.12);
+}
+
+.prompt-edit {
+  background: rgba(5, 9, 18, 0.65);
+}
+
+/* ── Live Call Stage, Split-Lane RMS Scope & Glass Bubbles ──────────────── */
+.live-head {
+  margin: 10px 20px 0;
+  padding: 12px 18px;
+  border-radius: 16px;
+  border: 1px solid rgba(219, 238, 255, 0.13);
+  background: rgba(10, 17, 31, 0.58);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  backdrop-filter: blur(18px) saturate(155%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11);
+}
+
+.noise-scope-bar {
+  padding: 10px 20px 6px;
+  border-bottom: none;
+  background: transparent;
+}
+
+.nl-scope {
+  padding: 10px 14px;
+}
+
+.nl-scope--stage {
+  max-width: 780px;
+  color: var(--ink);
+}
+
+.nl-scope--stage:not([data-glass-ready]) {
+  background: rgba(10, 17, 31, 0.66) !important;
+  border: 1px solid rgba(219, 238, 255, 0.18) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(155%) !important;
+  backdrop-filter: blur(16px) saturate(155%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 12px 32px rgba(0, 0, 0, 0.30);
+}
+
+.nl-scope--drawer {
+  background: rgba(6, 11, 22, 0.52);
+  border: 1px solid rgba(219, 238, 255, 0.12);
+}
+
+.nl-canvas-wrap {
+  background: rgba(4, 8, 16, 0.62);
+  border: 1px solid rgba(219, 238, 255, 0.10);
+  box-shadow: inset 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+.transcript-empty {
+  background: rgba(11, 19, 34, 0.52);
+  border: 1px solid rgba(219, 238, 255, 0.14);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+.bubble {
+  padding: 12px 16px;
+  border-radius: 18px;
+  border-top-left-radius: 6px;
+  background: rgba(15, 24, 42, 0.64);
+  border: 1px solid rgba(219, 238, 255, 0.15);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 8px 24px rgba(0, 0, 0, 0.24);
+  color: #f4f7fb;
+}
+
+.turn.user .bubble {
+  background: rgba(14, 44, 74, 0.62);
+  border-color: rgba(56, 189, 248, 0.34);
+  border-top-left-radius: 18px;
+  border-top-right-radius: 6px;
+  box-shadow:
+    inset 0 1px 0 rgba(125, 211, 252, 0.24),
+    0 8px 24px rgba(0, 0, 0, 0.24);
+}
+
+.post-call-summary {
+  padding: 16px 18px;
+  color: var(--ink);
+}
+
+.post-call-summary:not([data-glass-ready]) {
+  background: rgba(12, 20, 36, 0.66) !important;
+  border: 1px solid rgba(219, 238, 255, 0.18) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(155%) !important;
+  backdrop-filter: blur(16px) saturate(155%) !important;
+}
+
+.avatar-pane {
+  background: rgba(6, 10, 20, 0.38);
+  border-right: 1px solid rgba(219, 238, 255, 0.10);
+}
+
+/* ── Floating Liquid Glass Call Dock ────────────────────────────────────── */
+.call-dock {
+  height: 76px;
+  margin: 0 20px 14px;
+  padding: 0 20px;
+  border-radius: 20px;
+  border: 1px solid rgba(219, 238, 255, 0.15);
+  background: rgba(10, 17, 30, 0.64);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  backdrop-filter: blur(22px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 18px 44px rgba(0, 0, 0, 0.44);
+  z-index: 10;
+}
+
+.dock-glass-group {
+  border-color: rgba(219, 238, 255, 0.18) !important;
+  background-color: rgba(255, 255, 255, 0.06) !important;
+}
+
+.dock-group-btn {
+  color: #dbe6f6 !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  padding-inline: 12px !important;
+}
+
+.dock-group-btn:hover {
+  color: #ffffff !important;
+}
+
+.dock-group-btn.is-danger {
+  color: #fda4af !important;
+}
+
+.dock-group-btn.is-accent {
+  color: #7dd3fc !important;
+}
+
+.dock-group-btn.is-warn {
+  color: #fcd34d !important;
+}
+
+.dock-group-lbl {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.dock-cta-start {
+  height: 44px !important;
+  padding-inline: 22px !important;
+  box-shadow: 0 10px 28px rgba(56, 189, 248, 0.28);
+}
+
+.dock-cta-end {
+  height: 44px !important;
+  padding-inline: 22px !important;
+  box-shadow: 0 10px 28px rgba(244, 63, 94, 0.30);
+}
+
+.voice-bubble::before {
+  background: rgba(14, 23, 40, 0.62);
+  border-color: rgba(219, 238, 255, 0.16);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+/* ── Frosted Liquid Glass Modals & Sheets ───────────────────────────────── */
+.modal-backdrop {
+  background: rgba(4, 7, 14, 0.66);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.settings-dialog {
+  width: min(780px, 100%);
+  max-height: min(86dvh, 830px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink);
+}
+
+.settings-dialog:not([data-glass-ready]) {
+  background: rgba(10, 17, 30, 0.80) !important;
+  border: 1px solid rgba(219, 238, 255, 0.22) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(165%) !important;
+  backdrop-filter: blur(24px) saturate(165%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 28px 72px rgba(0, 0, 0, 0.56);
+}
+
+.cfg-header {
+  background: rgba(7, 12, 23, 0.36);
+  border-bottom: 1px solid rgba(219, 238, 255, 0.11);
+}
+
+.cfg-footer {
+  background: rgba(7, 12, 23, 0.44);
+  border-top: 1px solid rgba(219, 238, 255, 0.11);
+}
+
+.cfg-mode-tabs-wrap,
+.cfg-noise-lane-tabs-wrap {
+  display: flex;
+  align-items: center;
+}
+
+.cfg-mode-glass-tabs,
+.cfg-noise-glass-tabs {
+  background: rgba(5, 10, 20, 0.54) !important;
+  border: 1px solid rgba(219, 238, 255, 0.14);
+}
+
+.cfg-noise-glass-tabs.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.cfg-select,
+.cfg-input,
+.cfg-textarea,
+.cfg-switch-row,
+.cfg-subcard,
+.cfg-rate-strip,
+.cfg-voice-design-card,
+.cfg-details,
+.cfg-char-btn,
+.cfg-tone-btn {
+  background-color: rgba(6, 12, 24, 0.56);
+  border-color: rgba(219, 238, 255, 0.14);
+}
+
+.cfg-select:hover,
+.cfg-input:hover,
+.cfg-textarea:hover {
+  border-color: rgba(219, 238, 255, 0.26);
+}
+
+.glass-icon-close {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid rgba(219, 238, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.glass-icon-close:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(219, 238, 255, 0.30);
+  color: #ffffff;
+}
+
+/* What's New Modal on Liquid Glass */
+.wn-dialog-shell {
+  width: min(580px, 92vw);
+  outline: none;
+}
+
+.wn-dialog {
+  width: 100%;
+  max-height: min(86dvh, 640px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink);
+}
+
+.wn-dialog:not([data-glass-ready]) {
+  background: rgba(10, 17, 30, 0.80) !important;
+  border: 1px solid rgba(219, 238, 255, 0.22) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(165%) !important;
+  backdrop-filter: blur(24px) saturate(165%) !important;
+}
+
+.wn-head,
+.wn-footer {
+  background: rgba(7, 12, 23, 0.42);
+}
+
+/* ── Observability Drawer Frosted Liquid Glass Sheet ────────────────────── */
+.console-rail {
+  z-index: 20;
+  background: rgba(9, 15, 28, 0.72);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  backdrop-filter: blur(24px) saturate(165%);
+  border-left: 1px solid rgba(219, 238, 255, 0.16);
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.08);
+}
+
+.console-head {
+  background: rgba(6, 11, 21, 0.38);
+  border-bottom: 1px solid rgba(219, 238, 255, 0.11);
+}
+
+.pct,
+.cs-empty,
+.log,
+.cs-log-search,
+.cs-stage-pill {
+  background: rgba(6, 12, 24, 0.56);
+  border-color: rgba(219, 238, 255, 0.13);
+}
+
+.cs-log-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cs-log-search {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(219, 238, 255, 0.15);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+/* ── Vobiz "Call My Phone" Liquid Glass Dialog ──────────────────────────── */
+.vobiz-backdrop {
+  z-index: 70;
+}
+
+.vobiz-dialog {
+  width: min(520px, calc(100vw - 24px));
+  max-height: min(88dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink);
+}
+
+.vobiz-dialog:not([data-glass-ready]) {
+  background: rgba(10, 17, 30, 0.82) !important;
+  border: 1px solid rgba(219, 238, 255, 0.24) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(170%) !important;
+  backdrop-filter: blur(26px) saturate(170%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 32px 80px rgba(0, 0, 0, 0.62);
+}
+
+.vobiz-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 20px 22px 16px;
+  border-bottom: 1px solid rgba(219, 238, 255, 0.11);
+  background: rgba(7, 12, 23, 0.36);
+}
+
+.vobiz-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.vobiz-icon-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #7dd3fc;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.vobiz-title {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: #ffffff;
+  line-height: 1.25;
+}
+
+.vobiz-sub {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  margin-top: 1px;
+}
+
+.vobiz-context-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 22px;
+  border-bottom: 1px solid rgba(219, 238, 255, 0.09);
+  background: rgba(6, 11, 22, 0.30);
+}
+
+.vobiz-persona-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vobiz-persona-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1.5px solid var(--persona);
+  background: rgba(10, 17, 30, 0.8);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.vobiz-persona-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.vobiz-persona-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.vobiz-persona-voice {
+  font: 400 11.5px var(--mono);
+  color: var(--ink-3);
+}
+
+.vobiz-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vobiz-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font: 500 11.5px var(--mono);
+  border: 1px solid rgba(219, 238, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-2);
+}
+
+.vobiz-pill.is-accent {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.30);
+  color: #bae6fd;
+}
+
+.vobiz-pill.is-live {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.30);
+  color: #6ee7b7;
+}
+
+.vobiz-body {
+  padding: 18px 22px 22px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vobiz-status-card,
+.vobiz-setup-card,
+.vobiz-live-card {
+  padding: 16px;
+  border-radius: 14px;
+  background: rgba(6, 12, 24, 0.54);
+  border: 1px solid rgba(219, 238, 255, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vobiz-status-card {
+  flex-direction: row;
+  align-items: center;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.vobiz-setup-head,
+.vobiz-ready-bar,
+.vobiz-live-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.vobiz-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vobiz-status-pill.is-live {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  color: #6ee7b7;
+}
+
+.vobiz-status-pill.is-warn {
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  color: #fcd34d;
+}
+
+.vobiz-status-pill.is-ended {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(219, 238, 255, 0.16);
+  color: var(--ink-2);
+}
+
+.vobiz-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.vobiz-status-dot.is-live {
+  background: #34d399;
+}
+
+.vobiz-status-dot.is-pulse {
+  background: #fbbf24;
+  animation: glass-breathe 1.2s ease-in-out infinite;
+}
+
+.vobiz-caller-id,
+.vobiz-audio-spec {
+  font: 400 12px var(--mono);
+  color: var(--ink-3);
+}
+
+.vobiz-setup-copy {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.vobiz-setup-copy code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2f1ff;
+}
+
+.vobiz-missing-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vobiz-missing-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+
+.vobiz-missing-list {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vobiz-env-chip {
+  font: 500 11.5px var(--mono);
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+}
+
+.vobiz-setup-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.vobiz-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vobiz-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Keep Liquid Glass pill inputs clean without an inner rectangular focus box */
+[data-glass-host] input:focus,
+[data-glass-host] input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+[data-glass-host]:has(> input:focus-visible) {
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.55) !important;
+}
+
+.vobiz-field-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: #dbe6f6;
+}
+
+.vobiz-optional {
+  color: var(--ink-3);
+  font-weight: 400;
+}
+
+.vobiz-field-hint {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.vobiz-inline-error {
+  font-size: 12.5px;
+  color: #fda4af;
+}
+
+.vobiz-alert {
+  padding: 11px 13px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.vobiz-alert.is-error {
+  background: rgba(244, 63, 94, 0.13);
+  border: 1px solid rgba(244, 63, 94, 0.34);
+  color: #fecdd3;
+}
+
+.vobiz-alert strong {
+  display: block;
+  font-size: 13px;
+  color: #ffffff;
+  margin-bottom: 2px;
+}
+
+.vobiz-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.vobiz-live-number {
+  font: 600 18px var(--mono);
+  color: #ffffff;
+  letter-spacing: -0.01em;
+}
+
+.vobiz-live-meta {
+  font: 400 12px var(--mono);
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+
+.vobiz-steps {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.vobiz-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(219, 238, 255, 0.09);
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.vobiz-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(219, 238, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.vobiz-step.is-now {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.38);
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.vobiz-step.is-now .vobiz-step-dot {
+  background: #38bdf8;
+}
+
+.vobiz-step.is-done {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.30);
+  color: #a7f3d0;
+}
+
+.vobiz-step.is-done .vobiz-step-dot {
+  background: #34d399;
+}
+
+/* ── Responsive Tuning for Floating Liquid Glass Layout ─────────────────── */
+@media (max-width: 1199px) {
+  .topbar {
+    margin: 10px 14px 0;
+    padding: 0 14px;
+  }
+  .topbar-glass-btn {
+    padding-inline: 10px !important;
+  }
+  .cast-rail {
+    padding: 10px 14px 2px;
+  }
+  .call-dock {
+    margin: 0 14px 12px;
+    padding: 0 14px;
+  }
+  .dock-group-lbl {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .topbar {
+    height: auto;
+    margin: 8px 10px 0;
+    padding: 10px 12px;
+    border-radius: 16px;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 8px;
+  }
+  .brand-name {
+    font-size: 14.5px;
+  }
+  .session-chip {
+    display: none;
+  }
+  .topbar-engine-tabs {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    justify-self: stretch;
+  }
+  .glass-engine-tabs {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .glass-engine-tabs > button {
+    flex: 1;
+  }
+  .app.is-in-call .topbar-engine-tabs {
+    display: none;
+  }
+  .topbar-glass-btn {
+    min-width: 34px !important;
+    padding-inline: 9px !important;
+    gap: 0 !important;
+  }
+  .cast-rail {
+    padding: 8px 10px 0;
+  }
+  .cast-item {
+    width: 86px;
+    padding: 8px 6px;
+    border-radius: 14px;
+  }
+  .cast-portrait {
+    width: 44px;
+    height: 44px;
+  }
+  .call-card {
+    width: calc(100% - 20px);
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    text-align: center;
+    padding: 18px 16px;
+    gap: 14px;
+    margin: 8px auto 12px;
+  }
+  .cc-portrait-wrap {
+    width: 100%;
+  }
+  .cc-portrait {
+    width: 84px;
+    height: 84px;
+  }
+  .cc-body {
+    width: 100%;
+    text-align: left;
+  }
+  .cc-header-row {
+    justify-content: space-between;
+    align-items: center;
+  }
+  .cc-name {
+    font-size: 19px;
+  }
+  .cc-cta-row {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .cc-primary-cta,
+  .cc-vobiz-cta {
+    width: 100%;
+    flex: none;
+  }
+  .cc-glass-tabs-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .live-head {
+    margin: 8px 10px 0;
+    padding: 10px 12px;
+  }
+  .noise-scope-bar {
+    padding: 8px 10px 4px;
+  }
+  .call-dock {
+    height: auto;
+    margin: 0 10px 10px;
+    padding: 10px 12px;
+    border-radius: 18px;
+  }
+  .dock-group-lbl {
+    display: none;
+  }
+  .vobiz-dialog {
+    width: calc(100vw - 16px);
+  }
+}

@@ -17,7 +17,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, Query, HTTPException, Depends
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 # Load environment variables
@@ -27,14 +27,24 @@ import voice_profiles
 import session_access
 
 
+_PIPELINE_CACHE: dict[str, Any] = {}
+_BG_WARM_TASKS: set[asyncio.Task[Any]] = set()
+_LIFESPAN_ACTIVE = False
+
+
 def load_pipeline(bot_type):
     """Load only the requested media pipeline after a connection is accepted."""
+    cached = _PIPELINE_CACHE.get(bot_type)
+    if cached is not None:
+        return cached
     from runtime_compat import install_runtime_patches
     install_runtime_patches()
     if bot_type == "gemini-live":
         from agent_live import run_agent_live
+        _PIPELINE_CACHE[bot_type] = run_agent_live
         return run_agent_live
     from agent import run_agent
+    _PIPELINE_CACHE[bot_type] = run_agent
     return run_agent
 
 
@@ -46,22 +56,88 @@ def _safe_print(msg: str) -> None:
 
 
 def warm_media_pipelines():
-    """Pay the one-time media SDK import cost (~25s on Cloud Run) before the first call.
+    """Pay every one-time import, ONNX, audio-decode, and auth cost before Call #1.
 
-    Without this, the first WebSocket on a fresh instance waits for pipecat, google-genai and
-    transformers (pulled in by Smart Turn v3) to import, which outlasts client timeouts.
+    Without full warmup, Call #1 on a fresh container stalls for ~6.7s importing lazy
+    decision/gate modules, loading DPDFNet/Silero/SmartTurn ONNX graphs, decoding
+    ambient assets, and reading GCSFuse voice files.
     """
-    from runtime_compat import _ensure_valid_adc
-    _ensure_valid_adc()
+    from runtime_compat import install_runtime_patches, warm_onnx_and_auth_caches
+
+    install_runtime_patches()
     for bot_type in ("tts-llm-stt", "gemini-live"):
         load_pipeline(bot_type)
-    importlib.import_module("pipecat.audio.turn.smart_turn.local_smart_turn_v3")
+
+    for module_name in (
+        "pipecat.audio.turn.smart_turn.local_smart_turn_v3",
+        "processors.background_speech_gate",
+        "processors.emotion_perception",
+        "pipecat.classifiers.google.decisions.classifier",
+        "processors.audio_accumulator",
+        "audio_denoisers",
+        "processors.split_lane_vad",
+        "ambient_mixer",
+        "vobiz_telephony",
+        "persona_registry",
+        "persona_prompt_cards",
+        "tool_catalog",
+    ):
+        try:
+            importlib.import_module(module_name)
+        except Exception as exc:
+            _safe_print(f"Warmup import skipped ({module_name}): {exc!r}")
+
+    try:
+        import vobiz_telephony
+
+        _ = vobiz_telephony.VobizFrameSerializer
+        vobiz_cfg = vobiz_telephony.VobizConfig.from_env()
+        ambient_rates = tuple(sorted({24000, vobiz_cfg.audio_out_sample_rate}))
+    except Exception:
+        ambient_rates = (24000,)
+
+    try:
+        from audio_denoisers import warm_dpdfnet_runtime
+
+        warm_dpdfnet_runtime()
+    except Exception as exc:
+        _safe_print(f"Warmup DPDFNet skipped: {exc!r}")
+
+    try:
+        warm_onnx_and_auth_caches()
+    except Exception as exc:
+        _safe_print(f"Warmup ONNX/auth skipped: {exc!r}")
+
+    try:
+        from ambient_mixer import warm_ambient_asset_cache
+
+        warm_ambient_asset_cache(sample_rates=ambient_rates)
+    except Exception as exc:
+        _safe_print(f"Warmup ambient assets skipped: {exc!r}")
+
+    try:
+        voice_profiles.warm_voice_profile_caches()
+    except Exception as exc:
+        _safe_print(f"Warmup voice profiles skipped: {exc!r}")
+
+    try:
+        from agent import _resolve_gemini_api_key
+
+        _resolve_gemini_api_key()
+    except Exception:
+        pass
 
 
 async def _warm_in_background():
     started = time.monotonic()
     try:
         await asyncio.to_thread(warm_media_pipelines)
+        try:
+            from vobiz_telephony import warm_vobiz_http_client
+
+            await warm_vobiz_http_client()
+        except Exception:
+            pass
         _safe_print(f"Media pipelines warmed in {time.monotonic() - started:.1f}s")
     except Exception as exc:  # Warmup is an optimization; a call will retry the import.
         _safe_print(f"Media pipeline warmup failed (will load on first call): {exc!r}")
@@ -72,10 +148,25 @@ from system_prompt import SYSTEM_PROMPT, tts_prompt
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Handles FastAPI startup and shutdown."""
+    global _LIFESPAN_ACTIVE
+    _LIFESPAN_ACTIVE = True
     warmup = asyncio.create_task(_warm_in_background())
-    yield  # Run app
-    if not warmup.done():
-        warmup.cancel()
+    try:
+        yield  # Run app
+    finally:
+        _LIFESPAN_ACTIVE = False
+        if not warmup.done():
+            warmup.cancel()
+        for bg_task in list(_BG_WARM_TASKS):
+            if not bg_task.done():
+                bg_task.cancel()
+        _BG_WARM_TASKS.clear()
+        try:
+            from vobiz_telephony import close_shared_vobiz_http_client
+
+            await close_shared_vobiz_http_client()
+        except Exception:
+            pass
 
 # Initialize FastAPI app with lifespan manager
 app = FastAPI(lifespan=lifespan)
@@ -153,6 +244,8 @@ async def websocket_endpoint(
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
     ambient_typing_on_tools: bool = False,
+    noise_lane: str = "off",
+    denoiser: str = "auto",
 ):
     await websocket.accept()
     _safe_print("WebSocket connection accepted")
@@ -180,12 +273,14 @@ async def websocket_endpoint(
                 await websocket.close(code=1008, reason="Invalid or expired connection")
                 return
             try:
-                handoff = await asyncio.to_thread(session_access.take_handoff, session_id)
-                custom_voice_key = (
-                    await asyncio.to_thread(voice_profiles.consume, voice_profile_id)
-                    if voice_profile_id
-                    else None
-                )
+                if voice_profile_id:
+                    handoff, custom_voice_key = await asyncio.gather(
+                        asyncio.to_thread(session_access.take_handoff, session_id),
+                        asyncio.to_thread(voice_profiles.consume, voice_profile_id),
+                    )
+                else:
+                    handoff = await asyncio.to_thread(session_access.take_handoff, session_id)
+                    custom_voice_key = None
                 await asyncio.to_thread(session_access.open_connection, session_id)
                 opened_session = True
             except SharedStoreError as store_err:
@@ -223,7 +318,11 @@ async def websocket_endpoint(
         custom_voice_audio = handoff["custom_voice_audio"]
 
         if bot_type == "gemini-live":
-            run_agent_live = await asyncio.to_thread(load_pipeline, bot_type)
+            run_agent_live = (
+                load_pipeline(bot_type)
+                if bot_type in _PIPELINE_CACHE
+                else await asyncio.to_thread(load_pipeline, bot_type)
+            )
             await run_agent_live(
                 websocket,
                 model=model,
@@ -252,9 +351,15 @@ async def websocket_endpoint(
                 ambient_sound=ambient_sound,
                 ambient_volume=ambient_volume,
                 ambient_typing_on_tools=ambient_typing_on_tools,
+                noise_lane=noise_lane,
+                denoiser=denoiser,
             )
         elif bot_type == "tts-llm-stt":
-            run_agent = await asyncio.to_thread(load_pipeline, bot_type)
+            run_agent = (
+                load_pipeline(bot_type)
+                if bot_type in _PIPELINE_CACHE
+                else await asyncio.to_thread(load_pipeline, bot_type)
+            )
             await run_agent(
                 websocket,
                 tts_voice=tts_voice,
@@ -280,6 +385,8 @@ async def websocket_endpoint(
                 ambient_sound=ambient_sound,
                 ambient_volume=ambient_volume,
                 ambient_typing_on_tools=ambient_typing_on_tools,
+                noise_lane=noise_lane,
+                denoiser=denoiser,
             )
     except Exception as e:
         diagnostic_buffer.append_raw_log_entry(f"Session failed: {type(e).__name__}: {e}", "ERROR")
@@ -476,6 +583,8 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "avatar_custom_image",
             "custom_voice_audio",
             "ambient_sound",
+            "noise_lane",
+            "denoiser",
         ):
             if field in body and body[field] is not None and not isinstance(body[field], str):
                 raise ValueError(f"Invalid {field}")
@@ -608,6 +717,35 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             params_dict["thinking_level"] = body["thinking_level"]
         if "vad_mode" in body and body["vad_mode"]:
             params_dict["vad_mode"] = body["vad_mode"]
+        from audio_denoisers import DENOISER_CHOICES, NOISE_LANE_MODES
+
+        raw_lane_candidate = (
+            body["noise_lane"]
+            if ("noise_lane" in body and body["noise_lane"] is not None)
+            else params_dict.get("noise_lane")
+        )
+        if raw_lane_candidate is not None:
+            raw_lane = raw_lane_candidate.strip().lower()
+            if not raw_lane:
+                params_dict.pop("noise_lane", None)
+            elif raw_lane not in NOISE_LANE_MODES:
+                raise ValueError(f"Invalid noise_lane: {raw_lane_candidate!r}")
+            else:
+                params_dict["noise_lane"] = raw_lane
+
+        raw_denoiser_candidate = (
+            body["denoiser"]
+            if ("denoiser" in body and body["denoiser"] is not None)
+            else params_dict.get("denoiser")
+        )
+        if raw_denoiser_candidate is not None:
+            raw_denoiser = raw_denoiser_candidate.strip().lower()
+            if not raw_denoiser:
+                params_dict.pop("denoiser", None)
+            elif raw_denoiser not in DENOISER_CHOICES:
+                raise ValueError(f"Invalid denoiser: {raw_denoiser_candidate!r}")
+            else:
+                params_dict["denoiser"] = raw_denoiser
         if "avatar_name" in body and body["avatar_name"]:
             params_dict["avatar_name"] = body["avatar_name"]
         for field in ("tts_style", "tts_accent", "tts_pitch", "tts_pace_label", "tts_voice_prompt", "voice_style"):
@@ -749,6 +887,677 @@ async def get_live_voices(language_code: str = Query(default="en-IN", min_length
     """Return regional Extended Voice Library entries usable with AI Studio Gemini 4 Live."""
     voices, source = await asyncio.to_thread(_fetch_ai_studio_library_voices, language_code)
     return {"language_code": language_code, "voices": voices, "source": source}
+
+
+@app.get("/api/audio/denoisers")
+async def get_audio_denoisers():
+    """Return available control-lane denoiser backends and instance admission capacity."""
+    from audio_denoisers import describe_denoisers
+
+    return describe_denoisers()
+
+
+_MAX_VOBIZ_BODY_BYTES = 64 * 1024
+
+
+def _create_vobiz_client(config):
+    """Build a Vobiz REST client from runtime config (patchable in tests)."""
+    from vobiz_telephony import VobizClient
+
+    return VobizClient(
+        config.auth_id,
+        config.auth_token,
+        api_base_url=config.api_base_url,
+    )
+
+
+async def _read_bounded_body(request: Request, max_bytes: int = _MAX_VOBIZ_BODY_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_vobiz_webhook_params(request: Request) -> Dict[str, str]:
+    """Merge Vobiz webhook parameters from form/JSON body and query string.
+
+    Query parameters take precedence over body fields so signed ``session_id``
+    and ``token`` query parameters cannot be shadowed by untrusted payloads.
+    """
+    import json
+    from urllib.parse import parse_qs
+
+    merged: Dict[str, str] = {}
+    if request.method.upper() == "POST":
+        raw = await _read_bounded_body(request)
+        if raw:
+            content_type = (request.headers.get("content-type") or "").lower()
+            if "application/json" in content_type:
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if v is not None and not isinstance(v, (dict, list)):
+                                merged[str(k)] = str(v)
+                except ValueError:
+                    pass
+            else:
+                for k, vals in parse_qs(
+                    raw.decode("utf-8", errors="ignore"), keep_blank_values=True
+                ).items():
+                    if vals:
+                        merged[k] = vals[-1]
+    for k, v in request.query_params.items():
+        merged[k] = v
+    return merged
+
+
+def _is_loopback_request(request: Request) -> bool:
+    """True only when both the request Host header and client IP are loopback."""
+    host_raw = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+    host = host_raw.split(":", 1)[0].lower() if not host_raw.startswith("[") else host_raw.split("]", 1)[0].lstrip("[").lower()
+    if host not in ("localhost", "127.0.0.1", "::1", "testserver"):
+        return False
+    if request.headers.get("x-forwarded-for"):
+        return False
+    client_host = (request.client.host if request.client else "").strip().lower()
+    return client_host in ("127.0.0.1", "::1", "localhost", "testclient", "")
+
+
+def _resolve_vobiz_public_base_url(request: Request, config) -> str:
+    if config.public_base_url:
+        return config.public_base_url
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("x-forwarded-host", request.url.netloc)
+    return f"{scheme}://{host}".rstrip("/")
+
+
+@app.get("/api/telephony/vobiz/status")
+async def get_vobiz_status():
+    """Return non-secret Vobiz telephony readiness, audio formats, and active call count."""
+    from vobiz_telephony import VobizConfig, get_call_store, warm_vobiz_http_client
+
+    config = VobizConfig.from_env()
+    store = get_call_store()
+    if _LIFESPAN_ACTIVE and config.configured:
+        task = asyncio.create_task(warm_vobiz_http_client(config))
+        _BG_WARM_TASKS.add(task)
+        task.add_done_callback(_BG_WARM_TASKS.discard)
+    return config.status_payload(active_calls=store.active_count())
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Return the trusted client IP (rightmost X-Forwarded-For hop appended by Cloud Run)."""
+    forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+    if forwarded:
+        hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if hops:
+            return hops[-1]
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _verify_vobiz_dial_pin(request: Request, config) -> Optional[JSONResponse]:
+    """Enforce strong ``X-Vobiz-Pin`` with per-IP brute-force throttling."""
+    from vobiz_telephony import get_call_store, verify_constant_time
+
+    if not config.dial_pin_required:
+        return None
+    if not config.dial_pin_valid_strength:
+        msg = "Outbound dialing is locked until VOBIZ_DIAL_PIN (>=12 chars) is configured on the server."
+        return JSONResponse(status_code=503, content={"error": msg, "detail": msg})
+
+    client_ip = _extract_client_ip(request)
+    store = get_call_store()
+    if store.is_auth_rate_limited(client_ip):
+        msg = "Too many failed dial access code attempts. Try again later."
+        return JSONResponse(status_code=429, content={"error": msg, "detail": msg})
+
+    provided = (
+        request.headers.get("x-vobiz-pin")
+        or request.headers.get("x-telephony-pin")
+        or ""
+    ).strip()
+    if not verify_constant_time(provided, config.dial_pin):
+        locked = store.record_auth_failure(client_ip)
+        if locked:
+            msg = "Too many failed dial access code attempts. Try again later."
+            return JSONResponse(status_code=429, content={"error": msg, "detail": msg})
+        msg = "Invalid or missing Vobiz dial access code (X-Vobiz-Pin header)."
+        return JSONResponse(status_code=403, content={"error": msg, "detail": msg})
+    return None
+
+
+@app.post("/api/telephony/vobiz/call")
+async def create_vobiz_outbound_call(request: Request):
+    """Validate auth, destination allowlist, rate limits, and originate an outbound Vobiz call."""
+    import json
+    import math
+    from urllib.parse import urlencode
+    from ambient_mixer import normalize_ambient_sound
+    from vobiz_telephony import (
+        VOBIZ_SIGNUP_URL,
+        VobizAPIError,
+        VobizConfig,
+        encode_signed_session_hint,
+        get_call_store,
+        normalize_phone_number,
+        normalize_telephony_denoiser,
+        normalize_telephony_engine,
+        normalize_telephony_noise_lane,
+    )
+
+    config = VobizConfig.from_env()
+    raw_body = await _read_bounded_body(request)
+    try:
+        body = json.loads(raw_body) if raw_body else {}
+        if not isinstance(body, dict):
+            raise ValueError("Request body must be a JSON object.")
+
+        normalized_to = normalize_phone_number(body.get("to"))
+        engine = normalize_telephony_engine(body.get("engine"), default=config.default_engine)
+        api_noise_lane, pipeline_noise_lane = normalize_telephony_noise_lane(
+            body.get("noise_lane"), default=config.default_noise_lane
+        )
+        denoiser = normalize_telephony_denoiser(
+            body.get("denoiser"), default=config.default_denoiser
+        )
+
+        for field_name in (
+            "persona",
+            "tone",
+            "model",
+            "voice",
+            "stt_model",
+            "tts_model",
+            "ambient_sound",
+            "caller_name",
+            "language",
+        ):
+            val = body.get(field_name)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"Invalid {field_name}: expected string.")
+
+        persona = (body.get("persona") or "").strip()[:128] or config.default_persona
+        tone = (body.get("tone") or "professional").strip().lower() or "professional"
+        if tone not in ("professional", "signature"):
+            tone = "professional"
+        model = (body.get("model") or "").strip()[:128] or None
+        voice = (body.get("voice") or "").strip()[:128] or None
+        stt_model = (body.get("stt_model") or "").strip()[:128] or None
+        tts_model = (body.get("tts_model") or "").strip()[:128] or None
+        raw_ambient = body.get("ambient_sound")
+        ambient_sound = (
+            "office"
+            if raw_ambient is None or not raw_ambient.strip()
+            else normalize_ambient_sound(raw_ambient)
+        )
+        raw_amb_vol = body.get("ambient_volume")
+        if raw_amb_vol is None:
+            ambient_volume = 0.10
+        elif (
+            isinstance(raw_amb_vol, bool)
+            or not isinstance(raw_amb_vol, (int, float))
+            or not math.isfinite(float(raw_amb_vol))
+        ):
+            raise ValueError("Invalid ambient_volume: expected finite number between 0.0 and 0.5.")
+        else:
+            ambient_volume = max(0.0, min(0.50, float(raw_amb_vol)))
+        raw_typing = body.get("ambient_typing_on_tools")
+        if raw_typing is None:
+            ambient_typing_on_tools = True
+        elif isinstance(raw_typing, bool):
+            ambient_typing_on_tools = raw_typing
+        else:
+            raise ValueError("Invalid ambient_typing_on_tools: expected boolean.")
+        caller_name = (body.get("caller_name") or "").strip()[:120] or None
+        language = (body.get("language") or "").strip()[:32] or None
+    except ValueError as exc:
+        msg = str(exc)
+        return JSONResponse(status_code=400, content={"error": msg, "detail": msg})
+
+    if not config.ready_for_outbound:
+        msg = "Vobiz telephony is not configured for outbound calls."
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": msg,
+                "detail": msg,
+                "missing": config.missing_outbound_vars,
+                "signup_url": VOBIZ_SIGNUP_URL,
+            },
+        )
+
+    pin_err = _verify_vobiz_dial_pin(request, config)
+    if pin_err is not None:
+        return pin_err
+
+    dest_ok, dest_err = config.is_destination_allowed(normalized_to)
+    if not dest_ok:
+        return JSONResponse(status_code=403, content={"error": dest_err, "detail": dest_err})
+
+    store = get_call_store()
+    quota_ok, quota_err = store.check_and_record_dial_quota(
+        _extract_client_ip(request),
+        normalized_to,
+        max_concurrent=config.max_concurrent_calls,
+        per_ip_limit=config.rate_limit_per_ip,
+        ip_window_secs=config.rate_limit_ip_window_secs,
+        per_number_limit=config.rate_limit_per_number,
+        number_window_secs=config.rate_limit_number_window_secs,
+        ringing_ttl_secs=config.ringing_ttl_secs,
+        connected_ttl_secs=config.connected_ttl_secs,
+    )
+    if not quota_ok:
+        return JSONResponse(status_code=429, content={"error": quota_err, "detail": quota_err})
+
+    session = store.create(
+        signing_secret=config.signing_secret,
+        direction="outbound",
+        to_number=normalized_to,
+        from_number=config.from_number,
+        persona=persona,
+        engine=engine,
+        noise_lane=api_noise_lane,
+        pipeline_noise_lane=pipeline_noise_lane,
+        denoiser=denoiser,
+        model=model,
+        voice=voice,
+        tone=tone,
+        stt_model=stt_model,
+        tts_model=tts_model,
+        ambient_sound=ambient_sound,
+        ambient_volume=ambient_volume,
+        ambient_typing_on_tools=ambient_typing_on_tools,
+        caller_name=caller_name,
+        language=language,
+        status="ringing",
+    )
+
+    session_hint = encode_signed_session_hint(session, config.signing_secret)
+    signed_qs = urlencode(
+        {"session_id": session.session_id, "token": session.token, "hint": session_hint}
+    )
+    answer_url = f"{config.public_base_url}/api/telephony/vobiz/answer?{signed_qs}"
+    hangup_url = f"{config.public_base_url}/api/telephony/vobiz/hangup?{urlencode({'session_id': session.session_id, 'token': session.token})}"
+
+    client = _create_vobiz_client(config)
+    try:
+        result = await client.create_call(
+            to_number=normalized_to,
+            from_number=config.from_number,
+            answer_url=answer_url,
+            hangup_url=hangup_url,
+        )
+    except VobizAPIError as exc:
+        err_msg = str(exc)
+        store.mark_ended(session.session_id, error=err_msg, failed=True)
+        return JSONResponse(
+            status_code=502,
+            content={"error": err_msg, "detail": err_msg, "session_id": session.session_id},
+        )
+    except Exception as exc:
+        err_msg = f"Unable to reach Vobiz API: {type(exc).__name__}"
+        store.mark_ended(session.session_id, error=err_msg, failed=True)
+        return JSONResponse(
+            status_code=502,
+            content={"error": err_msg, "detail": err_msg, "session_id": session.session_id},
+        )
+
+    store.set_call_uuid(session.session_id, result.call_uuid)
+    return session.to_create_response()
+
+
+@app.get("/api/telephony/vobiz/calls/{session_id}")
+async def get_vobiz_call_state(session_id: str, request: Request):
+    """Return current call status and metadata for a Vobiz telephony session."""
+    from vobiz_telephony import VobizConfig, get_call_store
+
+    config = VobizConfig.from_env()
+    pin_err = _verify_vobiz_dial_pin(request, config)
+    if pin_err is not None:
+        return pin_err
+
+    session = get_call_store().get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Vobiz call session not found")
+    return session.to_public_dict()
+
+
+@app.delete("/api/telephony/vobiz/calls/{session_id}")
+async def hangup_vobiz_call_session(session_id: str, request: Request):
+    """Terminate an active Vobiz call (best-effort) and mark the session ended."""
+    from vobiz_telephony import VobizConfig, get_call_store
+
+    config = VobizConfig.from_env()
+    pin_err = _verify_vobiz_dial_pin(request, config)
+    if pin_err is not None:
+        return pin_err
+
+    store = get_call_store()
+    session = store.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Vobiz call session not found")
+
+    if session.status not in ("ended", "failed") and session.call_uuid and config.configured:
+        client = _create_vobiz_client(config)
+        try:
+            await client.hangup_call(session.call_uuid)
+        except Exception as exc:
+            _safe_print(f"[vobiz] Best-effort hangup error for {session_id}: {exc}")
+
+    updated = store.mark_ended(session_id)
+    return (updated or session).to_public_dict()
+
+
+@app.api_route("/api/telephony/vobiz/answer", methods=["GET", "POST"])
+async def vobiz_answer_webhook(request: Request):
+    """Return VobizXML ``<Response><Stream>...</Stream></Response>`` for outbound/inbound calls."""
+    from vobiz_telephony import (
+        VobizConfig,
+        build_vobiz_stream_xml,
+        build_vobiz_ws_url,
+        encode_signed_session_hint,
+        get_call_store,
+        normalize_telephony_noise_lane,
+        verify_constant_time,
+    )
+
+    config = VobizConfig.from_env()
+    store = get_call_store()
+    params = await _read_vobiz_webhook_params(request)
+
+    session_id = (params.get("session_id") or "").strip()
+    token = (params.get("token") or request.headers.get("x-vobiz-webhook-token") or "").strip()
+    hint = (params.get("hint") or "").strip() or None
+    call_uuid = (params.get("CallUUID") or params.get("call_uuid") or "").strip() or None
+
+    if session_id:
+        session = store.authorize_token(
+            session_id,
+            token,
+            hint=hint,
+            signing_secret=config.signing_secret,
+        )
+        if session is None:
+            raise HTTPException(status_code=403, detail="Invalid or missing telephony session token")
+        store.mark_answered(session.session_id, call_uuid=call_uuid)
+    else:
+        token_valid = bool(config.webhook_token) and verify_constant_time(
+            token, config.webhook_token
+        )
+        inbound_authorized = token_valid or (
+            config.allow_inbound and not config.is_public_base_url and _is_loopback_request(request)
+        )
+        if not inbound_authorized:
+            raise HTTPException(status_code=403, detail="Inbound telephony calls are not authorized")
+        api_lane, pipeline_lane = normalize_telephony_noise_lane(
+            config.default_noise_lane, default="split_lane"
+        )
+        session = store.create(
+            signing_secret=config.signing_secret,
+            direction="inbound",
+            to_number=(params.get("To") or config.from_number or "").strip(),
+            from_number=(params.get("From") or "").strip(),
+            persona=config.default_persona,
+            engine=config.default_engine,
+            noise_lane=api_lane,
+            pipeline_noise_lane=pipeline_lane,
+            denoiser=config.default_denoiser,
+            model=config.default_model,
+            voice=config.default_voice,
+            call_uuid=call_uuid,
+            status="answered",
+        )
+
+    base_url = _resolve_vobiz_public_base_url(request, config)
+    ws_hint = hint or encode_signed_session_hint(session, config.signing_secret)
+    ws_url = build_vobiz_ws_url(base_url, session.session_id, session.token, hint=ws_hint)
+    xml_body = build_vobiz_stream_xml(ws_url, content_type=config.audio_in_content_type)
+    return Response(content=xml_body, media_type="application/xml")
+
+
+@app.api_route("/api/telephony/vobiz/hangup", methods=["GET", "POST"])
+async def vobiz_hangup_webhook(request: Request):
+    """Handle Vobiz hangup callback and mark the matching call session ended."""
+    from vobiz_telephony import (
+        VobizConfig,
+        get_call_store,
+        sign_session_token,
+        verify_constant_time,
+    )
+
+    config = VobizConfig.from_env()
+    store = get_call_store()
+    params = await _read_vobiz_webhook_params(request)
+
+    session_id = (params.get("session_id") or "").strip()
+    token = (params.get("token") or request.headers.get("x-vobiz-webhook-token") or "").strip()
+    call_uuid = (params.get("CallUUID") or params.get("call_uuid") or "").strip() or None
+
+    if session_id:
+        existing = store.get(session_id)
+        expected_hmac = sign_session_token(session_id, config.signing_secret)
+        if existing is not None:
+            valid = (
+                verify_constant_time(token, existing.token)
+                or verify_constant_time(token, expected_hmac)
+                or verify_constant_time(token, config.webhook_token)
+            )
+            if not valid:
+                raise HTTPException(status_code=403, detail="Invalid or missing telephony token")
+            store.mark_ended(session_id)
+        else:
+            valid = verify_constant_time(token, expected_hmac) or (
+                bool(config.webhook_token) and verify_constant_time(token, config.webhook_token)
+            )
+            if not valid and (config.webhook_token or config.is_public_base_url):
+                raise HTTPException(status_code=403, detail="Invalid or missing telephony token")
+        return {"status": "ended", "session_id": session_id}
+
+    if call_uuid:
+        existing = store.find_by_call_uuid(call_uuid)
+        if existing is not None:
+            valid = (
+                verify_constant_time(token, existing.token)
+                or verify_constant_time(token, config.webhook_token)
+                or (config.allow_inbound and not config.is_public_base_url and _is_loopback_request(request))
+            )
+            if not valid:
+                raise HTTPException(status_code=403, detail="Invalid or missing telephony token")
+            store.mark_ended(existing.session_id)
+            return {"status": "ended", "session_id": existing.session_id}
+
+    return {"status": "ended", "session_id": None}
+
+
+def _resolve_vobiz_system_instruction(session) -> Optional[str]:
+    """Resolve preset prompt and optional caller context for a Vobiz session."""
+    from persona_prompt_cards import get_session_preset
+    from persona_registry import is_persona_ui_editable
+
+    prompt: Optional[str] = None
+    if session.persona and is_persona_ui_editable(session.persona):
+        try:
+            prompt = get_session_preset(
+                session.persona,
+                engine="cascade" if session.engine == "cascade" else "live",
+                tone=getattr(session, "tone", None) or "professional",
+                language=session.language or "en-IN",
+            )
+        except ValueError:
+            prompt = None
+        if session.caller_name:
+            caller_note = f"\n\nCaller name: {session.caller_name}"
+            prompt = (prompt + caller_note) if prompt else f"You are speaking on a phone call with {session.caller_name}."
+    return prompt
+
+
+@app.websocket("/ws/vobiz")
+async def vobiz_websocket_endpoint(
+    websocket: WebSocket,
+    session_id: Optional[str] = None,
+    token: Optional[str] = None,
+    hint: Optional[str] = None,
+):
+    """Bidirectional Vobiz.ai telephony media WebSocket endpoint."""
+    from vobiz_telephony import (
+        VobizConfig,
+        get_call_store,
+        wait_for_vobiz_start_event,
+    )
+
+    await websocket.accept()
+    config = VobizConfig.from_env()
+    store = get_call_store()
+
+    session = store.authorize_ws(
+        session_id,
+        token,
+        hint=hint,
+        signing_secret=config.signing_secret,
+    )
+    if session is None:
+        await websocket.close(code=1008, reason="Invalid or expired telephony session")
+        return
+
+    opened_capacity = False
+    try:
+        try:
+            session_access.open_anonymous_connection(session.session_id)
+            opened_capacity = True
+        except RuntimeError:
+            store.mark_ended(session.session_id, error="Session capacity reached", failed=True)
+            await websocket.close(code=1013, reason="Session capacity reached")
+            return
+
+        bot_type = "gemini-live" if session.engine == "live" else "tts-llm-stt"
+        # Overlap cold pipeline module resolution & prompt lookup with waiting for Vobiz's
+        # start event; once warmed, invoke load_pipeline directly with zero thread hop.
+        pipeline_is_warm = bot_type in _PIPELINE_CACHE
+        pipeline_loader_task: Optional[asyncio.Task[Any]] = (
+            None
+            if pipeline_is_warm
+            else asyncio.create_task(asyncio.to_thread(load_pipeline, bot_type))
+        )
+        system_instruction = _resolve_vobiz_system_instruction(session)
+        try:
+            try:
+                start_event = await wait_for_vobiz_start_event(
+                    websocket, timeout_secs=config.start_event_timeout_secs
+                )
+            except asyncio.TimeoutError:
+                store.mark_ended(
+                    session.session_id,
+                    error="Timed out waiting for Vobiz start event",
+                    failed=True,
+                )
+                await websocket.close(code=1008, reason="Timed out waiting for start event")
+                return
+
+            if start_event is None:
+                store.mark_ended(session.session_id)
+                return
+
+            from vobiz_telephony import VobizFrameSerializer
+
+            effective_call_id = start_event.call_id or session.call_uuid
+            vobiz_client = _create_vobiz_client(config) if config.configured else None
+            serializer = VobizFrameSerializer(
+                stream_id=start_event.stream_id,
+                call_id=effective_call_id,
+                auth_id=config.auth_id or None,
+                auth_token=config.auth_token or None,
+                params=VobizFrameSerializer.InputParams(
+                    audio_in_sample_rate=start_event.sample_rate,
+                    audio_out_sample_rate=config.audio_out_sample_rate,
+                    inbound_encoding=start_event.encoding,
+                    outbound_encoding=config.audio_out_encoding,
+                    pipeline_sample_rate=16000,
+                    auto_hang_up=True,
+                    api_base_url=config.api_base_url,
+                ),
+                client=vobiz_client,
+            )
+            store.mark_connected(
+                session.session_id,
+                stream_id=start_event.stream_id,
+                call_uuid=effective_call_id,
+            )
+
+            diagnostic_buffer.bind_session(session.session_id, bot_type)
+
+            pipeline_runner = (
+                load_pipeline(bot_type)
+                if pipeline_loader_task is None
+                else await pipeline_loader_task
+            )
+            pipeline_loader_task = None
+        finally:
+            if pipeline_loader_task is not None and not pipeline_loader_task.done():
+                pipeline_loader_task.cancel()
+                try:
+                    await pipeline_loader_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+        if session.engine == "live":
+            await pipeline_runner(
+                websocket,
+                model=session.model or config.default_model,
+                voice=session.voice or config.default_voice,
+                language=session.language,
+                system_instruction=system_instruction,
+                tts=False,
+                persona_id=session.persona,
+                avatar_enabled=False,
+                emotion_enabled=False,
+                ambient_sound=session.ambient_sound,
+                ambient_volume=session.ambient_volume,
+                ambient_typing_on_tools=session.ambient_typing_on_tools,
+                noise_lane=session.pipeline_noise_lane,
+                denoiser=session.denoiser,
+                transport_serializer=serializer,
+                telephony_mode=True,
+            )
+        else:
+            await pipeline_runner(
+                websocket,
+                stt_model=session.stt_model or "gemini-3.5-transcribe-live-aistudio",
+                tts_model=session.tts_model or "gemini-3.8-flash-tts",
+                tts_voice=session.voice or "Gemini-Clone-Female",
+                tts_pace=1.0,
+                llm_model=session.model or "gemini-3.5-flash-lite",
+                stt_language=session.language or "hi-IN",
+                system_instruction=system_instruction,
+                persona_id=session.persona,
+                emotion_enabled=False,
+                ambient_sound=session.ambient_sound,
+                ambient_volume=session.ambient_volume,
+                ambient_typing_on_tools=session.ambient_typing_on_tools,
+                noise_lane=session.pipeline_noise_lane,
+                denoiser=session.denoiser,
+                transport_serializer=serializer,
+                telephony_mode=True,
+            )
+    except Exception as exc:
+        diagnostic_buffer.append_raw_log_entry(
+            f"Vobiz telephony session failed: {type(exc).__name__}: {exc}", "ERROR"
+        )
+        _safe_print(f"[vobiz] Session {session.session_id} failed: {exc}")
+        store.mark_ended(session.session_id, error=str(exc), failed=True)
+    finally:
+        store.mark_ended(session.session_id)
+        if opened_capacity:
+            try:
+                session_access.release_local_connection(session.session_id)
+            except Exception as close_err:
+                _safe_print(f"[vobiz] Error releasing telephony capacity: {close_err}")
 
 async def diagnostic_session(request: Request, session_id: str = Query(min_length=1, max_length=128)):
     from shared_session_store import SharedStoreError

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { GlassButton, GlassCard, GlassTabs } from "@/components/liquid-glass";
 import type { VoiceStudio } from "@/hooks/use-voice-session";
 import {
   formatBackendUrlError,
@@ -24,6 +25,7 @@ import {
   CASCADE_TTS_MODEL_GROUPS,
   CHIRP_HD_VOICES,
   DEFAULT_AMBIENT_VOLUME,
+  DENOISER_OPTIONS,
   GEMINI_38_LIBRARY_VOICES,
   GEMINI_4_DAIKON_VOICES,
   GEMINI_4_VOICE_CONTEXTS,
@@ -32,6 +34,7 @@ import {
   LANGUAGE_OPTIONS,
   LIVE_MODEL_GROUPS,
   LIVE_VOICE_STYLE_PRESETS,
+  resolveNoiseLane,
   THINKING_LEVELS,
   TTS_ACCENT_OPTIONS,
   TTS_PACE_OPTIONS,
@@ -43,6 +46,7 @@ import {
   getDefaultBackendUrl,
   getGemini38TtsRateLabel,
   isAmbientMixerActive,
+  isDenoiserBackend,
   isGemini4LiveModel,
   isGeminiClonedVoice,
   isLibraryVoice,
@@ -50,15 +54,19 @@ import {
   normalizeAmbientVolume,
   parseToolsOverride,
   reconcileVoiceForLiveModel,
+  resolveEffectiveVadMode,
   resolveLiveModelForVoiceSelection,
   supportsCascadeAudioInput,
   supportsGeminiClone,
   usesExternalTts,
   type AmbientSound,
+  type DenoiserBackend,
   type LiveLibraryVoiceOption,
+  type NoiseLaneMode,
   type VadMode,
 } from "@/lib/voice-session";
 import { ChevronRightIcon, CloseIcon, ExpandIcon, MicOnIcon, StopSampleIcon } from "./console-icons";
+import { OBSIDIAN_MODAL_OPTICS } from "./glass-optics";
 
 interface SettingsDialogProps {
   readonly studio: VoiceStudio;
@@ -506,19 +514,6 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   };
 
-  const handleModeTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-    event.preventDefault();
-    if (active) {
-      setModeLockFlash("End or restart the active call to switch engine mode.");
-      return;
-    }
-    const next = settings.engine === "live" ? "cascade" : "live";
-    handleEngineSwitch(next);
-    const nextId = next === "live" ? "cfg-mode-live" : "cfg-mode-cascade";
-    document.getElementById(nextId)?.focus();
-  };
-
   const handleStartOrRestart = async () => {
     if (active) {
       await endSession();
@@ -535,7 +530,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
     ? getLiveRateCard(settings.model)
     : null;
   const castRole = getPersonaCastRole(persona);
-  const vadValue: VadMode = settings.vadMode ?? (settings.vad === false ? "gemini" : "both");
+  const noiseLaneValue: NoiseLaneMode = resolveNoiseLane(settings);
+  const vadLockedToSilero =
+    noiseLaneValue === "split" || (isLive && Boolean(settings.ignoreBackground));
+  const vadValue: VadMode = resolveEffectiveVadMode(settings);
+  const denoiserValue: DenoiserBackend = settings.denoiser ?? "auto";
 
   return (
     <div
@@ -545,8 +544,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
         if (e.target === e.currentTarget) closeModal();
       }}
     >
-      <div
-        className={`settings-dialog ${isWide ? "is-wide" : ""}`}
+      <GlassCard
+        blur={16}
+        tint={0.76}
+        optics={OBSIDIAN_MODAL_OPTICS}
+        className={`settings-dialog rounded-[22px] ${isWide ? "is-wide" : ""}`}
         id="settings-dialog"
         role="dialog"
         aria-modal="true"
@@ -558,20 +560,23 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
               Session configuration
             </h2>
             <div className="cfg-head-actions">
-              <button
-                type="button"
-                className="ghost-btn"
+              <GlassButton
+                size="sm"
+                pull={false}
+                material={isWide ? "tinted" : "clear"}
                 id="btn-settings-expand"
                 aria-pressed={isWide}
+                icon={<ExpandIcon />}
+                iconPosition="start"
+                className={isWide ? "bg-[#38bdf8]/25 text-[#7dd3fc]" : ""}
                 onClick={() => setIsWide((v) => !v)}
               >
-                <ExpandIcon />
-                <span>Wide view</span>
-              </button>
+                Wide view
+              </GlassButton>
               <button
                 ref={closeBtnRef}
                 type="button"
-                className="ghost-btn"
+                className="glass-icon-close"
                 id="btn-settings-close"
                 aria-label="Close"
                 onClick={closeModal}
@@ -581,35 +586,19 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
             </div>
           </div>
 
-          <div className="segmented-control cfg-mode-tabs" role="tablist" aria-label="Engine mode">
-            <button
-              type="button"
-              role="tab"
-              id="cfg-mode-live"
-              aria-controls="cfg-tabpanel"
-              className="seg-btn"
-              aria-selected={isLive}
-              aria-disabled={active && isCascade ? true : undefined}
-              tabIndex={isLive ? 0 : -1}
-              onClick={() => handleEngineSwitch("live")}
-              onKeyDown={handleModeTabKeyDown}
-            >
-              Gemini Live
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id="cfg-mode-cascade"
-              aria-controls="cfg-tabpanel"
-              className="seg-btn"
-              aria-selected={isCascade}
-              aria-disabled={active && isLive ? true : undefined}
-              tabIndex={isCascade ? 0 : -1}
-              onClick={() => handleEngineSwitch("cascade")}
-              onKeyDown={handleModeTabKeyDown}
-            >
-              Cascade STT · TTS
-            </button>
+          <div className="cfg-mode-tabs-wrap">
+            <GlassTabs<"live" | "cascade">
+              aria-label="Engine mode"
+              size="md"
+              value={settings.engine}
+              onValueChange={handleEngineSwitch}
+              highlightClassName="bg-[#38bdf8]/22 border border-[#38bdf8]/45"
+              className="cfg-mode-glass-tabs"
+              options={[
+                { value: "live", label: "Gemini Live" },
+                { value: "cascade", label: "Cascade STT · TTS" },
+              ]}
+            />
           </div>
         </div>
 
@@ -1780,7 +1769,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 id="cfg-vad-mode"
                 className="cfg-select"
                 value={vadValue}
-                disabled={active}
+                disabled={active || vadLockedToSilero}
                 onChange={(e) => {
                   const nextMode = e.target.value as VadMode;
                   update("vadMode", nextMode);
@@ -1793,6 +1782,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   </option>
                 ))}
               </select>
+              {vadLockedToSilero && (
+                <div className="cfg-help">
+                  Locked to local Silero VAD while Split-Lane Audio or Ignore Background Speech is active so Pipecat gates idle raw audio before the model.
+                </div>
+              )}
             </div>
 
             <div className="cfg-switch-row">
@@ -1846,6 +1840,58 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 </span>
               </button>
             </div>
+
+            <div className="cfg-field">
+              <span className="cfg-label-text" id="lbl-cfg-noise-lane">
+                Audio Noise Lane
+              </span>
+              <div id="cfg-noise-lane" className="cfg-noise-lane-tabs-wrap">
+                <GlassTabs<NoiseLaneMode>
+                  aria-label="Audio Noise Lane"
+                  size="md"
+                  value={noiseLaneValue}
+                  onValueChange={(mode) => {
+                    if (!active) update("noiseLane", mode);
+                  }}
+                  highlightClassName="bg-[#10b981]/25 border border-[#10b981]/45"
+                  className={`cfg-noise-glass-tabs${active ? " is-disabled" : ""}`}
+                  options={[
+                    { value: "split", label: "Split-Lane" },
+                    { value: "inline", label: "Single Denoised" },
+                    { value: "off", label: "Raw Mic" },
+                  ]}
+                />
+              </div>
+              <div className="cfg-help">
+                Split-Lane filters background noise for speech detection while sending untouched voice audio to the model. Single Denoised filters audio before both.
+              </div>
+            </div>
+
+            {noiseLaneValue !== "off" && (
+              <div className="cfg-field">
+                <label htmlFor="cfg-denoiser">Denoiser Backend</label>
+                <select
+                  id="cfg-denoiser"
+                  className="cfg-select"
+                  value={denoiserValue}
+                  disabled={active}
+                  onChange={(e) => {
+                    if (isDenoiserBackend(e.target.value)) {
+                      update("denoiser", e.target.value);
+                    }
+                  }}
+                >
+                  {DENOISER_OPTIONS.map(([val, lbl]) => (
+                    <option key={val} value={val}>
+                      {lbl}
+                    </option>
+                  ))}
+                </select>
+                <div className="cfg-help">
+                  Defaults to bundled CPU DPDFNet and fails open safely to raw audio under load.
+                </div>
+              </div>
+            )}
 
             {isLive && (
               <>
@@ -2050,37 +2096,42 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
             {castRole} · {formatVoiceShortLabel(settings.voice)} · {settings.language}
           </span>
           <div className="cfg-footer-btns">
-            <button
-              type="button"
-              className="ghost-btn"
+            <GlassButton
+              size="sm"
+              pull={false}
               id="btn-settings-done"
               onClick={closeModal}
             >
               Done
-            </button>
+            </GlassButton>
             {active ? (
-              <button
-                type="button"
-                className="ghost-btn"
+              <GlassButton
+                size="sm"
+                pull={false}
+                material="tinted"
+                className="bg-[#38bdf8] text-[#05121d]"
                 id="btn-settings-start"
                 onClick={() => void handleStartOrRestart()}
               >
                 Restart call with changes
-              </button>
+              </GlassButton>
             ) : (
-              <button
-                type="button"
-                className="cta cfg-cta"
+              <GlassButton
+                size="md"
+                pull={false}
+                material="tinted"
+                className="bg-[#38bdf8] text-[#05121d]"
                 id="btn-settings-start"
+                icon={<MicOnIcon size={16} />}
+                iconPosition="start"
                 onClick={() => void handleStartOrRestart()}
               >
-                <MicOnIcon />
-                <span>{isCascade ? "Start Cascade call" : "Start Gemini Live"}</span>
-              </button>
+                {isCascade ? "Start Cascade call" : "Start Gemini Live"}
+              </GlassButton>
             )}
           </div>
         </div>
-      </div>
+      </GlassCard>
     </div>
   );
 }

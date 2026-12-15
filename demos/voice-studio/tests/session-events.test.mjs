@@ -1139,6 +1139,57 @@ test('cascade turn TTFB sums stt_latency + llm_latency + tts_latency across late
   await state.endSession();
 });
 
+test('cascade turn_ttfb overrides stage sum, pre-transcript stt_latency never corrupts prior turns, and late fast-final backfills both user and active bot', async () => {
+  const h = await harness();
+  await h.render().startBackend('cascade');
+
+  // Turn 1: user bubble with no stt_latency (e.g. vad=False or >10s), followed by bot reply + turn_complete.
+  h.send({ type: 'transcription', participant: 'User', text: 'First turn without STT.' });
+  h.send({ type: 'metrics', payload: { type: 'llm_latency', response_id: 'r1', value: 0.5 } });
+  h.send({ type: 'transcription', participant: 'Assistant', response_id: 'r1', text: 'Bot reply 1.' });
+  h.send({ type: 'metrics', payload: { type: 'tts_latency', response_id: 'r1', value: 0.4 } });
+  h.send({ type: 'metrics', payload: { type: 'turn_ttfb', response_id: 'r1', value: 1.65 } });
+  h.send({ type: 'metrics', payload: { type: 'turn_complete', response_id: 'r1' } });
+
+  // Turn 2: normal pre-transcript stt_latency arrives BEFORE Turn 2 user text -> must NOT stamp Turn 1!
+  h.send({ type: 'metrics', payload: { type: 'stt_latency', value: 0.42 } });
+  let state = h.render();
+  const user1Before = state.messages.find((m) => m.role === 'user');
+  assert.equal(user1Before.metrics?.sttLatency, undefined, 'pre-transcript stt_latency must not stamp prior user bubble');
+  const bot1 = state.messages.find((m) => m.role === 'assistant');
+  assert.equal(bot1.metrics?.turnTtfb, 1.65);
+  assert.equal(state.lastTTFB, 1650);
+
+  h.send({ type: 'transcription', participant: 'User', text: 'Second turn normal.' });
+  h.send({ type: 'metrics', payload: { type: 'turn_complete', response_id: 'r2' } });
+
+  // Turn 3: fast-final user text + bot chunk 1 arrive BEFORE late stt_latency -> backfills BOTH!
+  h.send({ type: 'transcription', participant: 'User', text: 'Fast final turn.' });
+  h.send({ type: 'transcription', participant: 'Assistant', response_id: 'r3', text: 'Bot chunk 1.' });
+  h.send({ type: 'metrics', payload: { type: 'stt_latency', value: 0.18 } });
+
+  state = h.render();
+  const users = state.messages.filter((m) => m.role === 'user');
+  assert.equal(users[0].metrics?.sttLatency, undefined);
+  assert.equal(users[1].metrics?.sttLatency, 0.42);
+  assert.equal(users[2].metrics?.sttLatency, 0.18);
+  const bot3 = state.messages.find((m) => m.role === 'assistant' && m.metrics?.responseId === 'r3');
+  assert.equal(bot3.metrics?.sttLatency, 0.18);
+
+  // Turn 4: Clause 1 un-timed -> Clause 2 interim cancels backfill -> Clause 2 stt_latency lands on Clause 2!
+  h.send({ type: 'metrics', payload: { type: 'turn_complete', response_id: 'r3' } });
+  h.send({ type: 'transcription', participant: 'User', text: 'Clause one.' });
+  h.send({ type: 'interim_input_transcription', text: 'Clause two...' });
+  h.send({ type: 'metrics', payload: { type: 'stt_latency', value: 0.55 } });
+  h.send({ type: 'transcription', participant: 'User', text: 'Clause two.' });
+
+  state = h.render();
+  const allUsers = state.messages.filter((m) => m.role === 'user');
+  assert.equal(allUsers[3].metrics?.sttLatency, undefined, 'Clause 1 must not steal Clause 2 stt_latency');
+  assert.equal(allUsers[4].metrics?.sttLatency, 0.55, 'Clause 2 must receive its own stt_latency');
+  await state.endSession();
+});
+
 test('pre-call mic mute is applied immediately when startBackend creates the live session', async () => {
   const h = await harness();
   h.render().setMuted(true);

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { GlassButton } from "@/components/liquid-glass";
 import { stageLabel, formatCacheHit, type CascadeCost } from "@/lib/cascade-cost";
 import {
   computeTurnTtfbSeconds,
@@ -19,11 +20,18 @@ import {
 } from "@/lib/log-resize";
 import type { Persona } from "@/lib/personas";
 import { computeLiveCostBreakdown, getLiveRateCard, totalIn, totalOut, type TokenSplit } from "@/lib/pricing";
-import { diagnosticHeaders } from "@/lib/session-diagnostics";
+import { diagnosticHeaders, hasDiagnosticAccess } from "@/lib/session-diagnostics";
 import type { Message } from "@/lib/studio-types";
 import type { UserEmotionReading } from "@/lib/pipecat-session";
 import type { BackgroundGateStats } from "@/lib/background-gate";
-import type { SessionSettings } from "@/lib/voice-session";
+import {
+  resolveEffectiveVadMode,
+  resolveNoiseLane,
+  type NoiseLaneRmsSnapshot,
+  type NoiseLaneStatus,
+  type SessionSettings,
+} from "@/lib/voice-session";
+import NoiseLaneScope from "./studio/noise-lane-scope";
 
 interface SessionCostBoundsView {
   readonly minUSD: number | null;
@@ -96,6 +104,10 @@ export interface ObservabilityDrawerProps {
     readonly lastLatencyMs: number | null;
   };
   readonly gateStats?: BackgroundGateStats;
+  readonly noiseLaneStatus?: NoiseLaneStatus | null;
+  readonly subscribeNoiseLaneRms?: (listener: () => void) => () => void;
+  readonly getNoiseLaneRmsSnapshot?: () => NoiseLaneRmsSnapshot;
+  readonly muted?: boolean;
 }
 
 function computeClientPercentiles(values: readonly number[]): LatencyStat {
@@ -144,6 +156,11 @@ function faderStyle(ratio: number): CSSProperties {
   return { width: `${clamped}%` };
 }
 
+/** True only when the drawer is open and a minted diagnostic token exists for the session. */
+export function shouldPollSessionTelemetry(open: boolean, sessionId?: string): boolean {
+  return Boolean(open && sessionId && hasDiagnosticAccess(sessionId));
+}
+
 /** Docked right-hand Session console (and responsive mobile sheet) for live voice telemetry. */
 export default function ObservabilityDrawer({
   open,
@@ -168,6 +185,10 @@ export default function ObservabilityDrawer({
   liveEmotion = null,
   emotionStats,
   gateStats,
+  noiseLaneStatus = null,
+  subscribeNoiseLaneRms,
+  getNoiseLaneRmsSnapshot,
+  muted = false,
 }: ObservabilityDrawerProps) {
   const scope = sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : "";
   const [logs, setLogs] = useState<DiagnosticLog[]>([]);
@@ -247,9 +268,10 @@ export default function ObservabilityDrawer({
   }, []);
 
   useEffect(() => {
-    if (!open || !sessionId) {
+    if (!shouldPollSessionTelemetry(open, sessionId)) {
       setLogs([]);
       setLatencySummary(null);
+      setTelemetryError(false);
       return;
     }
 
@@ -307,7 +329,7 @@ export default function ObservabilityDrawer({
       mounted = false;
       if (timer) clearTimeout(timer);
     };
-  }, [open, backendUrl, scope, sessionId]);
+  }, [open, active, backendUrl, scope, sessionId]);
 
   useEffect(() => {
     if (logScrollRef.current) {
@@ -372,7 +394,7 @@ export default function ObservabilityDrawer({
   }, [logs, activeFilter, searchQuery]);
 
   const clearLogs = async () => {
-    if (!sessionId) return;
+    if (!sessionId || !hasDiagnosticAccess(sessionId)) return;
     setIsClearing(true);
     try {
       const base = backendUrl.replace(/\/$/, "");
@@ -478,11 +500,15 @@ export default function ObservabilityDrawer({
     }));
   }, [cascadeCost, engine, messages, sessionTokenSplit, settings]);
 
+  const effectiveVadMode = settings ? resolveEffectiveVadMode(settings) : "both";
+  const effectiveNoiseLane = settings ? resolveNoiseLane(settings) : "off";
   const vadLabel =
-    settings?.vadMode === "gemini"
+    effectiveVadMode === "gemini"
       ? "Server VAD only"
-      : settings?.vadMode === "silero"
-        ? "Silero local VAD"
+      : effectiveVadMode === "silero"
+        ? effectiveNoiseLane === "split"
+          ? "Split-Lane Silero VAD"
+          : "Silero local VAD"
         : "Silero + Server VAD";
 
   return (
@@ -505,15 +531,15 @@ export default function ObservabilityDrawer({
       >
         <div className="console-head">
           <h2 className="console-title">Observability</h2>
-          <button
-            type="button"
-            className="ghost-btn"
+          <GlassButton
+            size="sm"
+            pull={false}
             id="btn-close-console"
             aria-label="Close observability"
             onClick={onClose}
           >
             Close
-          </button>
+          </GlassButton>
         </div>
 
         <div className="console-body scroll-area" id="console-body">
@@ -547,6 +573,15 @@ export default function ObservabilityDrawer({
                   <span className="k">VAD</span>
                   <span className="v">{vadLabel}</span>
                 </div>
+                {effectiveNoiseLane !== "off" && (
+                  <div className="kv">
+                    <span className="k">Noise lane</span>
+                    <span className="v">
+                      {effectiveNoiseLane === "split" ? "Split-Lane (VAD only)" : "Inline"} ·{" "}
+                      {settings.denoiser ?? "auto"}
+                    </span>
+                  </div>
+                )}
                 <div className="kv">
                   <span className="k">Perception</span>
                   <span className="v">
@@ -781,6 +816,34 @@ export default function ObservabilityDrawer({
                   ) : (
                     <p className="cs-empty">
                       Per-utterance background &amp; side-talk decisions appear as you speak.
+                    </p>
+                  )}
+                </section>
+              )}
+
+              {(effectiveNoiseLane !== "off" || noiseLaneStatus !== null) && (
+                <section className="cs-sec" id="obs-noise-lane-sec">
+                  <h3>
+                    <span>Noise lane</span>
+                    <span className="mono-pill">
+                      {noiseLaneStatus
+                        ? `${noiseLaneStatus.noiseLane} · ${noiseLaneStatus.denoiser}`
+                        : `${effectiveNoiseLane} · ${settings?.denoiser ?? "auto"}`}
+                    </span>
+                  </h3>
+                  {open && subscribeNoiseLaneRms && getNoiseLaneRmsSnapshot ? (
+                    <NoiseLaneScope
+                      variant="drawer"
+                      noiseLane={noiseLaneStatus?.noiseLane ?? effectiveNoiseLane}
+                      active={active}
+                      muted={muted}
+                      noiseLaneStatus={noiseLaneStatus}
+                      subscribeNoiseLaneRms={subscribeNoiseLaneRms}
+                      getNoiseLaneRmsSnapshot={getNoiseLaneRmsSnapshot}
+                    />
+                  ) : (
+                    <p className="cs-empty">
+                      Live audio waveform appears here once your call starts.
                     </p>
                   )}
                 </section>

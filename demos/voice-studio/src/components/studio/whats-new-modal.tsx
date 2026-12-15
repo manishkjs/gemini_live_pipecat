@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { GlassButton, GlassCard } from "@/components/liquid-glass";
 import { CloseIcon } from "./console-icons";
+import { OBSIDIAN_MODAL_OPTICS } from "./glass-optics";
 
 export const WHATS_NEW_STORAGE_KEY = "voice_studio_whats_new_dismissed_v1";
 
@@ -157,10 +159,10 @@ export default function WhatsNewModal({ open, onClose }: WhatsNewModalProps) {
             }
           }}
         >
-          <motion.section
-            ref={dialogRef}
+          <motion.div
+            ref={dialogRef as React.RefObject<HTMLDivElement>}
             tabIndex={-1}
-            className="wn-dialog"
+            className="wn-dialog-shell"
             id="whats-new-dialog"
             role="dialog"
             aria-modal="true"
@@ -183,6 +185,12 @@ export default function WhatsNewModal({ open, onClose }: WhatsNewModalProps) {
                 : { opacity: 0, scale: 0.97, y: 8, transition: { duration: 0.15, ease: [0.22, 1, 0.36, 1] } }
             }
           >
+            <GlassCard
+              blur={16}
+              tint={0.76}
+              optics={OBSIDIAN_MODAL_OPTICS}
+              className="wn-dialog rounded-[22px]"
+            >
             <header className="wn-head">
               <div className="wn-head-copy">
                 <span className="wn-badge">What&apos;s New</span>
@@ -236,16 +244,19 @@ export default function WhatsNewModal({ open, onClose }: WhatsNewModalProps) {
               <span className="wn-foot-hint">
                 Press <kbd className="wn-kbd">Esc</kbd> to close
               </span>
-              <button
-                type="button"
-                className="wn-cta"
+              <GlassButton
+                material="tinted"
+                size="md"
+                pull={false}
+                className="bg-[#38bdf8] text-[#05121d]"
                 id="btn-continue-whats-new"
                 onClick={onClose}
               >
                 Continue to Demo
-              </button>
+              </GlassButton>
             </footer>
-          </motion.section>
+            </GlassCard>
+          </motion.div>
         </motion.div>
       )}
     </AnimatePresence>

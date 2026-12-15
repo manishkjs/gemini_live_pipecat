@@ -1,0 +1,8 @@
+Speech Enhancement Model Assets Attribution
+===========================================
+
+- dpdfnet_baseline.onnx: DPDFNet `baseline` 16 kHz causal streaming ONNX model
+  from Ceva-IP/DPDFNet (https://github.com/ceva-ip/DPDFNet,
+  https://huggingface.co/Ceva-IP/DPDFNet/blob/main/onnx/baseline.onnx).
+  SHA-256: 371d26182aff0e1e0d31354e24c81f79cd57458f5a7dd003fc10a7ebf64255e0
+  License: Apache License 2.0 (Copyright CEVA, Inc. / Daniel Rika).
