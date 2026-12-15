@@ -16,7 +16,7 @@ from uuid import uuid4
 from shared_session_store import build_default_shared_store
 
 SESSION_TTL_SECONDS = 4 * 60 * 60
-JOIN_TTL_SECONDS = 30
+JOIN_TTL_SECONDS = 120
 MAX_SESSIONS = 10
 MAX_PENDING_PER_OWNER = 2
 MAX_DIAGNOSTIC_SESSIONS = 10_000

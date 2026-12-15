@@ -71,8 +71,18 @@ def _sign_iap(signer, *, aud: str, email: str = "accounts.google.com:Alice@googl
 class TestSessionCapacityAndRamHold(unittest.TestCase):
     def test_default_max_sessions_is_ten(self):
         self.assertEqual(session_access.MAX_SESSIONS, 10)
-        self.assertEqual(session_access.JOIN_TTL_SECONDS, 30)
+        self.assertEqual(session_access.JOIN_TTL_SECONDS, 120)
         self.assertEqual(session_access.MAX_PENDING_PER_OWNER, 2)
+
+    def test_join_ttl_survives_slow_mic_prompt_and_expires_after_120s(self):
+        now = [1000.0]
+        store = session_access.SessionStore(shared_store=None, now_fn=lambda: now[0])
+        sid, _, join = store.issue("s-mic", owner="user:frank@google.com")
+        now[0] = 1090.0  # 90s elapsed while user answers browser mic prompt
+        self.assertTrue(store.consume_join(sid, join))
+        sid2, _, join2 = store.issue("s-exp", owner="user:frank@google.com")
+        now[0] = 1211.0  # 121s elapsed
+        self.assertFalse(store.consume_join(sid2, join2))
 
     def test_pending_join_per_owner_cap_prevents_starving_other_users_and_vobiz(self):
         store = session_access.SessionStore(shared_store=None)
