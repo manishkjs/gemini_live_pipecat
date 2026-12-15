@@ -1803,11 +1803,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 role="switch"
                 id="cfg-emotion-perception"
                 className="switch-btn"
-                aria-checked={settings.emotionPerception !== false}
+                aria-checked={Boolean(settings.emotionPerception)}
                 aria-labelledby="lbl-emotion-perception"
                 disabled={active}
                 onClick={() =>
-                  updateBool("emotionPerception", settings.emotionPerception === false)
+                  updateBool("emotionPerception", !Boolean(settings.emotionPerception))
                 }
               >
                 <span className="switch-track" aria-hidden="true">

@@ -120,6 +120,14 @@ def _noisy_speech_chunks(
 
 
 class SplitLaneVadTest(unittest.TestCase):
+    def setUp(self) -> None:
+        srv = sys.modules.get("server")
+        if srv is not None and hasattr(srv, "_CONNECT_LIMITER"):
+            srv._CONNECT_LIMITER.clear()
+        sa = sys.modules.get("session_access")
+        if sa is not None and hasattr(sa, "_sessions"):
+            sa._sessions.clear()
+
     def test_control_lane_preroll_formula(self) -> None:
         self.assertEqual(0.5, control_lane_preroll_secs(0.2, 0.0))
         self.assertEqual(0.52, control_lane_preroll_secs(0.2, 20.0))
@@ -519,10 +527,14 @@ class SplitLaneVadTest(unittest.TestCase):
         self.assertIn("denoiser=dpdfnet", ws_url)
 
         # Empty/blank noise_lane is consistently normalized as omitted in both query and JSON body.
+        import session_access as _sa
+        _sa.discard(resp_ok.json()["session_id"])
         resp_empty_q = client.post("/connect?bot_type=gemini-live&noise_lane=%20%20", json={})
         self.assertEqual(200, resp_empty_q.status_code)
+        _sa.discard(resp_empty_q.json()["session_id"])
         resp_empty_b = client.post("/connect?bot_type=gemini-live", json={"noise_lane": ""})
         self.assertEqual(200, resp_empty_b.status_code)
+        _sa.discard(resp_empty_b.json()["session_id"])
 
         resp_bad_lane = client.post(
             "/connect?bot_type=gemini-live&noise_lane=bogus",

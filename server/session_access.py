@@ -16,9 +16,14 @@ from uuid import uuid4
 from shared_session_store import build_default_shared_store
 
 SESSION_TTL_SECONDS = 4 * 60 * 60
-JOIN_TTL_SECONDS = 300
-MAX_SESSIONS = 1000
+JOIN_TTL_SECONDS = 30
+MAX_SESSIONS = 10
+MAX_PENDING_PER_OWNER = 2
 MAX_DIAGNOSTIC_SESSIONS = 10_000
+
+
+class PendingJoinLimitError(RuntimeError):
+    """Raised when a single caller already holds the max pending unaccepted joins."""
 
 
 class SessionStore:
@@ -77,11 +82,16 @@ class SessionStore:
         custom_voice_audio: Optional[str] = None,
         max_active: Optional[int] = None,
         max_diagnostic: Optional[int] = None,
+        max_pending_per_owner: Optional[int] = None,
+        owner: Optional[str] = None,
         join_ttl: Optional[float] = None,
         session_ttl: Optional[float] = None,
     ):
         eff_max_active = MAX_SESSIONS if max_active is None else max_active
         eff_max_diag = MAX_DIAGNOSTIC_SESSIONS if max_diagnostic is None else max_diagnostic
+        eff_max_pending = (
+            MAX_PENDING_PER_OWNER if max_pending_per_owner is None else max_pending_per_owner
+        )
         eff_join_ttl = JOIN_TTL_SECONDS if join_ttl is None else join_ttl
         eff_sess_ttl = SESSION_TTL_SECONDS if session_ttl is None else session_ttl
 
@@ -114,6 +124,19 @@ class SessionStore:
             )
             if active_count >= eff_max_active:
                 raise RuntimeError("Session capacity reached")
+            if owner and eff_max_pending > 0:
+                owner_pending = sum(
+                    1
+                    for v in self._sessions.values()
+                    if not v.get("active")
+                    and v.get("join")
+                    and v["join_expires"] > now
+                    and v.get("owner") == owner
+                )
+                if owner_pending >= eff_max_pending:
+                    raise PendingJoinLimitError(
+                        "Too many pending session joins for this user. Wait for an existing session to connect or expire."
+                    )
 
             # Reserve local slot before performing any shared-store I/O outside self._lock.
             self._sessions[session_id] = {
@@ -122,6 +145,7 @@ class SessionStore:
                 "join_expires": now + eff_join_ttl,
                 "expires": now + eff_sess_ttl,
                 "active": False,
+                "owner": owner,
                 "instructions": instructions,
                 "tools": tools,
                 "avatar_custom_image": avatar_custom_image,
@@ -151,6 +175,13 @@ class SessionStore:
                 with self._lock:
                     self._sessions.pop(session_id, None)
                 raise ValueError("Session already exists; create a fresh session_id")
+            # Payloads now live in the shared store (take_handoff reads from shared);
+            # drop bulky fields from local RAM so unaccepted /connect calls cannot OOM.
+            with self._lock:
+                rec = self._sessions.get(session_id)
+                if rec is not None:
+                    for field in ("instructions", "tools", "avatar_custom_image", "custom_voice_audio"):
+                        rec.pop(field, None)
 
         return session_id, token, join
 
@@ -445,6 +476,7 @@ def issue(
     tools=None,
     avatar_custom_image=None,
     custom_voice_audio=None,
+    owner=None,
 ):
     return _default_store.issue(
         session_id,
@@ -453,8 +485,10 @@ def issue(
         tools=tools,
         avatar_custom_image=avatar_custom_image,
         custom_voice_audio=custom_voice_audio,
+        owner=owner,
         max_active=MAX_SESSIONS,
         max_diagnostic=MAX_DIAGNOSTIC_SESSIONS,
+        max_pending_per_owner=MAX_PENDING_PER_OWNER,
         join_ttl=JOIN_TTL_SECONDS,
         session_ttl=SESSION_TTL_SECONDS,
     )

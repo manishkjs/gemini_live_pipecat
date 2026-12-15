@@ -75,7 +75,7 @@ const TRANSPORT = {
   avatarCustomImage:        { live: 'body:avatar_custom_image',   cascade: null,                          probe: 'data:image/png;base64,iVBORw0KGgo=', requires: { avatarEnabled: true, avatarName: 'custom' } },
 
   // Pipecat 1.16 Google Decisions (`gemini-decision-1`) caller vocal emotion perception (default ON)
-  emotionPerception:        { live: 'query:emotion_enabled',      cascade: 'query:emotion_enabled',       probe: false },
+  emotionPerception:        { live: 'query:emotion_enabled',      cascade: 'query:emotion_enabled',       probe: true },
 
   // Pipecat 1.16 Google Decisions (`gemini-decision-1`) background speech & side-talk gate (default OFF)
   ignoreBackground:         { live: 'query:ignore_background',    cascade: 'query:ignore_background',     probe: true },

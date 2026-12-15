@@ -336,8 +336,26 @@ class CascadeCostLedger:
             if stage == "llm":
                 stage_entry.update(_llm_stage_usage_summary(records))
             stages.append(stage_entry)
-        return {"type": "cascade_cost", "session_id": self.session_id, "revision": self.revision,
-                "currency": "USD", "basis": "public-list-price", "reviewed_at": REVIEWED_AT,
-                "known_usd": str(sum((Decimal(s["known_usd"]) for s in stages), Decimal(0))),
-                "complete": all(s["complete"] for s in stages), "stages": stages}
+        snapshot = {"type": "cascade_cost", "session_id": self.session_id, "revision": self.revision,
+                    "currency": "USD", "basis": "public-list-price", "reviewed_at": REVIEWED_AT,
+                    "known_usd": str(sum((Decimal(s["known_usd"]) for s in stages), Decimal(0))),
+                    "complete": all(s["complete"] for s in stages), "stages": stages}
+        emotion_records = [r for r in self.records.values() if r.get("stage") == "emotion"]
+        if emotion_records:
+            prompt_tok = sum(int((r.get("usage") or {}).get("prompt_token_count") or 0) for r in emotion_records)
+            output_tok = sum(int((r.get("usage") or {}).get("response_token_count") or 0) for r in emotion_records)
+            audio_secs = round(sum(float((r.get("usage") or {}).get("audio_seconds") or 0.0) for r in emotion_records), 3)
+            issues = sorted({r.get("issue") or "No verified rate for this model/provider" for r in emotion_records})
+            snapshot["auxiliary_stages"] = [{
+                "stage": "emotion",
+                "model": emotion_records[-1].get("model") or "gemini-decision-1",
+                "requests": len(emotion_records),
+                "prompt_tokens": prompt_tok,
+                "output_tokens": output_tok,
+                "audio_seconds": audio_secs,
+                "known_usd": "0",
+                "complete": False,
+                "issues": issues,
+            }]
+        return snapshot
 

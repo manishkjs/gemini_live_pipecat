@@ -283,7 +283,7 @@ export default function CallDock({
             subscribeAudioLevel={subscribeAudioLevel}
             getAudioLevel={getAudioLevel}
             liveEmotion={dockEmotion}
-            emotionEnabled={settings.emotionPerception !== false}
+            emotionEnabled={Boolean(settings.emotionPerception)}
           />
         )}
 

@@ -63,24 +63,20 @@ class TestFirestorePayload(unittest.TestCase):
         captured = {}
 
         class _Resp:
-            def __enter__(self):
-                return self
+            status_code = 200
 
-            def __exit__(self, *a):
-                return False
+        class _FakeClient:
+            def post(self, url, *, content=b"", headers=None, timeout=0):
+                captured["url"] = url
+                captured["body"] = json.loads(content.decode("utf-8"))
+                return _Resp()
 
-        def fake_urlopen(req, timeout=0):
-            captured["url"] = req.full_url
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return _Resp()
-
-        import urllib.request
         from datetime import datetime, timezone
 
-        orig_open = urllib.request.urlopen
+        orig_get_client = demo_users.iap_auth.get_shared_http_client
         orig_db = demo_users.visit_counter._firestore_db_path
         orig_tok = demo_users.visit_counter._get_firestore_token
-        urllib.request.urlopen = fake_urlopen
+        demo_users.iap_auth.get_shared_http_client = lambda: _FakeClient()
         demo_users.visit_counter._firestore_db_path = lambda: "projects/p/databases/v2v-demo-visits"
         demo_users.visit_counter._get_firestore_token = lambda: "tok"
         try:
@@ -88,7 +84,7 @@ class TestFirestorePayload(unittest.TestCase):
             ok = demo_users._firestore_record(
                 "a@google.com", "session", now, {"personas": "debt-collector", "engines": "cascade", "models": ""})
         finally:
-            urllib.request.urlopen = orig_open
+            demo_users.iap_auth.get_shared_http_client = orig_get_client
             demo_users.visit_counter._firestore_db_path = orig_db
             demo_users.visit_counter._get_firestore_token = orig_tok
         self.assertTrue(ok)

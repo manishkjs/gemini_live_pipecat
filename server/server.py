@@ -5,24 +5,28 @@ warnings.filterwarnings("ignore", message=".*vertexai.preview.rag.*")
 import importlib
 import math
 import os
+import re
 import threading
 import time
 import argparse
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, Query, HTTPException, Depends
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 # Load environment variables
 load_dotenv(override=True)
 import diagnostic_buffer
+import iap_auth
 import voice_profiles
 import session_access
 
@@ -127,6 +131,11 @@ def warm_media_pipelines():
     except Exception:
         pass
 
+    try:
+        iap_auth.warm_iap_certs()
+    except Exception as exc:
+        _safe_print(f"Warmup IAP certs skipped: {exc!r}")
+
 
 async def _warm_in_background():
     started = time.monotonic()
@@ -149,6 +158,10 @@ from system_prompt import SYSTEM_PROMPT, tts_prompt
 async def lifespan(app: FastAPI):
     """Handles FastAPI startup and shutdown."""
     global _LIFESPAN_ACTIVE
+    if iap_auth.is_iap_required() and not iap_auth.is_iap_enforced():
+        raise RuntimeError(
+            "IAP_AUDIENCE must be set on Cloud Run unless ALLOW_UNAUTHENTICATED_CLOUD_RUN=1"
+        )
     _LIFESPAN_ACTIVE = True
     warmup = asyncio.create_task(_warm_in_background())
     try:
@@ -167,18 +180,269 @@ async def lifespan(app: FastAPI):
             await close_shared_vobiz_http_client()
         except Exception:
             pass
+        iap_auth.close_shared_http_client()
+        _shutdown_activity_executor()
+
+
+_LOCAL_ORIGIN_REGEX = re.compile(
+    r"^https?://(?:localhost|127\.0\.0\.1|testserver)(?::\d+)?$"
+)
+_LOCAL_HOST_REGEX = re.compile(
+    r"^(?:localhost|127\.0\.0\.1|\[::1\]|testserver)(?::\d+)?$",
+    re.IGNORECASE,
+)
+_BCP47_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$")
+_IAP_EXEMPT_PATHS = frozenset({
+    "/healthz",
+    "/api/telephony/vobiz/answer",
+    "/api/telephony/vobiz/hangup",
+})
+
+
+class _SlidingWindowLimiter:
+    """Thread-safe, memory-bounded per-key sliding-window rate limiter."""
+
+    def __init__(self, *, max_keys: int = 4096) -> None:
+        self._lock = threading.Lock()
+        self._hits: Dict[str, list[float]] = {}
+        self._max_keys = max_keys
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+    def allow(self, key: str, *, limit: int, window_secs: float = 60.0) -> bool:
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        with self._lock:
+            if len(self._hits) >= self._max_keys:
+                for k in list(self._hits):
+                    kept = [t for t in self._hits[k] if (now - t) < window_secs]
+                    if kept:
+                        self._hits[k] = kept
+                    else:
+                        self._hits.pop(k, None)
+                if len(self._hits) >= self._max_keys:
+                    oldest = sorted(
+                        self._hits.items(),
+                        key=lambda item: item[1][-1] if item[1] else 0.0,
+                    )
+                    for k, _ in oldest[: len(self._hits) - self._max_keys + 1]:
+                        self._hits.pop(k, None)
+            recent = [t for t in self._hits.get(key, ()) if (now - t) < window_secs]
+            if len(recent) >= limit:
+                self._hits[key] = recent
+                return False
+            recent.append(now)
+            self._hits[key] = recent
+            return True
+
+
+_CONNECT_LIMITER = _SlidingWindowLimiter()
+_VOICES_LIMITER = _SlidingWindowLimiter()
+_ACTIVITY_LOCK = threading.Lock()
+_ACTIVITY_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_ACTIVITY_SLOTS = threading.BoundedSemaphore(32)
+
+
+def _get_activity_executor() -> ThreadPoolExecutor:
+    global _ACTIVITY_EXECUTOR
+    with _ACTIVITY_LOCK:
+        if _ACTIVITY_EXECUTOR is None:
+            _ACTIVITY_EXECUTOR = ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="demo-users"
+            )
+        return _ACTIVITY_EXECUTOR
+
+
+def _shutdown_activity_executor() -> None:
+    global _ACTIVITY_EXECUTOR
+    with _ACTIVITY_LOCK:
+        executor = _ACTIVITY_EXECUTOR
+        _ACTIVITY_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _canonical_app_url() -> str:
+    return (os.getenv("CANONICAL_APP_URL") or "").strip().rstrip("/")
+
+
+def _origin_from_url(raw_url: str) -> Optional[str]:
+    parsed = urlsplit((raw_url or "").strip())
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return None
+
+
+def _resolve_allowed_origins() -> list[str]:
+    origins: list[str] = []
+    seen: set[str] = set()
+    for raw in (os.getenv("ALLOWED_ORIGINS") or "").split(","):
+        origin = _origin_from_url(raw)
+        if origin and origin not in seen:
+            seen.add(origin)
+            origins.append(origin)
+    for env_name in ("CANONICAL_APP_URL", "VOBIZ_PUBLIC_BASE_URL"):
+        origin = _origin_from_url(os.getenv(env_name) or "")
+        if origin and origin not in seen:
+            seen.add(origin)
+            origins.append(origin)
+    return origins
+
+
+def _resolve_allowed_hosts() -> set[str]:
+    hosts: set[str] = set()
+    for raw in (os.getenv("ALLOWED_HOSTS") or "").split(","):
+        cleaned = raw.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    for env_name in ("CANONICAL_APP_URL", "VOBIZ_PUBLIC_BASE_URL"):
+        parsed = urlsplit((os.getenv(env_name) or "").strip())
+        if parsed.netloc:
+            hosts.add(parsed.netloc.lower())
+    return hosts
+
+
+def _is_host_allowed(host: str) -> bool:
+    candidate = (host or "").strip().lower()
+    if not candidate or any(ch in candidate for ch in ("/", "\\", "@", " ")):
+        return False
+    allowed = _resolve_allowed_hosts()
+    if candidate in allowed:
+        return True
+    if not os.getenv("K_SERVICE") and _LOCAL_HOST_REGEX.match(candidate):
+        return True
+    return False
+
+
+def _extra_origin_regex() -> Optional[re.Pattern[str]]:
+    raw = (os.getenv("ALLOWED_ORIGIN_REGEX") or "").strip()
+    if not raw:
+        return None
+    try:
+        return re.compile(raw)
+    except re.error:
+        return None
+
+
+def _is_origin_allowed(origin: str, request_host: str = "") -> bool:
+    cleaned = (origin or "").strip().lower().rstrip("/")
+    if not cleaned:
+        return False
+    if cleaned in set(_resolve_allowed_origins()):
+        return True
+    if not os.getenv("K_SERVICE") and _LOCAL_ORIGIN_REGEX.match(cleaned):
+        return True
+    extra_re = _extra_origin_regex()
+    if extra_re is not None and extra_re.match(cleaned):
+        return True
+    if request_host and _is_host_allowed(request_host):
+        parsed = urlsplit(cleaned)
+        if parsed.scheme in ("http", "https") and parsed.netloc.lower() == request_host.lower():
+            return True
+    return False
+
+
+def _resolve_request_scheme_and_host(request: Request) -> tuple[str, str]:
+    raw_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",", 1)[0].strip().lower()
+    scheme = "https" if (os.getenv("K_SERVICE") or raw_proto == "https") else "http"
+    forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+    if forwarded_host:
+        if not _is_host_allowed(forwarded_host):
+            raise HTTPException(status_code=400, detail="Untrusted host header")
+        return scheme, forwarded_host
+    direct_host = (request.headers.get("host") or request.url.netloc or "").strip()
+    if _is_host_allowed(direct_host):
+        return scheme, direct_host
+    canonical = _canonical_app_url()
+    if canonical:
+        parsed = urlsplit(canonical)
+        if parsed.netloc:
+            return parsed.scheme.lower(), parsed.netloc
+    if os.getenv("K_SERVICE"):
+        raise HTTPException(status_code=400, detail="Untrusted host header")
+    return scheme, direct_host
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int((os.getenv(name) or "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _rate_limit_key(request: Request) -> str:
+    iap_email = getattr(request.state, "iap_email", None)
+    if iap_email:
+        return f"user:{iap_email}"
+    return f"ip:{_extract_client_ip(request)}"
+
+
+_ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "").strip().lower() in ("1", "true", "yes")
+_CORS_ALLOW_ORIGINS = _resolve_allowed_origins()
+_CORS_EXTRA_REGEX = (os.getenv("ALLOWED_ORIGIN_REGEX") or "").strip() or None
+if _CORS_EXTRA_REGEX and not os.getenv("K_SERVICE"):
+    _CORS_ALLOW_ORIGIN_REGEX = f"(?:{_LOCAL_ORIGIN_REGEX.pattern})|(?:{_CORS_EXTRA_REGEX})"
+elif _CORS_EXTRA_REGEX:
+    _CORS_ALLOW_ORIGIN_REGEX = _CORS_EXTRA_REGEX
+else:
+    _CORS_ALLOW_ORIGIN_REGEX = None if os.getenv("K_SERVICE") else _LOCAL_ORIGIN_REGEX.pattern
 
 # Initialize FastAPI app with lifespan manager
-app = FastAPI(lifespan=lifespan)
-
-# Configure CORS to allow requests from any origin
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if _ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if _ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if _ENABLE_API_DOCS else None,
 )
+
+
+@app.middleware("http")
+async def enforce_iap_middleware(request: Request, call_next):
+    """Require a verified Cloud IAP JWT when configured or running on Cloud Run."""
+    if not iap_auth.is_iap_required():
+        return await call_next(request)
+    path = request.url.path
+    if path in _IAP_EXEMPT_PATHS:
+        return await call_next(request)
+    if not iap_auth.is_iap_enforced():
+        return JSONResponse(status_code=503, content={"detail": "IAP_AUDIENCE not configured"})
+    email = await asyncio.to_thread(iap_auth.verify_iap_request, request.headers)
+    if not email:
+        is_api_or_asset = (
+            path == "/connect"
+            or path.startswith("/connect/")
+            or path.startswith("/api/")
+            or path.startswith("/persona-prompt/")
+            or path.startswith("/assets/")
+            or path.startswith("/personas/")
+        )
+        canonical = _canonical_app_url()
+        req_host = (
+            request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+        ).split(",", 1)[0].strip().lower()
+        canonical_host = urlsplit(canonical).netloc.lower() if canonical else ""
+        if (
+            not is_api_or_asset
+            and canonical
+            and canonical_host
+            and req_host != canonical_host
+            and request.method in ("GET", "HEAD")
+        ):
+            safe_path = "/" + path.lstrip("/")
+            query = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(url=f"{canonical}{safe_path}{query}", status_code=302)
+        if not iap_auth.has_cached_certs() and request.headers.get(iap_auth.IAP_JWT_HEADER):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Authentication service temporarily unavailable"},
+            )
+        return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+    request.state.iap_email = email
+    return await call_next(request)
+
 
 @app.middleware("http")
 async def check_sni_mismatch_middleware(request: Request, call_next):
@@ -195,6 +459,31 @@ async def check_sni_mismatch_middleware(request: Request, call_next):
         if sni and host and sni != host:
             return Response(status_code=421, content="Misdirected Request")
     return await call_next(request)
+
+
+# Register CORSMiddleware LAST so it runs outermost (Starlette wraps middleware LIFO):
+# allowlisted OPTIONS preflights succeed and 401/421/503 responses carry CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ALLOW_ORIGINS,
+    allow_origin_regex=_CORS_ALLOW_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Session-Token",
+        "X-Vobiz-Pin",
+        "X-Telephony-Pin",
+        "X-Vobiz-Webhook-Token",
+    ],
+)
+
+
+@app.get("/healthz")
+async def healthz() -> Dict[str, str]:
+    """Lightweight unauthenticated liveness endpoint (zero upstream calls)."""
+    return {"status": "ok"}
 
 @app.websocket("/ws")
 async def websocket_endpoint(
@@ -237,7 +526,7 @@ async def websocket_endpoint(
     persona_id: Optional[str] = None,
     avatar_enabled: bool = False,
     avatar_name: str = "auto",
-    emotion_enabled: bool = True,
+    emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
@@ -247,6 +536,33 @@ async def websocket_endpoint(
     noise_lane: str = "off",
     denoiser: str = "auto",
 ):
+    origin = (websocket.headers.get("origin") or "").strip()
+    ws_host = (
+        websocket.headers.get("x-forwarded-host")
+        or websocket.headers.get("host")
+        or ""
+    ).split(",", 1)[0].strip()
+    if origin and not _is_origin_allowed(origin, ws_host):
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return
+
+    if iap_auth.is_iap_required():
+        if not iap_auth.is_iap_enforced():
+            await websocket.close(code=1011, reason="IAP_AUDIENCE not configured")
+            return
+        iap_email = await asyncio.to_thread(iap_auth.verify_iap_request, websocket.headers)
+        if not iap_email:
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+
+    if bot_type not in diagnostic_buffer.BOT_TYPES:
+        await websocket.close(code=1008, reason="Unknown bot_type")
+        return
+
+    if not connection_id or not session_id:
+        await websocket.close(code=1008, reason="Connection token required")
+        return
+
     await websocket.accept()
     _safe_print("WebSocket connection accepted")
     from shared_session_store import SharedStoreError
@@ -255,10 +571,6 @@ async def websocket_endpoint(
         system_instruction = system_instruction.strip() or None
     if tools is not None and not tools.strip():
         tools = None
-
-    if bot_type not in diagnostic_buffer.BOT_TYPES:
-        await websocket.close(code=1008, reason="Unknown bot_type")
-        return
 
     opened_session = False
     try:
@@ -288,26 +600,8 @@ async def websocket_endpoint(
                 await websocket.close(code=1011, reason="Session store temporarily unavailable")
                 return
         else:
-            # Raw websocket clients get an isolated anonymous scope counted against MAX_SESSIONS
-            # without issuing shared-store RPCs or impersonating a /connect session.
-            session_id = str(uuid4())
-            try:
-                session_access.open_anonymous_connection(session_id)
-                opened_session = True
-            except RuntimeError:
-                await websocket.close(code=1013, reason="Session capacity reached")
-                return
-            handoff = {
-                "instructions": None,
-                "tools": None,
-                "avatar_custom_image": None,
-                "custom_voice_audio": None,
-            }
-            custom_voice_key = (
-                await asyncio.to_thread(voice_profiles.consume, voice_profile_id)
-                if voice_profile_id
-                else None
-            )
+            await websocket.close(code=1008, reason="Connection token required")
+            return
 
         diagnostic_buffer.bind_session(session_id, bot_type)
         stored_instruction = handoff["instructions"]
@@ -510,17 +804,26 @@ async def persona_prompt(
 
 
 def _record_googler_activity(request: Request, kind: str, **extras) -> None:
-    """Best-effort daily usage record keyed on the Cloud IAP email header."""
+    """Best-effort daily usage record keyed on the verified Cloud IAP identity."""
     import demo_users
-    email = demo_users.googler_email(request.headers)
+    email = getattr(request.state, "iap_email", None)
+    if not email:
+        email = demo_users.googler_email(request.headers)
     if not email:
         return
-    threading.Thread(
-        target=demo_users.record_activity,
-        args=(email, kind),
-        kwargs=extras,
-        daemon=True,
-    ).start()
+    if not _ACTIVITY_SLOTS.acquire(blocking=False):
+        return
+
+    def _run() -> None:
+        try:
+            demo_users.record_activity(email, kind, **extras)
+        finally:
+            _ACTIVITY_SLOTS.release()
+
+    try:
+        _get_activity_executor().submit(_run)
+    except RuntimeError:
+        _ACTIVITY_SLOTS.release()
 
 
 MAX_CONNECT_BODY_BYTES = 12 * 1024 * 1024
@@ -533,6 +836,9 @@ MAX_WS_URL_TOOLS_CHARS = 2048
 async def bot_connect(request: Request) -> Dict[Any, Any]:
     import json
     from urllib.parse import parse_qs, urlencode
+    connect_limit = _int_env("CONNECT_RATE_LIMIT_PER_MIN", 30)
+    if not _CONNECT_LIMITER.allow(_rate_limit_key(request), limit=connect_limit, window_secs=60.0):
+        raise HTTPException(status_code=429, detail="Too many session requests. Try again shortly.")
     # Get the original query string from the incoming request (e.g., "model=...&voice=...")
     query_params_raw = request.url.query
     params_dict: Dict[str, str] = {
@@ -754,12 +1060,12 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid session configuration: {exc}")
 
-    # Dynamically determine WebSocket scheme (ws vs wss) and host
-    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+    # Dynamically determine WebSocket scheme (ws vs wss) and validated host
+    scheme, host = _resolve_request_scheme_and_host(request)
     ws_scheme = "wss" if scheme == "https" else "ws"
-    host = request.headers.get("x-forwarded-host", request.url.netloc)
 
     try:
+        owner_key = _rate_limit_key(request)
         session_id, viewer_token, connection_id = await asyncio.to_thread(
             lambda: session_access.issue(
                 params_dict.get("session_id"),
@@ -768,10 +1074,13 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
                 tools=serialized_tools,
                 avatar_custom_image=avatar_custom_image,
                 custom_voice_audio=custom_voice_audio,
+                owner=owner_key,
             )
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except session_access.PendingJoinLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
@@ -816,19 +1125,34 @@ async def get_system_prompt():
     return {"system_prompt": SYSTEM_PROMPT}
 
 
-_LIVE_VOICES_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_LIVE_VOICES_LOCK = threading.Lock()
+_LIVE_VOICES_CACHE: "OrderedDict[str, tuple[float, list[dict], bool]]" = OrderedDict()
 _LIVE_VOICES_CACHE_TTL_SECONDS = 900.0
+_LIVE_VOICES_ERROR_TTL_SECONDS = 60.0
+_LIVE_VOICES_CACHE_MAX_ENTRIES = 128
+
+
+def _put_live_voices_cache(lang: str, now: float, items: list[dict], is_error: bool) -> None:
+    with _LIVE_VOICES_LOCK:
+        _LIVE_VOICES_CACHE[lang] = (now, items, is_error)
+        _LIVE_VOICES_CACHE.move_to_end(lang)
+        while len(_LIVE_VOICES_CACHE) > _LIVE_VOICES_CACHE_MAX_ENTRIES:
+            _LIVE_VOICES_CACHE.popitem(last=False)
 
 
 def _fetch_ai_studio_library_voices(language_code: str) -> tuple[list[dict], str]:
-    """Fetch regional Extended Voice Library entries from AI Studio Voices API with TTL cache."""
-    import time
-
+    """Fetch regional Extended Voice Library entries from AI Studio Voices API with bounded TTL cache."""
     lang = (language_code or "en-IN").strip() or "en-IN"
     now = time.monotonic()
-    cached = _LIVE_VOICES_CACHE.get(lang)
-    if cached and (now - cached[0]) < _LIVE_VOICES_CACHE_TTL_SECONDS:
-        return cached[1], "cache"
+    with _LIVE_VOICES_LOCK:
+        cached = _LIVE_VOICES_CACHE.get(lang)
+        if cached is not None:
+            cached_at, cached_items, is_error = cached
+            ttl = _LIVE_VOICES_ERROR_TTL_SECONDS if is_error else _LIVE_VOICES_CACHE_TTL_SECONDS
+            if (now - cached_at) < ttl:
+                _LIVE_VOICES_CACHE.move_to_end(lang)
+                return list(cached_items), ("error_cache" if is_error else "cache")
+            _LIVE_VOICES_CACHE.pop(lang, None)
 
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -849,6 +1173,7 @@ def _fetch_ai_studio_library_voices(language_code: str) -> tuple[list[dict], str
     if not api_key:
         return [], "unavailable"
 
+    client = None
     try:
         from google import genai
         client = genai.Client(api_key=api_key, vertexai=False, http_options={"api_version": "v1beta"})
@@ -875,18 +1200,34 @@ def _fetch_ai_studio_library_voices(language_code: str) -> tuple[list[dict], str
                 "description": getattr(v, "description", None) or "",
             })
         items.sort(key=lambda item: (item["context"], item["name"], item["id"]))
-        _LIVE_VOICES_CACHE[lang] = (now, items)
+        _put_live_voices_cache(lang, now, items, is_error=False)
         return items, "api"
     except Exception as exc:
         _safe_print(f"Unable to fetch AI Studio Voice Library for {lang}: {type(exc).__name__}: {exc}")
+        _put_live_voices_cache(lang, now, [], is_error=True)
         return [], "error"
+    finally:
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 @app.get("/api/live-voices")
-async def get_live_voices(language_code: str = Query(default="en-IN", min_length=2, max_length=24)):
+async def get_live_voices(
+    request: Request,
+    language_code: str = Query(default="en-IN", min_length=2, max_length=24),
+):
     """Return regional Extended Voice Library entries usable with AI Studio Gemini 4 Live."""
-    voices, source = await asyncio.to_thread(_fetch_ai_studio_library_voices, language_code)
-    return {"language_code": language_code, "voices": voices, "source": source}
+    voices_limit = _int_env("LIVE_VOICES_RATE_LIMIT_PER_MIN", 30)
+    if not _VOICES_LIMITER.allow(_rate_limit_key(request), limit=voices_limit, window_secs=60.0):
+        raise HTTPException(status_code=429, detail="Too many voice-library requests. Try again shortly.")
+    cleaned_lang = language_code.strip()
+    if not _BCP47_LANGUAGE_RE.match(cleaned_lang):
+        raise HTTPException(status_code=400, detail="Invalid BCP-47 language_code")
+    voices, source = await asyncio.to_thread(_fetch_ai_studio_library_voices, cleaned_lang)
+    return {"language_code": cleaned_lang, "voices": voices, "source": source}
 
 
 @app.get("/api/audio/denoisers")
@@ -971,8 +1312,7 @@ def _is_loopback_request(request: Request) -> bool:
 def _resolve_vobiz_public_base_url(request: Request, config) -> str:
     if config.public_base_url:
         return config.public_base_url
-    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
-    host = request.headers.get("x-forwarded-host", request.url.netloc)
+    scheme, host = _resolve_request_scheme_and_host(request)
     return f"{scheme}://{host}".rstrip("/")
 
 
@@ -991,10 +1331,15 @@ async def get_vobiz_status():
 
 
 def _extract_client_ip(request: Request) -> str:
-    """Return the trusted client IP (rightmost X-Forwarded-For hop appended by Cloud Run)."""
+    """Return the trusted client IP (stripping configured trailing load-balancer proxy IPs)."""
     forwarded = (request.headers.get("x-forwarded-for") or "").strip()
     if forwarded:
         hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+        lb_proxies = {
+            ip.strip() for ip in (os.getenv("LB_PROXY_IPS") or "").split(",") if ip.strip()
+        }
+        while len(hops) > 1 and hops[-1] in lb_proxies:
+            hops.pop()
         if hops:
             return hops[-1]
     if request.client and request.client.host:
@@ -1646,7 +1991,7 @@ possible_dist_dirs = [
     os.path.abspath("/app/client/dist"),
 ]
 
-client_dist_dir = next((d for d in possible_dist_dirs if os.path.exists(d)), None)
+client_dist_dir = next((d for d in possible_dist_dirs if os.path.isdir(os.path.join(d, "assets"))), None)
 
 if client_dist_dir:
     app.mount("/assets", StaticFiles(directory=os.path.join(client_dist_dir, "assets")), name="assets")
@@ -1672,6 +2017,8 @@ if client_dist_dir:
 
     @app.get("/{catch_all:path}")
     async def read_index(catch_all: str):
+        if not _ENABLE_API_DOCS and catch_all.rstrip("/") in ("docs", "redoc", "openapi.json"):
+            return Response(status_code=404)
         headers = {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}
         return FileResponse(os.path.join(client_dist_dir, "index.html"), headers=headers)
 

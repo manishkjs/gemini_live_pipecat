@@ -6,6 +6,7 @@ import time
 import array
 import asyncio
 import inspect
+import math
 import sys
 from collections import deque
 from typing import Any, Optional, List
@@ -41,8 +42,8 @@ from pipecat.services.google.tts import GoogleTTSService, GeminiTTSService
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.frames.frames import (Frame, TranscriptionFrame, InterimTranscriptionFrame, TextFrame, InterruptionFrame, CancelFrame,
-                                   StartFrame, LLMFullResponseStartFrame, LLMFullResponseEndFrame,
-                                   TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame,
+                                   EndTaskFrame, StartFrame, LLMFullResponseStartFrame, LLMFullResponseEndFrame,
+                                   TTSSpeakFrame, TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame,
                                    BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
                                    ErrorFrame, OutputTransportMessageUrgentFrame as OutputTransportMessageFrame, LLMRunFrame,
                                    InputTransportMessageFrame, LLMContextFrame, AudioRawFrame,
@@ -127,7 +128,7 @@ def _resolve_gemini_api_key(project_id: Optional[str] = None) -> str:
     key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
     if key:
         return key
-    target_project = project_id or os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
+    target_project = project_id or os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or ""
     if not target_project:
         return ""
     try:
@@ -424,6 +425,61 @@ class _LeadingSilenceTrimmer:
         return self._apply_fade_in(out) if out else b""
 
 
+_TRANSCRIBE_AUDIO_QUEUE_MAXSIZE = 250
+
+
+async def _extend_genai_aiohttp_keepalive(client, keepalive_timeout: float = 300.0):
+    """Extend a google-genai aiohttp connector keepalive_timeout so idle turns reuse TLS."""
+    try:
+        api_client = getattr(client, "_api_client", None)
+        if api_client is None or not api_client._use_aiohttp():
+            return None
+        session = await api_client._get_aiohttp_session()
+        auth_req = getattr(session, "_auth_request", None)
+        if auth_req is not None:
+            if getattr(auth_req, "_session", None) is None:
+                import aiohttp
+                auth_session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=keepalive_timeout),
+                    trust_env=True,
+                )
+                auth_req._session = auth_session
+                return auth_session
+            if getattr(auth_req._session, "connector", None) is not None:
+                auth_req._session.connector._keepalive_timeout = keepalive_timeout
+        elif getattr(session, "connector", None) is not None:
+            session.connector._keepalive_timeout = keepalive_timeout
+    except Exception as exc:
+        logger.debug("Failed to extend aiohttp keepalive_timeout: {}", exc)
+    return None
+
+
+async def _close_genai_client(client) -> None:
+    """Best-effort close of both async (aiohttp) and sync (httpx) sessions on a genai.Client."""
+    if client is None:
+        return
+    try:
+        api_client = getattr(client, "_api_client", None)
+        aio_session = getattr(api_client, "_aiohttp_session", None) if api_client is not None else None
+        auth_req = getattr(aio_session, "_auth_request", None) if aio_session is not None else None
+        auth_session = getattr(auth_req, "_session", None) if auth_req is not None else None
+        if auth_session is not None and not getattr(auth_session, "closed", True):
+            await auth_session.close()
+    except Exception:
+        pass
+    aio = getattr(client, "aio", None)
+    if aio is not None and hasattr(aio, "aclose"):
+        try:
+            await aio.aclose()
+        except Exception:
+            pass
+    if hasattr(client, "close"):
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
     """Speech-to-Text streaming service using Gemini Transcribe Live models.
 
@@ -444,6 +500,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
     ):
         self.is_ai_studio = is_ai_studio
         self.project_id = project_id
+        self._api_key = api_key
         self.languages = languages or [Language("en-US"), Language("hi-IN")]
 
         # Clean model naming: GA gemini-transcribe-live-1 has no -preview suffix on Vertex AI;
@@ -472,16 +529,8 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
             settings=STTSettings(model=self.model_name, language=primary_lang),
             **kwargs,
         )
-        if is_ai_studio:
-            self._client = genai.Client(
-                api_key=api_key, http_options={"api_version": "v1beta"}
-            )
-        else:
-            self._client = genai.Client(
-                vertexai=True, project=project_id, location=self.location
-            )
-
-        self._audio_queue = asyncio.Queue()
+        self._client = self._build_client()
+        self._audio_queue = asyncio.Queue(maxsize=_TRANSCRIBE_AUDIO_QUEUE_MAXSIZE)
         self._streaming_task = None
         self._stopping = False
         self._stream_start_wall_time = None
@@ -523,27 +572,72 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
+        if self._client is None:
+            self._client = self._build_client()
         self._stopping = False
         self._stream_start_wall_time = time.time()
         self._streaming_task = self.create_task(self._streaming_worker())
 
-    async def stop(self, frame: Frame):
+    def _build_client(self):
+        if self.is_ai_studio:
+            return genai.Client(
+                api_key=self._api_key, http_options={"api_version": "v1beta"}
+            )
+        return genai.Client(
+            vertexai=True, project=self.project_id, location=self.location
+        )
+
+    def _drain_audio_queue(self) -> None:
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _shutdown_stream(self) -> None:
         self._stopping = True
-        await super().stop(frame)
         if self._streaming_task:
             await self.cancel_task(self._streaming_task)
             self._streaming_task = None
+        self._drain_audio_queue()
+        client = self._client
+        self._client = None
+        await _close_genai_client(client)
+
+    async def stop(self, frame: Frame):
+        self._stopping = True
+        await super().stop(frame)
+        await self._shutdown_stream()
 
     async def cancel(self, frame: CancelFrame):
         self._stopping = True
         await super().cancel(frame)
-        if self._streaming_task:
-            await self.cancel_task(self._streaming_task)
-            self._streaming_task = None
+        await self._shutdown_stream()
+
+    async def cleanup(self):
+        await self._shutdown_stream()
+        await super().cleanup()
+
+    def _enqueue_drop_oldest(self, item) -> bool:
+        """Push ``item`` onto ``_audio_queue`` without blocking; drop oldest item if full."""
+        queue = self._audio_queue
+        if queue is None:
+            return False
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(item)
+            return True
+        except asyncio.QueueFull:
+            return False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         if isinstance(frame, AudioRawFrame):
-            await self._audio_queue.put(frame)
+            if not self._stopping:
+                self._enqueue_drop_oldest(frame)
             if self._audio_passthrough:
                 await self.push_frame(frame, direction)
             return
@@ -575,8 +669,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                 and getattr(self, "_hybrid_vad_enabled", True)
                 and self._audio_queue is not None
             ):
-                sent_hybrid_end = True
-                await self._audio_queue.put(_AUDIO_STREAM_END)
+                sent_hybrid_end = self._enqueue_drop_oldest(_AUDIO_STREAM_END)
             stopped_latency = self._latency_clock.speech_stopped(
                 decided_at=frame.timestamp or now,
                 stop_secs=frame.stop_secs or self._vad_stop_secs,
@@ -619,8 +712,11 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         
         consecutive_failures = 0
         while not self._stopping:
+            client = self._client
+            if client is None:
+                break
             try:
-                async with self._client.aio.live.connect(model=self.model_name, config=config) as session:
+                async with client.aio.live.connect(model=self.model_name, config=config) as session:
                     logger.info(
                         "Gemini Transcribe Live session connected ({} - {}, loc={})",
                         "AI Studio" if self.is_ai_studio else "Vertex AI",
@@ -804,6 +900,24 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                         consecutive_failures,
                         e,
                     )
+                self._drain_audio_queue()
+                err_lower = err_str.lower()
+                is_permanent_auth = any(
+                    marker in err_lower
+                    for marker in ("401", "403", "api_key_invalid", "permission_denied", "not_found")
+                )
+                if (is_permanent_auth and consecutive_failures >= 3) or consecutive_failures >= 20:
+                    logger.error(
+                        "Gemini Transcribe Live ({}) stopping reconnect after {} failures: {}",
+                        self.model_name,
+                        consecutive_failures,
+                        e,
+                    )
+                    try:
+                        await self.push_error(f"Gemini Transcribe Live failed: {e}")
+                    except Exception:
+                        pass
+                    break
                 await asyncio.sleep(min(0.1 * (2 ** (consecutive_failures - 1)), 5.0))
 
 
@@ -1420,6 +1534,11 @@ Pace: {getattr(self, '_tts_pace_label', None) or 'Conversational'}.
 {clean_text}
 """
 
+            if not getattr(self, "_keepalive_configured", False):
+                self._keepalive_configured = True
+                auth_sess = await _extend_genai_aiohttp_keepalive(getattr(self, "_client", None))
+                if auth_sess is not None:
+                    self._owned_auth_session = auth_sess
             if getattr(self, "_voice_key", None):
                 chunk_iter = self._stream_tts_with_voice_fallback(contents, generate_content_config)
             else:
@@ -1515,6 +1634,25 @@ Pace: {getattr(self, '_tts_pace_label', None) or 'Conversational'}.
                 await publish_cost(self)
 
 
+    async def _close_client(self):
+        auth_sess = getattr(self, "_owned_auth_session", None)
+        if auth_sess is not None:
+            self._owned_auth_session = None
+            if not getattr(auth_sess, "closed", True):
+                try:
+                    await auth_sess.close()
+                except Exception:
+                    pass
+        if hasattr(super(), "_close_client"):
+            await super()._close_client()
+        client = getattr(self, "_client", None)
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
 class CustomGoogleTTSService(TurnOriginMixin, GoogleTTSService):
     async def process_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if isinstance(frame, OutputTransportMessageFrame):
@@ -1594,25 +1732,35 @@ class _MeteredGeminiLLMMixin:
         if getattr(self, "_keepalive_configured", False):
             return
         self._keepalive_configured = True
-        try:
-            api_client = getattr(getattr(self, "_client", None), "_api_client", None)
-            if api_client is None or not api_client._use_aiohttp():
-                return
-            session = await api_client._get_aiohttp_session()
-            auth_req = getattr(session, "_auth_request", None)
-            if auth_req is not None:
-                if getattr(auth_req, "_session", None) is None:
-                    import aiohttp
-                    auth_req._session = aiohttp.ClientSession(
-                        connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=300.0),
-                        trust_env=True,
-                    )
-                elif getattr(auth_req._session, "connector", None) is not None:
-                    auth_req._session.connector._keepalive_timeout = 300.0
-            elif getattr(session, "connector", None) is not None:
-                session.connector._keepalive_timeout = 300.0
-        except Exception as e:
-            logger.debug(f"Failed to extend aiohttp keepalive_timeout: {e}")
+        auth_sess = await _extend_genai_aiohttp_keepalive(getattr(self, "_client", None))
+        if auth_sess is not None:
+            self._owned_auth_session = auth_sess
+
+    async def _close_extra_clients(self) -> None:
+        fallback = getattr(self, "_aistudio_fallback_client", None)
+        if fallback is not None:
+            self._aistudio_fallback_client = None
+            await _close_genai_client(fallback)
+        auth_sess = getattr(self, "_owned_auth_session", None)
+        if auth_sess is not None:
+            self._owned_auth_session = None
+            if not getattr(auth_sess, "closed", True):
+                try:
+                    await auth_sess.close()
+                except Exception:
+                    pass
+
+    async def stop(self, frame: Frame):
+        await super().stop(frame)
+        await self._close_extra_clients()
+
+    async def cancel(self, frame: CancelFrame):
+        await super().cancel(frame)
+        await self._close_extra_clients()
+
+    async def cleanup(self):
+        await self._close_extra_clients()
+        await super().cleanup()
 
     @staticmethod
     def _is_rate_limit_error(exc: BaseException) -> bool:
@@ -2042,7 +2190,7 @@ class TranscriptionBroadcaster(FrameProcessor):
         # Never send "": the studio reads an empty transcription as "clear the partial".
         if not text:
             return
-        logger.info(f"TranscriptionBroadcaster [{self.participant}]: {text}")
+        logger.debug("TranscriptionBroadcaster [{}]: {}", self.participant, text)
         data = {
             'type': 'transcription',
             'participant': self.participant,
@@ -2269,7 +2417,7 @@ async def run_agent(
     vad_mode: Optional[str] = None,
     custom_voice_key: Optional[str] = None,
     persona_id: Optional[str] = None,
-    emotion_enabled: bool = True,
+    emotion_enabled: bool = False,
     ignore_background: bool = False,
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
@@ -2281,7 +2429,7 @@ async def run_agent(
 ):
     if telephony_mode:
         emotion_enabled = False
-    project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
+    project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or ""
     location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or "us-central1"
 
     clean_stt_model = validate_stt_model(stt_model)
@@ -2637,7 +2785,7 @@ async def run_agent(
         shadow_raw_vad = (
             not telephony_mode
             and effective_noise_lane == "split"
-            and os.getenv("SPLIT_LANE_SHADOW_VAD", "1").strip().lower()
+            and os.getenv("SPLIT_LANE_SHADOW_VAD", "0").strip().lower()
             not in {"0", "false", "off", "disabled"}
         )
         cascade_vad_params = VADParams(
@@ -2707,6 +2855,7 @@ async def run_agent(
             record_utterance_audio=bool(ignore_background),
             session_id=current_session_id(),
             project_id=project_id,
+            cost_meter=cost_meter,
         )
         persona_summary = " ".join((final_system_instruction or persona_id or "").split())[:280]
         bg_evaluator = (
@@ -2719,6 +2868,49 @@ async def run_agent(
             else None
         )
         initial_greeting = cascade_greeting_text(persona_architecture, stt_language)
+
+        from processors.user_idle import UserIdleProcessor
+
+        is_hindi = (stt_language or "").strip().lower().startswith("hi")
+        idle_prompts = (
+            {
+                1: "हेलो? क्या आप मुझे सुन पा रहे हैं?",
+                2: "क्या आप अभी भी कॉल पर हैं?",
+                3: "आवाज़ नहीं आ रही है, इसलिए अभी कॉल समाप्त की जा रही है। कृपया दोबारा कॉल कीजिए।",
+            }
+            if is_hindi
+            else {
+                1: "Hello? Are you able to hear me?",
+                2: "Are you still there?",
+                3: "I am unable to hear you, so I am ending the call now. Please call back anytime.",
+            }
+        )
+
+        async def _handle_cascade_user_idle(processor: UserIdleProcessor, retry_count: int) -> bool:
+            if retry_count in idle_prompts:
+                await processor.push_frame(
+                    TTSSpeakFrame(idle_prompts[retry_count]), FrameDirection.DOWNSTREAM
+                )
+                if retry_count == 3:
+                    # End promptly after the goodbye finishes instead of waiting another full timeout.
+                    processor.timeout = min(processor.timeout, 6.0)
+                return True
+            await processor.push_frame(EndTaskFrame(), FrameDirection.UPSTREAM)
+            return False
+
+        raw_idle = (os.getenv("CASCADE_USER_IDLE_SECS") or "").strip()
+        try:
+            idle_timeout_secs = float(raw_idle) if raw_idle else 30.0
+            if not math.isfinite(idle_timeout_secs):
+                idle_timeout_secs = 30.0
+        except (TypeError, ValueError):
+            logger.warning("Invalid CASCADE_USER_IDLE_SECS={!r}; defaulting to 30.0", raw_idle)
+            idle_timeout_secs = 30.0
+        user_idle = (
+            UserIdleProcessor(callback=_handle_cascade_user_idle, timeout=idle_timeout_secs)
+            if idle_timeout_secs > 0
+            else None
+        )
 
         if skip_stt:
             from processors.audio_accumulator import AudioAccumulator
@@ -2782,6 +2974,7 @@ async def run_agent(
                 *([vad_processor] if vad_processor else []),
                 TurnBoundaryProcessor(turn_tracker),
                 emotion_observer,
+                *([user_idle] if user_idle else []),
                 accumulator,
                 *([bg_gate] if bg_gate else []),
                 llm,
@@ -2839,6 +3032,7 @@ async def run_agent(
                 *([vad_processor] if vad_processor else []),
                 TurnBoundaryProcessor(turn_tracker),
                 emotion_observer,
+                *([user_idle] if user_idle else []),
                 stt,
                 TranscriptionBroadcaster(participant="User", emotion_observer=emotion_observer),
                 context_aggregator.user(),

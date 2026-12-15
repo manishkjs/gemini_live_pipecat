@@ -184,6 +184,7 @@ def test_gemini_tts_reads_usage_only_chunk_and_interruption_is_partial():
         async def stop_ttfb_metrics(self): pass
     frames = lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs)
     ns = dict(types=types, tts_script=tts_script, observe_tokens=observe_tokens, publish_cost=AsyncMock(),
+              _extend_genai_aiohttp_keepalive=AsyncMock(return_value=None),
               logger=SimpleNamespace(debug=lambda *a: None, exception=lambda *a: None),
               TTSAudioRawFrame=frames, TTSStoppedFrame=frames, ErrorFrame=frames)
     cls = extracted_method("CustomVertexGeminiTTSService", "run_tts", FakeBase, ns)

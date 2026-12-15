@@ -126,6 +126,7 @@ _DEFAULT_RATE_LIMIT_PER_NUMBER = 3
 _DEFAULT_RATE_LIMIT_NUMBER_WINDOW_SECS = 300.0
 _DEFAULT_AUTH_FAIL_LIMIT_PER_IP = 10
 _DEFAULT_AUTH_FAIL_WINDOW_SECS = 600.0
+_MAX_RATE_LIMIT_KEYS = 4096
 _MIN_DIAL_PIN_LENGTH = 12
 _SIGNED_HINT_TTL_SECS = 300
 _DEFAULT_ALLOWED_PREFIXES: tuple[str, ...] = ("+91",)
@@ -1025,6 +1026,7 @@ class VobizCallStore:
         now = time.monotonic()
         ip_key = (client_ip or "unknown").strip() or "unknown"
         with self._lock:
+            self._prune_bucket_locked(self._auth_fail_times, now, window_secs)
             recent = [t for t in self._auth_fail_times.get(ip_key, ()) if (now - t) < window_secs]
             if recent:
                 self._auth_fail_times[ip_key] = recent
@@ -1043,9 +1045,12 @@ class VobizCallStore:
         now = time.monotonic()
         ip_key = (client_ip or "unknown").strip() or "unknown"
         with self._lock:
+            self._prune_bucket_locked(self._auth_fail_times, now, window_secs)
             recent = [t for t in self._auth_fail_times.get(ip_key, ()) if (now - t) < window_secs]
             recent.append(now)
             self._auth_fail_times[ip_key] = recent
+            if len(self._auth_fail_times) > _MAX_RATE_LIMIT_KEYS:
+                self._cap_bucket_locked(self._auth_fail_times)
             return len(recent) >= limit
 
     def check_and_record_dial_quota(
@@ -1068,6 +1073,8 @@ class VobizCallStore:
             self._prune_locked(
                 ringing_ttl_secs=ringing_ttl_secs,
                 connected_ttl_secs=connected_ttl_secs,
+                ip_window_secs=ip_window_secs,
+                number_window_secs=number_window_secs,
             )
             active = sum(1 for s in self._sessions.values() if s.status in _ACTIVE_STATUSES)
             if active >= max_concurrent:
@@ -1098,6 +1105,10 @@ class VobizCallStore:
             num_recent.append(now)
             self._ip_dial_times[ip_key] = ip_recent
             self._number_dial_times[to_number] = num_recent
+            if len(self._ip_dial_times) > _MAX_RATE_LIMIT_KEYS:
+                self._cap_bucket_locked(self._ip_dial_times)
+            if len(self._number_dial_times) > _MAX_RATE_LIMIT_KEYS:
+                self._cap_bucket_locked(self._number_dial_times)
             return True, ""
 
     def _hydrate_from_hint_locked(
@@ -1336,13 +1347,42 @@ class VobizCallStore:
             self._prune_locked()
             return sum(1 for s in self._sessions.values() if s.status in _ACTIVE_STATUSES)
 
+    @staticmethod
+    def _cap_bucket_locked(bucket: dict[str, list[float]]) -> None:
+        if len(bucket) <= _MAX_RATE_LIMIT_KEYS:
+            return
+        oldest = sorted(bucket.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+        for key, _ in oldest[: len(bucket) - _MAX_RATE_LIMIT_KEYS]:
+            bucket.pop(key, None)
+
+    @classmethod
+    def _prune_bucket_locked(
+        cls,
+        bucket: dict[str, list[float]],
+        now: float,
+        window_secs: float,
+    ) -> None:
+        for key in list(bucket):
+            recent = [t for t in bucket[key] if (now - t) < window_secs]
+            if recent:
+                bucket[key] = recent
+            else:
+                bucket.pop(key, None)
+        cls._cap_bucket_locked(bucket)
+
     def _prune_locked(
         self,
         *,
         ringing_ttl_secs: float = _DEFAULT_RINGING_TTL_SECS,
         connected_ttl_secs: float = _DEFAULT_CONNECTED_TTL_SECS,
+        auth_window_secs: float = _DEFAULT_AUTH_FAIL_WINDOW_SECS,
+        ip_window_secs: float = _DEFAULT_RATE_LIMIT_IP_WINDOW_SECS,
+        number_window_secs: float = _DEFAULT_RATE_LIMIT_NUMBER_WINDOW_SECS,
     ) -> None:
         now = time.monotonic()
+        self._prune_bucket_locked(self._auth_fail_times, now, auth_window_secs)
+        self._prune_bucket_locked(self._ip_dial_times, now, ip_window_secs)
+        self._prune_bucket_locked(self._number_dial_times, now, number_window_secs)
         for session in self._sessions.values():
             age = now - session.created_monotonic
             if session.status in ("ringing", "answered") and not session.ws_connected and age > ringing_ttl_secs:

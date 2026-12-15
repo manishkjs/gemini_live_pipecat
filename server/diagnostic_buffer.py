@@ -1,10 +1,12 @@
 """Bounded, session-scoped diagnostics. Metrics are explicit, never log-parsed."""
 import contextvars
 import math
+import threading
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+_BUFFER_LOCK = threading.RLock()
 DIAGNOSTIC_LOG_BUFFER = deque(maxlen=1500)
 TURN_LATENCY_RECORDS = deque(maxlen=2000)
 SESSION_ID = contextvars.ContextVar("diagnostic_session_id", default=None)
@@ -87,21 +89,33 @@ def record_metric(session_id, turn_id, bot_type, stage, value_ms=None, status="o
     if status != "ok":
         for key in ("turnaround_ms", "vad_stop_to_first_server_audio_ms", "estimated_speech_end_to_first_server_audio_ms"):
             entry.pop(key, None)
-    TURN_LATENCY_RECORDS.append(entry)
+    with _BUFFER_LOCK:
+        TURN_LATENCY_RECORDS.append(entry)
     return entry
 
 
-def append_raw_log_entry(message, level="INFO"):
+def append_raw_log_entry(message, level="INFO", *, event_type=None):
     """Explicit logs only. No global log interceptor and no metric extraction."""
-    if message.strip():
-        DIAGNOSTIC_LOG_BUFFER.append({"timestamp": datetime.now(timezone.utc).isoformat(),
-            "level": level, "message": message.strip(), "session_id": current_session_id()})
+    stripped = message.strip()
+    if stripped:
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "message": stripped,
+            "session_id": current_session_id(),
+        }
+        if event_type is not None:
+            entry["event_type"] = event_type
+        with _BUFFER_LOCK:
+            DIAGNOSTIC_LOG_BUFFER.append(entry)
 
 
 def append_diagnostic_log(event_type, details, ttfb_ms=None, user_id=None, **kwargs):
     # Keep the existing event-log UI; latency comes exclusively from record_metric.
-    append_raw_log_entry(f"[{event_type}] " + (f"({user_id}) " if user_id else "") + details)
-    DIAGNOSTIC_LOG_BUFFER[-1]["event_type"] = event_type
+    append_raw_log_entry(
+        f"[{event_type}] " + (f"({user_id}) " if user_id else "") + details,
+        event_type=event_type,
+    )
 
 
 def record_provider_usage(payload):
@@ -127,13 +141,16 @@ def record_provider_usage(payload):
     ):
         if detail_key in usage:
             counters[detail_key] = usage[detail_key]
-    DIAGNOSTIC_LOG_BUFFER.append({"timestamp": datetime.now(timezone.utc).isoformat(),
-        "session_id": session_id, "response_id": response_id, "event_type": "Provider usage",
-        "level": "INFO", "message": "Provider usage snapshot", "usage": counters})
+    with _BUFFER_LOCK:
+        DIAGNOSTIC_LOG_BUFFER.append({"timestamp": datetime.now(timezone.utc).isoformat(),
+            "session_id": session_id, "response_id": response_id, "event_type": "Provider usage",
+            "level": "INFO", "message": "Provider usage snapshot", "usage": counters})
 
 
 def _usage_summary(session_id):
-    responses = {r["response_id"]: r["usage"] for r in DIAGNOSTIC_LOG_BUFFER
+    with _BUFFER_LOCK:
+        snapshot = list(DIAGNOSTIC_LOG_BUFFER)
+    responses = {r["response_id"]: r["usage"] for r in snapshot
                  if r.get("session_id") == session_id and "usage" in r}
     return {"count": len(responses), "scope": "retained_response_snapshots",
             **{key: sum(u[key] for u in responses.values()) for key in
@@ -142,7 +159,9 @@ def _usage_summary(session_id):
 
 def get_latency_summary(session_id=None):
     require_session(session_id)
-    scoped = [r for r in TURN_LATENCY_RECORDS if _belongs_to(r, session_id)]
+    with _BUFFER_LOCK:
+        records = list(TURN_LATENCY_RECORDS)
+    scoped = [r for r in records if _belongs_to(r, session_id)]
     values = lambda stage: [r["value_ms"] for r in scoped if r["stage"] == stage and r["status"] == "ok" and "value_ms" in r]
     result = {stage: compute_percentiles(values(stage)) for stage in ("stt", "llm", "tts", "live_ttfb")}
     completed = [r["vad_stop_to_first_server_audio_ms"] for r in scoped
@@ -160,15 +179,18 @@ def get_latency_summary(session_id=None):
 def get_recent_diagnostic_logs(limit=500, session_id=None):
     require_session(session_id)
     limit = max(1, min(int(limit), DIAGNOSTIC_LOG_BUFFER.maxlen))
-    return [r for r in DIAGNOSTIC_LOG_BUFFER if _belongs_to(r, session_id)][-limit:]
+    with _BUFFER_LOCK:
+        snapshot = list(DIAGNOSTIC_LOG_BUFFER)
+    return [r for r in snapshot if _belongs_to(r, session_id)][-limit:]
 
 
 def clear_diagnostic_logs(session_id=None):
     require_session(session_id)
-    for buffer in (DIAGNOSTIC_LOG_BUFFER, TURN_LATENCY_RECORDS):
-        kept = [r for r in buffer if r.get("session_id") != session_id]
-        buffer.clear()
-        buffer.extend(kept)
+    with _BUFFER_LOCK:
+        for buffer in (DIAGNOSTIC_LOG_BUFFER, TURN_LATENCY_RECORDS):
+            kept = [r for r in buffer if r.get("session_id") != session_id]
+            buffer.clear()
+            buffer.extend(kept)
 
 
 def install_log_capture():

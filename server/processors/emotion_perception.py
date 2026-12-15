@@ -377,6 +377,7 @@ class AudioEmotionObserver(FrameProcessor):
         timeout: float = DEFAULT_TIMEOUT_SECS,
         classifier: BaseClassifier | None = None,
         record_utterance_audio: bool = False,
+        cost_meter: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -385,6 +386,7 @@ class AudioEmotionObserver(FrameProcessor):
         self._model_name = model
         self._timeout_secs = timeout
         self._record_utterance_audio = bool(record_utterance_audio)
+        self._cost_meter = cost_meter
         self._owns_classifier = False
         self._classifier: BaseClassifier | None = None
         self._deferred_project_id = ""
@@ -914,6 +916,24 @@ class AudioEmotionObserver(FrameProcessor):
                 )
                 input_tokens, output_tokens = self._consume_call_tokens()
 
+            clip_secs = len(pcm_bytes) / max(1, sample_rate * 2)
+            if self._cost_meter is not None:
+                model_id = (self._classifier.model if self._classifier else None) or self._model_name or DEFAULT_DECISION_MODEL
+                self._cost_meter.begin(
+                    "emotion",
+                    model_id,
+                    "gemini",
+                    "global",
+                    complete=True,
+                    usage={
+                        "prompt_token_count": input_tokens,
+                        "response_token_count": output_tokens,
+                        "total_token_count": input_tokens + output_tokens,
+                        "audio_seconds": round(clip_secs, 3),
+                    },
+                    issue="Public unit price for gemini-decision-1 not published; usage counted, USD unpriced",
+                )
+
             self._consecutive_failures = 0
             emotion_answer: ChoiceResult | None = answers.get("emotion")
             if emotion_answer is None:
@@ -932,7 +952,6 @@ class AudioEmotionObserver(FrameProcessor):
             descriptor = EMOTION_BY_KEY[final_choice]
             latency_ms = int(round((time.perf_counter() - started) * 1000))
             self._latest_emitted_seq = max(self._latest_emitted_seq, seq)
-            clip_secs = len(pcm_bytes) / max(1, sample_rate * 2)
             top3_str = ",".join(f"{k}:{v:.2f}" for k, v in top3)
 
             logger.debug(

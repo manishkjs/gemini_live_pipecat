@@ -585,7 +585,7 @@ export default function ObservabilityDrawer({
                 <div className="kv">
                   <span className="k">Perception</span>
                   <span className="v">
-                    {settings.emotionPerception !== false
+                    {Boolean(settings.emotionPerception)
                       ? "gemini-decision-1 (audio)"
                       : "Off"}
                   </span>
@@ -740,7 +740,7 @@ export default function ObservabilityDrawer({
                 )}
               </section>
 
-              {settings?.emotionPerception !== false && (
+              {Boolean(settings?.emotionPerception) && (
                 <section className="cs-sec" id="obs-emotion-sec">
                   <h3>
                     <span>Caller perception</span>

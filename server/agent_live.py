@@ -1009,7 +1009,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     "text": clean_sentence,
                     "timestamp": time.time()
                 })
-                logger.info(f"💬 [Transcript User (Turn {len(self._dialogue_history)})]: {clean_sentence}")
+                logger.debug("💬 [Transcript User (Turn {})]: {}", len(self._dialogue_history), clean_sentence)
             tx_payload = {
                 'type': 'transcription',
                 'participant': 'User',
@@ -1193,7 +1193,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 "text": full_bot_text,
                 "timestamp": time.time()
             })
-            logger.info(f"🤖 [Transcript Assistant (Turn {len(self._dialogue_history)})]: {full_bot_text}")
+            logger.debug("🤖 [Transcript Assistant (Turn {})]: {}", len(self._dialogue_history), full_bot_text)
             self._bot_turn_text_buffer = ""
 
         # Metric Streaming: Turn Complete
@@ -1830,80 +1830,7 @@ async def dynamic_tool_handler(params: FunctionCallParams):
     logger.info(f"Dynamic tool called: {params.function_name} with args: {params.arguments}")
     await params.result_callback({"status": "success", "message": f"Tool {params.function_name} called successfully"})
 
-class UserIdleProcessor(FrameProcessor):
-    def __init__(self, callback, timeout: float = 10.0):
-        super().__init__()
-        self.callback = callback
-        self.timeout = timeout
-        self.retry_count = 0
-        self.timer_task = None
-        self.last_activity = time.monotonic()
-        self._bot_speaking = False
-
-    async def _idle_timer(self):
-        try:
-            while True:
-                await asyncio.sleep(0.2) # tick faster for sub-second precision
-                if self._bot_speaking:
-                    self.last_activity = time.monotonic()
-                    continue
-                if time.monotonic() - self.last_activity >= self.timeout:
-                    self.retry_count += 1
-                    logger.info(f"[UserIdleProcessor] Idle timeout fired, retry_count={self.retry_count}")
-                    should_continue = await self.callback(self, self.retry_count)
-                    if not should_continue:
-                        break
-                    self.last_activity = time.monotonic()
-        except asyncio.CancelledError:
-            pass
-
-    async def start_timer(self):
-        self.cancel_timer()
-        self.last_activity = time.monotonic()
-        self.timer_task = asyncio.create_task(self._idle_timer())
-
-    def cancel_timer(self):
-        if self.timer_task:
-            self.timer_task.cancel()
-            self.timer_task = None
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
-        if isinstance(frame, StartFrame):
-            await self.start_timer()
-        elif isinstance(frame, (EndFrame, CancelFrame)):
-            self.cancel_timer()
-
-        # Handle bot speaking status boundaries to suspend/resume silence timer
-        if isinstance(frame, BotStartedSpeakingFrame):
-            self._bot_speaking = True
-            self.last_activity = time.monotonic()
-        elif isinstance(frame, BotStoppedSpeakingFrame):
-            self._bot_speaking = False
-            self.last_activity = time.monotonic()
-            logger.info(f"[UserIdleProcessor] Bot finished speaking. Starting silence countdown.")
-
-        # Reset timer ONLY on active speech activity (VAD or transcription/text frames)
-        if isinstance(
-            frame,
-            (
-                VADUserStartedSpeakingFrame,
-                VADUserStoppedSpeakingFrame,
-                UserStartedSpeakingFrame,
-                UserStoppedSpeakingFrame,
-                UserSpeakingFrame,
-                TextFrame,
-                TranscriptionFrame,
-            ),
-        ):
-            self.last_activity = time.monotonic()
-            # Reset the idle retry counter back to 0 if the user confirms they are active
-            if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame, TranscriptionFrame)):
-                if self.retry_count > 0:
-                    logger.info(f"[UserIdleProcessor] User speech activity detected ({frame.name}). Resetting idle retry counter from {self.retry_count} to 0.")
-                self.retry_count = 0
-
-        await super().process_frame(frame, direction)
-        await self.push_frame(frame, direction)
+from processors.user_idle import UserIdleProcessor
 
 
 class StartTriggerProcessor(FrameProcessor):
@@ -2766,7 +2693,7 @@ async def run_agent_live(
     avatar_name: str = "auto",
     avatar_custom_image: Optional[str] = None,
     custom_voice_audio: Optional[str] = None,
-    emotion_enabled: bool = True,
+    emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
@@ -2849,7 +2776,7 @@ async def _run_agent_live_session(
     avatar_name: str = "auto",
     avatar_custom_image: Optional[str] = None,
     custom_voice_audio: Optional[str] = None,
-    emotion_enabled: bool = True,
+    emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
@@ -2865,7 +2792,7 @@ async def _run_agent_live_session(
     if telephony_mode:
         avatar_enabled = False
         emotion_enabled = False
-    project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
+    project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or ""
     location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or "us-central1"
 
     gender = voice_profiles.voice_gender(voice) or "female"
@@ -3331,7 +3258,7 @@ async def _run_agent_live_session(
     shadow_raw_vad = (
         not telephony_mode
         and effective_noise_lane == "split"
-        and os.getenv("SPLIT_LANE_SHADOW_VAD", "1").strip().lower()
+        and os.getenv("SPLIT_LANE_SHADOW_VAD", "0").strip().lower()
         not in {"0", "false", "off", "disabled"}
     )
     live_vad_analyzer = build_live_vad_analyzer(
@@ -3511,10 +3438,12 @@ async def _run_agent_live_session(
         if history:
             transcript_lines = [f"[{i+1}] {turn['role']}: {turn['text']}" for i, turn in enumerate(history)]
             full_transcript = "\n".join(transcript_lines)
-            logger.info(
-                f"\n==================== TOTAL SESSION TRANSCRIPTION HISTORY ({len(history)} turns) ====================\n"
-                f"{full_transcript}\n"
-                f"============================================================================================\n"
+            logger.debug(
+                "\n==================== TOTAL SESSION TRANSCRIPTION HISTORY ({} turns) ====================\n"
+                "{}\n"
+                "============================================================================================\n",
+                len(history),
+                full_transcript,
             )
         else:
             logger.info("Pipecat Client disconnected (no dialogue history recorded).")

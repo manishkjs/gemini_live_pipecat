@@ -427,7 +427,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   avatarEnabled: false,
   avatarName: "auto",
   avatarCustomImage: "",
-  emotionPerception: true,
+  emotionPerception: false,
   ignoreBackground: false,
   noiseLane: "split",
   denoiser: "auto",
@@ -1313,7 +1313,7 @@ export function buildConnectUrl(settings: SessionSettings): URL {
       vad: effectiveVadStr,
       vad_mode: effectiveVadMode,
       context_compression: settings.contextCompression ? "true" : "false",
-      emotion_enabled: settings.emotionPerception === false ? "false" : "true",
+      emotion_enabled: settings.emotionPerception === true ? "true" : "false",
       ignore_background: ignoreBackgroundStr,
       // Selects the persona's execution architecture server-side. The backend
       // routes on this id alone and never inspects prompt text, so editing a
@@ -1363,7 +1363,7 @@ export function buildConnectUrl(settings: SessionSettings): URL {
       tts_pace: String(settings.ttsPace ?? 1.0),
       vad: effectiveVadStr,
       vad_mode: effectiveVadMode,
-      emotion_enabled: settings.emotionPerception === false ? "false" : "true",
+      emotion_enabled: settings.emotionPerception === true ? "true" : "false",
       ignore_background: ignoreBackgroundStr,
       skip_stt: settings.skipStt && supportsCascadeAudioInput(settings.llmModel) ? "true" : "false",
       persona_id: settings.personaId,
