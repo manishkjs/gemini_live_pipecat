@@ -57,6 +57,7 @@ import {
   resolveEffectiveVadMode,
   resolveLiveModelForVoiceSelection,
   supportsCascadeAudioInput,
+  supportsGemini38LibraryVoices,
   supportsGeminiClone,
   usesExternalTts,
   type AmbientSound,
@@ -1393,19 +1394,33 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       ))
                     ) : (
                       <>
-                        <optgroup label="Gemini Standard & Cloned Voices">
-                          {[
-                            ...(supportsGeminiClone(settings.ttsModel) ? GEMINI_CLONE_VOICES : []),
-                            ...GEMINI_VOICES.filter(
-                              ([v]) => !v.startsWith("Custom") && !isGeminiClonedVoice(v),
-                            ),
-                          ].map(([val, lbl]) => (
+                        {supportsGeminiClone(settings.ttsModel) ? (
+                          <optgroup label="Cloned Voices (AI Studio Voice Key)">
+                            {GEMINI_CLONE_VOICES.map(([val, lbl]) => (
+                              <option key={val} value={val}>
+                                {lbl}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ) : (
+                          <optgroup label="Cloned Voices (AI Studio only — disabled on Vertex)">
+                            {GEMINI_CLONE_VOICES.map(([val, lbl]) => (
+                              <option key={val} value={val} disabled>
+                                {lbl} (AI Studio only)
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        <optgroup label="Gemini Standard Voices">
+                          {GEMINI_VOICES.filter(
+                            ([v]) => !v.startsWith("Custom") && !isGeminiClonedVoice(v),
+                          ).map(([val, lbl]) => (
                             <option key={val} value={val}>
                               {lbl}
                             </option>
                           ))}
                         </optgroup>
-                        {supportsGeminiClone(settings.ttsModel) && (
+                        {supportsGemini38LibraryVoices(settings.ttsModel) && (
                           <optgroup label="Indian English · Extended Voice Library">
                             {GEMINI_38_LIBRARY_VOICES.map(([val, lbl]) => (
                               <option key={val} value={val}>
@@ -1417,6 +1432,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       </>
                     )}
                   </select>
+                  {!isChirpTts && !supportsGeminiClone(settings.ttsModel) && (
+                    <span className="cfg-hint">
+                      Cloned voices are disabled on Vertex AI (current voice keys are bound to AI Studio). Use a prebuilt or Voice Library voice, or switch to an AI Studio Gemini 3.8 TTS model.
+                    </span>
+                  )}
                 </div>
 
                 <div className="cfg-field">
@@ -1510,8 +1530,8 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                         value={settings.ttsAccent ?? "Indian"}
                         disabled={
                           active ||
-                          (supportsGeminiClone(settings.ttsModel) &&
-                            (isLibraryVoice(settings.voice) || isGeminiClonedVoice(settings.voice)))
+                          (supportsGemini38LibraryVoices(settings.ttsModel) && isLibraryVoice(settings.voice)) ||
+                          (supportsGeminiClone(settings.ttsModel) && isGeminiClonedVoice(settings.voice))
                         }
                         onChange={(e) => update("ttsAccent", e.target.value)}
                       >
@@ -1541,7 +1561,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     </div>
                   </div>
 
-                  {!supportsGeminiClone(settings.ttsModel) && (
+                  {!supportsGemini38LibraryVoices(settings.ttsModel) && (
                     <div className="cfg-field">
                       <label htmlFor="cfg-tts-voice-prompt">
                         Persona Voice Design Prompt (Vertex 2.5 / 3.1 TTS)

@@ -150,10 +150,10 @@ def _resolve_gemini_api_key(project_id: Optional[str] = None) -> str:
 
 
 def validate_stt_model(stt_model: Optional[str]) -> str:
-    """Validates and sanitizes STT model choice, defaulting to gemini-3.5-transcribe-live-aistudio."""
+    """Validates and sanitizes STT model choice, defaulting to gemini-transcribe-live-1-aistudio."""
     if stt_model in VALID_STT_MODELS:
         return stt_model
-    return "gemini-3.5-transcribe-live-aistudio"
+    return "gemini-transcribe-live-1-aistudio"
 
 
 def is_gemini_transcribe_live_model(stt_model: str) -> bool:
@@ -215,10 +215,10 @@ def supports_cascade_audio_input(llm_model: Optional[str]) -> bool:
 
 
 def validate_tts_model(tts_model: Optional[str]) -> str:
-    """Validates and sanitizes TTS model choice, defaulting to gemini-3.8-flash-tts."""
+    """Validates and sanitizes TTS model choice, defaulting to gemini-3.8-flash-lite-tts."""
     if tts_model in VALID_TTS_MODELS:
         return tts_model
-    return "gemini-3.8-flash-tts"
+    return "gemini-3.8-flash-lite-tts"
 
 
 def build_cascade_thinking_config(actual_llm_model: str):
@@ -497,7 +497,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         project_id: Optional[str] = None,
         location: str = "global",
         api_key: Optional[str] = None,
-        model: str = "gemini-3.5-transcribe-live-aistudio",
+        model: str = "gemini-transcribe-live-1-aistudio",
         languages: Optional[List[Language]] = None,
         is_ai_studio: bool = False,
         sample_rate: int = 16000,
@@ -1076,7 +1076,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         project_id: str,
         location: str,
         voice_id: str = "Puck",
-        model: str = "gemini-3.8-flash-tts",
+        model: str = "gemini-3.8-flash-lite-tts",
         voice_prompt: Optional[str] = None,
         language_code: Optional[str] = None,
         tts_style: Optional[str] = None,
@@ -1085,6 +1085,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         tts_pace: Optional[float] = None,
         tts_pace_label: Optional[str] = None,
         voice_key: Optional[str] = None,
+        init_client: bool = True,
         **kwargs,
     ):
         # Gemini 3.8 cloned voice (voicekey_... or voice_...). Held privately,
@@ -1106,14 +1107,22 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         ):
             voice_id = voice_id.split("-")[-1]
 
-        self._is_aistudio = bool(self._voice_key) or model in AI_STUDIO_TTS_MODELS or "aistudio" in (model or "").lower()
-        clean_tts_model = (model or "gemini-3.8-flash-tts").removesuffix("-aistudio").removesuffix("-bidi")
+        is_explicit_vertex = model in VERTEX_BIDI_TTS_MODELS or (
+            bool(model) and model not in AI_STUDIO_TTS_MODELS and "aistudio" not in (model or "").lower()
+        )
+        if self._voice_key and is_explicit_vertex:
+            raise ValueError(
+                f"Gemini cloned voice keys are not supported on Vertex AI model {model!r}. "
+                "Select a prebuilt or Voice Library voice, or switch to an AI Studio Gemini 3.8 TTS model."
+            )
+        self._is_aistudio = not is_explicit_vertex
+        clean_tts_model = (model or "gemini-3.8-flash-lite-tts").removesuffix("-aistudio").removesuffix("-bidi")
         if tts_script.is_gemini_38_tts(clean_tts_model) and not self._voice_key:
             voice_id = voice_profiles.resolve_gemini_38_voice(voice_id, tts_accent)
         if self._is_aistudio:
             api_key = _resolve_gemini_api_key(project_id) or "dummy"
         else:
-            api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "dummy"
+            api_key = "dummy"
 
         settings = GeminiTTSService.Settings(
             voice=voice_id,
@@ -1152,7 +1161,11 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
                 lead_sentences=lead_sentences,
                 aggregation_type=self._text_aggregation_mode,
             )
-        if self._is_aistudio:
+        if not init_client:
+            self._client = None
+            self._cost_provider = "gemini" if self._is_aistudio else "vertex"
+            self._cost_region = "global" if (self._is_aistudio or "3.8" in clean_tts_model) else location
+        elif self._is_aistudio:
             self._client = genai.Client(
                 api_key=api_key, http_options={"api_version": "v1beta"}
             )
@@ -1819,10 +1832,9 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
     """Gemini 3.8 TTS over Vertex AI ``BidiGenerateContent`` with a 2-slot warm pool.
 
     Enforces ``1 Session = 1 Turn`` (fresh pre-warmed socket per reply or
-    mid-reply style switch, sending ``speechMetadata.style`` on Chunk 0 only)
-    and falls back to the inherited HTTP SSE ``run_tts`` path if Bidi setup
-    fails before yielding audio (for example, when a project-bound clone key
-    cannot be used on Vertex AI).
+    mid-reply style switch, sending ``speechMetadata.style`` on Chunk 0 only).
+    Never silently redirects to AI Studio or HTTP SSE: if Vertex Bidi fails,
+    it emits an explicit ``ErrorFrame`` with the Vertex error.
     """
 
     def __init__(
@@ -1837,14 +1849,31 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
     ):
         from processors.gemini_bidi_tts import BidiTTSWarmPool, resolve_bidi_location
 
-        base_model = (model or "gemini-3.8-flash-lite-tts-bidi").removesuffix("-bidi")
-        super().__init__(project_id=project_id, location=location, model=base_model, **kwargs)
+        if kwargs.get("voice_key") or voice_profiles.is_gemini_clone_voice(kwargs.get("voice_id")):
+            raise ValueError(
+                "Gemini cloned voice keys are not supported on Vertex AI Bidi TTS yet. "
+                "Select a prebuilt or Voice Library voice, or switch to an AI Studio Gemini 3.8 TTS model."
+            )
+        wire_model_arg = model or "gemini-3.8-flash-lite-tts-bidi"
+        base_model = wire_model_arg.removesuffix("-bidi")
+        super().__init__(
+            project_id=project_id,
+            location=location,
+            model=wire_model_arg,
+            init_client=False,
+            **kwargs,
+        )
+        self._is_aistudio = False
+        self._voice_key = None
         self._project_id = (project_id or "").strip()
         self._bidi_model = base_model
-        self._bidi_location = resolve_bidi_location(has_custom_voice=bool(self._voice_key))
+        self._bidi_location = resolve_bidi_location(has_custom_voice=False)
+        self._cost_provider = "vertex"
+        self._cost_region = self._bidi_location
         self._bidi_disabled = not bool(self._project_id)
-        self._consecutive_bidi_failures = 0
-        self._max_consecutive_bidi_failures = 2
+        self._bidi_disable_reason: Optional[str] = (
+            "GCP_PROJECT_ID is not configured" if not self._project_id else None
+        )
         self._active_bidi_ws = None
         self._strict_short_cap = _env_flag("GEMINI_BIDI_TTS_STRICT_SHORT_CAP", default=False)
         self._bidi_pool = bidi_pool or BidiTTSWarmPool(
@@ -1859,7 +1888,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
         )
 
     def _bidi_voice_id(self) -> str:
-        return self._voice_key or self._settings.voice
+        return self._settings.voice
 
     def _schedule_bidi_warm(self) -> None:
         if self._bidi_disabled or not self._project_id:
@@ -1876,7 +1905,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
     async def start(self, frame: StartFrame):
         await super().start(frame)
         self._bidi_disabled = not bool(self._project_id)
-        self._consecutive_bidi_failures = 0
+        self._bidi_disable_reason = "GCP_PROJECT_ID is not configured" if not self._project_id else None
         self._bidi_pool.reopen()
         self._schedule_bidi_warm()
 
@@ -1904,7 +1933,6 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
 
     async def run_tts(self, text: str, context_id: str):
         from processors.gemini_bidi_tts import (
-            BidiFatalError,
             bg_close_ws,
             is_fatal_bidi_error,
             redact_sensitive,
@@ -1913,8 +1941,9 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
         from processors.tts_reliability import bidi_max_output_tokens_bucket
 
         if self._bidi_disabled or not self._project_id:
-            async for frame in super().run_tts(text, context_id):
-                yield frame
+            reason = self._bidi_disable_reason or "GCP_PROJECT_ID is not configured"
+            logger.error("[BidiTTS] Refusing TTS turn (Vertex Bidi disabled): {}", reason)
+            yield ErrorFrame(error=f"Vertex Bidi TTS error ({self._bidi_location}): {reason}")
             return
 
         prev_carried = getattr(self, "_carried_direction", None)
@@ -1992,7 +2021,6 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
         self._carried_direction = next_carried
         self._pending_tags = ""
         yielded_any = False
-        fallback_to_sse = False
         cache_capture = (
             bytearray()
             if (greeting_cache is not None and greeting_cache.is_eligible(cache_text))
@@ -2021,36 +2049,9 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                     if getattr(self._bidi_pool, "closed", False):
                         all_groups_complete = False
                         break
-                    if not yielded_any:
-                        is_setup_fatal = is_fatal_bidi_error(exc)
-                        is_vk_fatal = bool(self._voice_key) and self._is_voice_key_error(exc)
-                        fatal = is_setup_fatal or is_vk_fatal
-                        logger.warning(
-                            "[BidiTTS] Acquire failed (fatal={}): {}; falling back to HTTP SSE",
-                            fatal,
-                            redact_sensitive(str(exc)),
-                        )
-                        if fatal:
-                            self._bidi_disabled = True
-                            if is_vk_fatal and not is_setup_fatal and not isinstance(exc, BidiFatalError):
-                                self._bidi_pool.mark_fatal(
-                                    self._bidi_location,
-                                    self._bidi_voice_id(),
-                                    self._bidi_model,
-                                    str(exc),
-                                    max_output_tokens=max_tok,
-                                    global_scope=True,
-                                )
-                        else:
-                            self._consecutive_bidi_failures += 1
-                            if self._consecutive_bidi_failures >= self._max_consecutive_bidi_failures:
-                                self._bidi_disabled = True
-                                logger.warning(
-                                    "[BidiTTS] Disabling Bidi for this session after {} consecutive failures",
-                                    self._consecutive_bidi_failures,
-                                )
-                        fallback_to_sse = True
-                        break
+                    if is_fatal_bidi_error(exc):
+                        self._bidi_disabled = True
+                        self._bidi_disable_reason = redact_sensitive(str(exc))
                     raise
 
                 self._active_bidi_ws = lease.ws
@@ -2104,7 +2105,6 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                                 cache_capture.extend(pcm)
                             if not yielded_any:
                                 yielded_any = True
-                                self._consecutive_bidi_failures = 0
                                 await self.stop_ttfb_metrics()
                             resp_id = getattr(self, "_current_response_id", None)
                             for i in range(0, len(pcm), chunk_size):
@@ -2122,7 +2122,6 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                                 cache_capture.extend(rem)
                             if not yielded_any:
                                 yielded_any = True
-                                self._consecutive_bidi_failures = 0
                                 await self.stop_ttfb_metrics()
                             resp_id = getattr(self, "_current_response_id", None)
                             for i in range(0, len(rem), chunk_size):
@@ -2147,34 +2146,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                     if was_interrupted or getattr(self._bidi_pool, "closed", False):
                         all_groups_complete = False
                         break
-                    if not yielded_any:
-                        voice_key_fatal = bool(self._voice_key) and self._is_voice_key_error(exc)
-                        logger.warning(
-                            "[BidiTTS] Stream failed before audio (voice_key_fatal={}): {}; falling back to HTTP SSE",
-                            voice_key_fatal,
-                            redact_sensitive(str(exc)),
-                        )
-                        if voice_key_fatal:
-                            self._bidi_disabled = True
-                            self._bidi_pool.mark_fatal(
-                                self._bidi_location,
-                                self._bidi_voice_id(),
-                                self._bidi_model,
-                                str(exc),
-                                max_output_tokens=max_tok,
-                                global_scope=True,
-                            )
-                        else:
-                            # Never globally blacklist shared voices on per-turn content errors.
-                            self._consecutive_bidi_failures += 1
-                            if self._consecutive_bidi_failures >= self._max_consecutive_bidi_failures:
-                                self._bidi_disabled = True
-                                logger.warning(
-                                    "[BidiTTS] Disabling Bidi for this session after {} consecutive failures",
-                                    self._consecutive_bidi_failures,
-                                )
-                        fallback_to_sse = True
-                        break
+                    completion_issue = f"Vertex Bidi TTS error: {redact_sensitive(str(exc))}"
                     raise
                 finally:
                     if self._active_bidi_ws is lease.ws:
@@ -2182,37 +2154,23 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                     if meter is not None and cost_key is not None:
                         if last_usage is not None:
                             observe_tokens(meter, cost_key, last_usage)
-                        if fallback_to_sse and not completed:
-                            discard = getattr(meter, "discard", None)
-                            if callable(discard):
-                                discard(cost_key)
-                            else:
-                                meter.records.pop(cost_key, None)
-                        else:
-                            meter.update(
-                                cost_key,
-                                complete=completed,
-                                issue=None if completed else (completion_issue or "Bidi TTS ended before final usage was confirmed"),
-                            )
+                        meter.update(
+                            cost_key,
+                            complete=completed,
+                            issue=None if completed else (completion_issue or "Bidi TTS ended before final usage was confirmed"),
+                        )
                         await publish_cost(self)
-                if fallback_to_sse:
-                    break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception(f"{self} error generating Bidi TTS: {redact_sensitive(str(exc))}")
-            yield ErrorFrame(error=f"Gemini Bidi TTS error: {redact_sensitive(str(exc))}")
-        finally:
-            self._my_ttfb_start = None
-
-        if fallback_to_sse:
-            self._carried_direction = prev_carried
-            self._pending_tags = prev_pending
+            all_groups_complete = False
+            msg = redact_sensitive(str(exc))
+            logger.exception(f"{self} error generating Vertex Bidi TTS: {msg}")
             if self._bidi_disabled:
                 await self._bidi_pool.close_all()
-            async for frame in super().run_tts(text, context_id):
-                yield frame
-            return
+            yield ErrorFrame(error=f"Vertex Bidi TTS error ({self._bidi_location}): {msg}")
+        finally:
+            self._my_ttfb_start = None
 
         if (
             greeting_cache is not None
@@ -2938,7 +2896,7 @@ def _normalize_cascade_language(language: Optional[str]) -> Optional[str]:
 def compose_cascade_system_prompt(
     system_instruction: Optional[str],
     tts_voice: Optional[str] = None,
-    clean_tts_model: str = "gemini-3.8-flash-tts",
+    clean_tts_model: str = "gemini-3.8-flash-lite-tts",
     persona_id: Optional[str] = None,
     skip_stt: bool = False,
     language: Optional[str] = None,
@@ -2983,9 +2941,9 @@ async def run_agent(
     tts_voice: str,
     tts_pace: float,
     llm_model: str = "gemini-3.5-flash-lite",
-    stt_model: str = "gemini-3.5-transcribe-live-aistudio",
+    stt_model: str = "gemini-transcribe-live-1-aistudio",
     stt_language: str = "en-US",
-    tts_model: str = "gemini-3.8-flash-tts",
+    tts_model: str = "gemini-3.8-flash-lite-tts",
     tts_voice_prompt: Optional[str] = None,
     tts_style: Optional[str] = None,
     tts_accent: Optional[str] = None,
@@ -3186,9 +3144,12 @@ async def run_agent(
     llm.persona_architecture = persona_architecture
     llm.persona_broadcast = broadcast_persona_event
 
+    if voice_profiles.is_gemini_clone_voice(tts_voice) and not voice_profiles.supports_gemini_clone(clean_tts_model):
+        raise ValueError(
+            "Gemini cloned voices are only supported on AI Studio gemini-3.8-flash-lite-tts or "
+            "gemini-3.8-flash-tts (not Vertex AI models). Select a prebuilt or Voice Library voice."
+        )
     gemini_voice_key = voice_profiles.resolve_gemini_voice_key(tts_voice)
-    if gemini_voice_key and not voice_profiles.supports_gemini_clone(clean_tts_model):
-        raise ValueError("The Gemini 3.8 cloned voice requires gemini-3.8-flash-tts or gemini-3.8-flash-lite-tts.")
     if voice_profiles.is_library_voice_id(tts_voice) and not tts_script.is_gemini_38_tts(clean_tts_model):
         raise ValueError("Voice Library voices (en-in-...) require gemini-3.8-flash-tts or gemini-3.8-flash-lite-tts.")
     cascade_stop_secs = 0.7 if skip_stt else 0.25

@@ -495,7 +495,7 @@ async def websocket_endpoint(
     system_instruction: Optional[str] = None,
     tts: bool = False,
     tts_voice: str = "en-US-Chirp3-HD-Aoede",
-    tts_model: str = "gemini-3.8-flash-tts",
+    tts_model: str = "gemini-3.8-flash-lite-tts",
     tts_pace: float = 0.80,
     tts_style: Optional[str] = None,
     tts_accent: Optional[str] = None,
@@ -503,7 +503,7 @@ async def websocket_endpoint(
     tts_pace_label: Optional[str] = None,
     tts_voice_prompt: Optional[str] = None,
     llm_model: str = "gemini-3.5-flash-lite",
-    stt_model: str = "gemini-3.5-transcribe-live-aistudio",
+    stt_model: str = "gemini-transcribe-live-1-aistudio",
     stt_language: str = "en-US",
     tools: Optional[str] = None,
     skip_stt: bool = False,
@@ -1057,6 +1057,17 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
         for field in ("tts_style", "tts_accent", "tts_pitch", "tts_pace_label", "tts_voice_prompt", "voice_style"):
             if field in body and body[field]:
                 params_dict[field] = body[field]
+        if bot_type == "tts-llm-stt":
+            from agent import validate_tts_model
+            import voice_profiles as _vp
+
+            effective_tts_model = validate_tts_model(params_dict.get("tts_model"))
+            effective_tts_voice = params_dict.get("tts_voice") or ""
+            if _vp.is_gemini_clone_voice(effective_tts_voice) and not _vp.supports_gemini_clone(effective_tts_model):
+                raise ValueError(
+                    f"Gemini cloned voices require an AI Studio Gemini 3.8 TTS model (not supported on {effective_tts_model}). "
+                    "Select a prebuilt or Voice Library voice, or switch to an AI Studio Gemini 3.8 TTS model."
+                )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid session configuration: {exc}")
 
@@ -1873,8 +1884,8 @@ async def vobiz_websocket_endpoint(
         else:
             await pipeline_runner(
                 websocket,
-                stt_model=session.stt_model or "gemini-3.5-transcribe-live-aistudio",
-                tts_model=session.tts_model or "gemini-3.8-flash-tts",
+                stt_model=session.stt_model or "gemini-transcribe-live-1-aistudio",
+                tts_model=session.tts_model or "gemini-3.8-flash-lite-tts",
                 tts_voice=session.voice or "Gemini-Clone-Female",
                 tts_pace=1.0,
                 llm_model=session.model or "gemini-3.5-flash-lite",

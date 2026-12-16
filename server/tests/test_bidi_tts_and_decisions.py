@@ -139,7 +139,7 @@ class TestDecisionsV2ConfigAndPricing(unittest.TestCase):
         bidi_card = cascade_pricing.rate_card("tts", "gemini-3.8-flash-lite-tts-bidi", "vertex", at="2026-12-16")
         self.assertEqual((bidi_card["text_in"], bidi_card["audio_out"]), ("0.50", "6.00"))
         self.assertTrue(tts_script.is_gemini_38_tts("gemini-3.8-flash-lite-tts-bidi"))
-        self.assertTrue(voice_profiles.supports_gemini_clone("gemini-3.8-flash-lite-tts-bidi"))
+        self.assertFalse(voice_profiles.supports_gemini_clone("gemini-3.8-flash-lite-tts-bidi"))
         # Negative case: unrelated model stays unsupported.
         self.assertFalse(tts_script.is_gemini_38_tts("gemini-3.1-flash-tts-preview"))
         self.assertFalse(voice_profiles.supports_gemini_clone("google-tts"))
@@ -322,15 +322,42 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(e.turn_complete for e in events))
         self.assertTrue(any(e.pcm == tone for e in events))
 
-    async def test_vertex_bidi_service_falls_back_to_sse_on_clone_key_1007(self):
+    async def test_vertex_bidi_rejects_clone_voice_and_never_falls_back_to_aistudio(self):
         import agent
-        from types import SimpleNamespace
-        import websockets
+        from pipecat.frames.frames import ErrorFrame
+        import websockets.exceptions
         from websockets.frames import Close
 
+        # 1. Both VertexBidiGeminiTTSService and explicit Vertex CustomVertexGeminiTTSService reject clone keys.
+        with self.assertRaises(ValueError):
+            agent.VertexBidiGeminiTTSService(
+                project_id="proj-1",
+                voice_id="Gemini-Clone-Male",
+                voice_key="voicekey_OTHER_PROJECT_KEY",
+                bidi_pool=BidiTTSWarmPool(project_id="proj-1", token_provider=_FakeTokenProvider()),
+            )
+        with self.assertRaises(ValueError):
+            agent.VertexBidiGeminiTTSService(
+                project_id="proj-1",
+                voice_id="Gemini-Clone-Female",
+                bidi_pool=BidiTTSWarmPool(project_id="proj-1", token_provider=_FakeTokenProvider()),
+            )
+        with self.assertRaises(ValueError):
+            agent.CustomVertexGeminiTTSService(
+                project_id="proj-1",
+                location="us-central1",
+                voice_id="Gemini-Clone-Male",
+                model="gemini-3.1-flash-tts-preview",
+                voice_key="voicekey_OTHER_PROJECT_KEY",
+            )
+
+        # 2. On Vertex setup error (e.g. 403), VertexBidi emits ErrorFrame and never calls AI Studio / super().run_tts.
+        dials = {"n": 0}
+
         async def fail_connect(url, **kwargs):
+            dials["n"] += 1
             return _FakeWebSocket(
-                [websockets.exceptions.ConnectionClosedError(Close(1007, "Failed to decrypt Voice Replication Key"), None)],
+                [websockets.exceptions.ConnectionClosedError(Close(1007, "403 permission denied"), None)],
                 send_setup_ok=False,
             )
 
@@ -341,31 +368,28 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         )
         svc = agent.VertexBidiGeminiTTSService(
             project_id="proj-1",
-            voice_id="Gemini-Clone-Male",
-            voice_key="voicekey_OTHER_PROJECT_KEY",
+            voice_id="Puck",
             bidi_pool=pool,
         )
-        sse_pcm = _pcm_tone(2000, 0.15)
-        sse_calls = []
-
-        async def fake_sse_stream(*, model, contents, config):
-            sse_calls.append(model)
-            async def _gen():
-                yield SimpleNamespace(
-                    usage_metadata={"prompt_token_count": 4, "candidates_token_count": 8, "total_token_count": 12},
-                    candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=sse_pcm))]))],
-                )
-            return _gen()
-
-        svc._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=fake_sse_stream)))
-        svc._cascade_meter = cascade_pricing.CascadeCostLedger("sess-fb")
-        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
-            frames = [f async for f in svc.run_tts("Hello from fallback", "ctx-1")]
+        self.assertFalse(svc._is_aistudio)
+        self.assertIsNone(svc._client)
+        self.assertEqual(svc._cost_provider, "vertex")
+        with patch.object(agent, "publish_cost", AsyncMock()), \
+             patch.object(agent.CustomVertexGeminiTTSService, "run_tts") as super_run:
+            frames = [f async for f in svc.run_tts("Hello from Vertex", "ctx-1")]
+            super_run.assert_not_called()
         self.assertTrue(svc._bidi_disabled)
-        self.assertEqual(sse_calls, ["gemini-3.8-flash-lite-tts"])
-        self.assertTrue(len(frames) >= 1)
-        # Clone voice key must stay intact for AI Studio SSE fallback.
-        self.assertEqual(svc._voice_key, "voicekey_OTHER_PROJECT_KEY")
+        self.assertEqual(len(frames), 1)
+        self.assertIsInstance(frames[0], ErrorFrame)
+        self.assertIn("Vertex Bidi TTS error", frames[0].error)
+        dials_after_first = dials["n"]
+        # Subsequent turn fails fast with ErrorFrame, 0 extra dials, never calls AI Studio.
+        with patch.object(agent, "publish_cost", AsyncMock()), \
+             patch.object(agent.CustomVertexGeminiTTSService, "run_tts") as super_run:
+            frames2 = [f async for f in svc.run_tts("Second turn", "ctx-2")]
+            super_run.assert_not_called()
+        self.assertEqual(dials["n"], dials_after_first)
+        self.assertIsInstance(frames2[0], ErrorFrame)
         await svc._close_client()
 
     async def test_sse_runaway_abort_closes_stream_and_greeting_cache_hits(self):
@@ -614,16 +638,21 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rec["complete"])
         self.assertIn("runaway silence guard", rec["issue"])
 
-        # 4. Transient acquire TimeoutError must NOT permanently disable Bidi; discard() bumps revision; decision stage shown.
+        # 4. Transient acquire TimeoutError emits ErrorFrame without disabling Bidi or calling AI Studio; discard() bumps revision; decision stage shown.
+        from pipecat.frames.frames import ErrorFrame
+
         async def timeout_connect(url, **kwargs):
             raise asyncio.TimeoutError("blip")
 
         pool_t = BidiTTSWarmPool(project_id="p-t", token_provider=_FakeTokenProvider(), connect_fn=timeout_connect)
         svc_t = agent.VertexBidiGeminiTTSService(project_id="p-t", voice_id="Puck", bidi_pool=pool_t)
-        svc_t._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=lambda **kw: fallback_sse(**kw))))
-        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
-            _ = [f async for f in svc_t.run_tts("Transient test reply", "ctx-t")]
+        with patch.object(agent, "publish_cost", AsyncMock()), \
+             patch.object(agent.CustomVertexGeminiTTSService, "run_tts") as super_run:
+            t_frames = [f async for f in svc_t.run_tts("Transient test reply", "ctx-t")]
+            super_run.assert_not_called()
         self.assertFalse(svc_t._bidi_disabled)
+        self.assertEqual(len(t_frames), 1)
+        self.assertIsInstance(t_frames[0], ErrorFrame)
 
         ledger = cascade_pricing.CascadeCostLedger("sess-aux")
         k_tmp = ledger.begin("tts", "gemini-3.8-flash-lite-tts", "vertex")
@@ -644,7 +673,9 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
             prepare_short_tts_input,
         )
 
-        # 1. Stream-phase INVALID_ARGUMENT on shared Puck must NOT poison User B.
+        # 1. Stream-phase INVALID_ARGUMENT on shared Puck emits ErrorFrame and must NOT poison User B.
+        from pipecat.frames.frames import ErrorFrame
+
         async def bad_stream_connect(url, **kwargs):
             return _FakeWebSocket([
                 json.dumps({"error": {"code": 400, "message": "INVALID_ARGUMENT: bad style"}}),
@@ -658,20 +689,17 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
                 json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": base64.b64encode(_pcm_tone(1000, 0.2)).decode(), "mimeType": "audio/pcm;rate=24000"}}]}, "turnComplete": True}}),
             ])
 
-        async def ok_sse(*, model, contents, config):
-            async def _gen():
-                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_tone(800, 0.2)))]))])
-            return _gen()
-
         svc_a = agent.VertexBidiGeminiTTSService(
             project_id="p-share",
             voice_id="Puck",
             bidi_pool=BidiTTSWarmPool(project_id="p-share", token_provider=_FakeTokenProvider(), connect_fn=bad_stream_connect),
         )
-        svc_a._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=ok_sse)))
-        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
-            _ = [f async for f in svc_a.run_tts("Bad turn test reply", "ctx-a")]
+        with patch.object(agent, "publish_cost", AsyncMock()), \
+             patch.object(agent.CustomVertexGeminiTTSService, "run_tts") as super_run:
+            a_frames = [f async for f in svc_a.run_tts("Bad turn test reply", "ctx-a")]
+            super_run.assert_not_called()
         self.assertFalse(svc_a._bidi_disabled)
+        self.assertIsInstance(a_frames[0], ErrorFrame)
 
         svc_b = agent.VertexBidiGeminiTTSService(
             project_id="p-share",
@@ -685,7 +713,7 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         await svc_a._bidi_pool.close_all()
         await svc_b._bidi_pool.close_all()
 
-        # 2. 2 consecutive transient failures disable Bidi for this session; success resets counter.
+        # 2. Transient timeout leaves Bidi enabled so next healthy turn recovers (no silent AI Studio fallback).
         async def timeout_connect(url, **kwargs):
             raise asyncio.TimeoutError("brownout")
 
@@ -694,21 +722,16 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
             voice_id="Puck",
             bidi_pool=BidiTTSWarmPool(project_id="p-cb", token_provider=_FakeTokenProvider(), connect_fn=timeout_connect),
         )
-        svc_cb._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=ok_sse)))
-        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
-            _ = [f async for f in svc_cb.run_tts("First brownout line", "ctx-1")]
+        with patch.object(agent, "publish_cost", AsyncMock()), \
+             patch.object(agent.CustomVertexGeminiTTSService, "run_tts") as super_run:
+            f1 = [f async for f in svc_cb.run_tts("First brownout line", "ctx-1")]
+            super_run.assert_not_called()
+            self.assertIsInstance(f1[0], ErrorFrame)
             self.assertFalse(svc_cb._bidi_disabled)
-            # A successful turn resets the counter back to 0.
             svc_cb._bidi_pool._connect_fn = ok_stream_connect
-            _ = [f async for f in svc_cb.run_tts("Recovery line ok", "ctx-ok")]
-            self.assertEqual(svc_cb._consecutive_bidi_failures, 0)
-            svc_cb._bidi_pool._connect_fn = timeout_connect
+            f_ok = [f async for f in svc_cb.run_tts("Recovery line ok", "ctx-ok")]
+            self.assertTrue(any(not isinstance(f, ErrorFrame) for f in f_ok))
             await svc_cb._bidi_pool.close_all()
-            svc_cb._bidi_pool.reopen()
-            _ = [f async for f in svc_cb.run_tts("Second brownout 1", "ctx-2a")]
-            self.assertFalse(svc_cb._bidi_disabled)
-            _ = [f async for f in svc_cb.run_tts("Second brownout 2", "ctx-2b")]
-            self.assertTrue(svc_cb._bidi_disabled)
 
         # 3. _mark_fatal drains queued warm sockets; closed pool does not trigger SSE fallback.
         warmed_ws = []
@@ -727,15 +750,9 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pool_q._pools), 0)
         self.assertTrue(all(w.closed for w in warmed_ws))
 
-        # 3b. Closed pool during acquire does not trigger SSE fallback.
+        # 3b. Closed pool during acquire returns cleanly without calling super().run_tts or yielding ErrorFrame.
         async def _collect(agen):
             return [f async for f in agen]
-
-        sse_hit = {"n": 0}
-
-        async def counting_sse(**kw):
-            sse_hit["n"] += 1
-            return await ok_sse(**kw)
 
         acq_started = asyncio.Event()
         release_acq = asyncio.Event()
@@ -747,13 +764,14 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
 
         pool_c = BidiTTSWarmPool(project_id="p-close", token_provider=_FakeTokenProvider(), connect_fn=slow_connect)
         svc_c = agent.VertexBidiGeminiTTSService(project_id="p-close", voice_id="Puck", bidi_pool=pool_c)
-        svc_c._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=counting_sse)))
-        t = asyncio.create_task(_collect(svc_c.run_tts("Shutdown during acquire", "ctx-c")))
-        await acq_started.wait()
-        pool_c._closed = True
-        release_acq.set()
-        await t
-        self.assertEqual(sse_hit["n"], 0)
+        with patch.object(agent.CustomVertexGeminiTTSService, "run_tts") as super_run:
+            t = asyncio.create_task(_collect(svc_c.run_tts("Shutdown during acquire", "ctx-c")))
+            await acq_started.wait()
+            pool_c._closed = True
+            release_acq.set()
+            closed_frames = await t
+            super_run.assert_not_called()
+        self.assertEqual(closed_frames, [])
         await pool_c.close_all()
 
         # 3c. Out-of-band barge-in (ConnectionClosedOK) during Group 1 must not dial Group 2.
@@ -783,7 +801,7 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         svc_bi._use_speech_style = True
         svc_bi_ref.append(svc_bi)
         with patch.object(agent, "publish_cost", AsyncMock()):
-            _ = [f async for f in svc_bi.run_tts("[calm] First part here. [excited] Second part here.", "ctx-bi")]
+            _ = [f async for f in svc_bi.run_tts("[[calm]] First part here. [[excited]] Second part here.", "ctx-bi")]
         self.assertEqual(group_dials["n"], 1)
         await svc_bi._bidi_pool.close_all()
 

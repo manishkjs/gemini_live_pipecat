@@ -62,8 +62,8 @@ class TestModelRouting(unittest.TestCase):
         self.assertEqual(validate_stt_model("chirp_3"), "chirp_3")
         self.assertEqual(validate_stt_model("chirp_2"), "chirp_2")
         self.assertEqual(validate_stt_model("latest_long"), "latest_long")
-        # Fallback for unknown defaults to gemini-3.5-transcribe-live-aistudio
-        self.assertEqual(validate_stt_model("unknown_stt"), "gemini-3.5-transcribe-live-aistudio")
+        # Fallback for unknown defaults to gemini-transcribe-live-1-aistudio
+        self.assertEqual(validate_stt_model("unknown_stt"), "gemini-transcribe-live-1-aistudio")
 
     def test_llm_model_validation(self):
         from agent import build_cascade_thinking_config, supports_cascade_audio_input
@@ -109,7 +109,7 @@ class TestModelRouting(unittest.TestCase):
         self.assertEqual(validate_tts_model("gemini-2.5-flash-lite-preview-tts"), "gemini-2.5-flash-lite-preview-tts")
         self.assertEqual(validate_tts_model("gemini-2.5-flash-preview-tts"), "gemini-2.5-flash-preview-tts")
         self.assertEqual(validate_tts_model("google-tts"), "google-tts")
-        self.assertEqual(validate_tts_model("unknown_tts"), "gemini-3.8-flash-tts")
+        self.assertEqual(validate_tts_model("unknown_tts"), "gemini-3.8-flash-lite-tts")
 
     def test_live_model_gateway_routing(self):
         from agent_live import resolve_live_model_gateway, build_thinking_config

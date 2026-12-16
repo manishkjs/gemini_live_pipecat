@@ -405,9 +405,9 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   voice: "Gemini-Clone-Female",
   language: "hi-IN",
   instructions: "",
-  sttModel: "gemini-3.5-transcribe-live-aistudio",
+  sttModel: "gemini-transcribe-live-1-aistudio",
   llmModel: "gemini-3.5-flash-lite",
-  ttsModel: "gemini-3.8-flash-tts",
+  ttsModel: "gemini-3.8-flash-lite-tts",
   ttsPace: 1.0,
   ttsStyle: "Empathetic",
   ttsAccent: "Indian",
@@ -647,8 +647,8 @@ export const CASCADE_STT_MODEL_GROUPS: { label: string; options: [string, string
   {
     label: "AI Studio (Gemini Live STT)",
     options: [
-      ["gemini-transcribe-live-1-aistudio", "gemini-transcribe-live-1 (AI Studio · GA)"],
-      ["gemini-3.5-transcribe-live-aistudio", "gemini-3.5-transcribe-live (AI Studio - Default)"],
+      ["gemini-transcribe-live-1-aistudio", "gemini-transcribe-live-1 (AI Studio · GA - Default)"],
+      ["gemini-3.5-transcribe-live-aistudio", "gemini-3.5-transcribe-live (AI Studio)"],
     ],
   },
 ];
@@ -714,12 +714,12 @@ export const CASCADE_TTS_MODEL_GROUPS: { label: string; options: [string, string
     label: "AI Studio (Gemini 3.8 TTS)",
     options: [
       [
-        "gemini-3.8-flash-tts",
-        `gemini-3.8-flash-tts (AI Studio Voice Design - ${_isGemini38TtsPromoToday ? "$0.50/$9.00" : "$1.00/$18.00"} - Default)`,
+        "gemini-3.8-flash-lite-tts",
+        `gemini-3.8-flash-lite-tts (AI Studio - ${_isGemini38TtsPromoToday ? "$0.50/$6.00" : "$1.00/$12.00"} - Default)`,
       ],
       [
-        "gemini-3.8-flash-lite-tts",
-        `gemini-3.8-flash-lite-tts (AI Studio Budget - ${_isGemini38TtsPromoToday ? "$0.50/$6.00" : "$1.00/$12.00"})`,
+        "gemini-3.8-flash-tts",
+        `gemini-3.8-flash-tts (AI Studio Voice Design - ${_isGemini38TtsPromoToday ? "$0.50/$9.00" : "$1.00/$18.00"})`,
       ],
     ],
   },
@@ -728,7 +728,7 @@ export const CASCADE_TTS_MODEL_GROUPS: { label: string; options: [string, string
     options: [
       [
         "gemini-3.8-flash-lite-tts-bidi",
-        `gemini-3.8-flash-lite-tts (Vertex Bidi WS - Fast - ${_isGemini38TtsPromoToday ? "$0.50/$6.00" : "$1.00/$12.00"})`,
+        `gemini-3.8-flash-lite-tts (Vertex Bidi WS - Prebuilt/Library Voices - ${_isGemini38TtsPromoToday ? "$0.50/$6.00" : "$1.00/$12.00"})`,
       ],
       ["gemini-3.1-flash-tts-preview", "gemini-3.1-flash-tts-preview (Vertex AI)"],
       ["gemini-2.5-flash-lite-preview-tts", "gemini-2.5-flash-lite-preview-tts (Vertex AI)"],
@@ -1071,6 +1071,12 @@ export function fallbackHeadline(kind: "avatar" | "voice", name: string, code: s
 }
 
 export function supportsGeminiClone(ttsModel: string): boolean {
+  const raw = (ttsModel || "").trim();
+  if (raw.endsWith("-bidi")) return false;
+  return GEMINI_CLONE_TTS_MODELS.includes(raw.replace(/-aistudio$/, ""));
+}
+
+export function supportsGemini38LibraryVoices(ttsModel: string): boolean {
   return GEMINI_CLONE_TTS_MODELS.includes(
     (ttsModel || "").replace(/-aistudio$/, "").replace(/-bidi$/, ""),
   );
@@ -1106,7 +1112,10 @@ export function reconcileVoiceForEngine(
   if (isClonedVoice(settings.voice) || isLiveCustomVoice(settings.voice) || settings.voice.includes("Chirp")) {
     return supportsGeminiClone(settings.ttsModel) ? fallback : nonCloneFallback;
   }
-  if ((isGeminiClonedVoice(settings.voice) || isLibraryVoice(settings.voice)) && !supportsGeminiClone(settings.ttsModel)) {
+  if (isGeminiClonedVoice(settings.voice) && !supportsGeminiClone(settings.ttsModel)) {
+    return nonCloneFallback;
+  }
+  if (isLibraryVoice(settings.voice) && !supportsGemini38LibraryVoices(settings.ttsModel)) {
     return nonCloneFallback;
   }
   return settings.voice;
@@ -1475,7 +1484,9 @@ export function buildConnectRequest(settings: SessionSettings) {
   // logs, or the in-app diagnostics buffer.
   if (isGeminiClonedVoice(settings.voice) && settings.engine === "cascade") {
     if (!supportsGeminiClone(settings.ttsModel)) {
-      throw new Error("Select gemini-3.8-flash-tts or gemini-3.8-flash-lite-tts to use the Gemini 3.8 cloned voice.");
+      throw new Error(
+        "Gemini cloned voices require an AI Studio gemini-3.8-flash-lite-tts or gemini-3.8-flash-tts model (not supported on Vertex AI).",
+      );
     }
   }
   if (isLiveCustomVoice(settings.voice)) {

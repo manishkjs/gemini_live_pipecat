@@ -163,7 +163,11 @@ def is_gemini_clone_voice(voice: Optional[str]) -> bool:
 
 
 def supports_gemini_clone(tts_model: Optional[str]) -> bool:
-    clean = (tts_model or "").removesuffix("-aistudio").removesuffix("-bidi")
+    """True only for AI Studio Gemini 3.8 TTS models (not Vertex Bidi or other Vertex models)."""
+    raw = (tts_model or "").strip()
+    if raw.endswith("-bidi"):
+        return False
+    clean = raw.removesuffix("-aistudio")
     return clean in GEMINI_CLONE_TTS_MODELS
 
 
