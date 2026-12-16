@@ -3399,6 +3399,7 @@ async def run_agent(
         emotion_observer = AudioEmotionObserver(
             enabled=emotion_enabled,
             record_utterance_audio=bool(ignore_background),
+            delegate_to_background_gate=bool(emotion_enabled and ignore_background),
             session_id=current_session_id(),
             project_id=project_id,
             cost_meter=cost_meter,
@@ -3409,6 +3410,7 @@ async def run_agent(
                 enabled=True,
                 project_id=project_id,
                 persona_hint=persona_summary,
+                include_emotion=bool(emotion_enabled),
             )
             if ignore_background
             else None

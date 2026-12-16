@@ -386,6 +386,7 @@ class AudioEmotionObserver(FrameProcessor):
         timeout: float = DEFAULT_TIMEOUT_SECS,
         classifier: BaseClassifier | None = None,
         record_utterance_audio: bool = False,
+        delegate_to_background_gate: bool = False,
         cost_meter: Any = None,
         **kwargs: Any,
     ) -> None:
@@ -395,7 +396,9 @@ class AudioEmotionObserver(FrameProcessor):
         self._sample_rate = 16000
         self._model_name = resolved_model
         self._timeout_secs = timeout
-        self._record_utterance_audio = bool(record_utterance_audio)
+        self._delegate_to_background_gate = bool(enabled and delegate_to_background_gate)
+        # Keep utterance-ID and audio tracking active when delegating to the gate.
+        self._record_utterance_audio = bool(record_utterance_audio or self._delegate_to_background_gate)
         self._cost_meter = cost_meter
         self._owns_classifier = False
         self._classifier: BaseClassifier | None = None
@@ -403,7 +406,7 @@ class AudioEmotionObserver(FrameProcessor):
         self._key_ready = asyncio.Event()
         self._key_ready.set()
 
-        if enabled:
+        if enabled and not self._delegate_to_background_gate:
             if classifier is not None:
                 self._classifier = classifier
             elif api_key is not None:
@@ -473,6 +476,7 @@ class AudioEmotionObserver(FrameProcessor):
         self._last_completed_utterance_id = 0
         self._completed_utterance_had_transcript = False
         self._transcribed_utterance_ids: deque[int] = deque(maxlen=64)
+        self._pending_external_emotions: deque[dict[str, Any]] = deque(maxlen=8)
         self._last_raw_utterance_audio: bytes | None = None
         self._last_raw_utterance_id: int = 0
         self._request_seq = 0
@@ -610,6 +614,7 @@ class AudioEmotionObserver(FrameProcessor):
 
     async def cleanup(self) -> None:
         """Cancel pending background reads and close owned classifier client."""
+        self._pending_external_emotions.clear()
         await self._cancel_pending_tasks()
         if self._owns_classifier and self._classifier is not None:
             try:
@@ -650,6 +655,7 @@ class AudioEmotionObserver(FrameProcessor):
             return
 
         if isinstance(frame, (EndFrame, CancelFrame)):
+            self._pending_external_emotions.clear()
             await self._cancel_pending_tasks()
             await self.push_frame(frame, direction)
             return
@@ -724,6 +730,20 @@ class AudioEmotionObserver(FrameProcessor):
         )
         self._pre_roll.clear()
         self._last_interim_at = now
+        if self._pending_external_emotions:
+            pending = self._pending_external_emotions.popleft()
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._spawn_background_task(
+                self.record_external_result(
+                    utterance_id=self._utterance_id,
+                    **pending,
+                ),
+                name=f"emotion_ext_{self._utterance_id}",
+                interim=False,
+            )
 
     def _finish_utterance(self, trim_tail_secs: float = 0.0) -> None:
         if not self._speaking:
@@ -955,53 +975,18 @@ class AudioEmotionObserver(FrameProcessor):
             ):
                 return
 
-            final_choice, raw_choice, confidence, top3 = _resolve_emotion_choice(
-                emotion_answer
-            )
-            descriptor = EMOTION_BY_KEY[final_choice]
             latency_ms = int(round((time.perf_counter() - started) * 1000))
-            self._latest_emitted_seq = max(self._latest_emitted_seq, seq)
-            top3_str = ",".join(f"{k}:{v:.2f}" for k, v in top3)
-
-            logger.debug(
-                "[EmotionPerception] session={} utt={} emotion={} raw={} ({:.0%}) top3=[{}] clip={:.2f}s interim={} latency={}ms tok={}/{}",
-                self._session_id or "-",
-                utterance_id,
-                descriptor.key,
-                raw_choice,
-                confidence,
-                top3_str,
-                clip_secs,
-                interim,
-                latency_ms,
-                input_tokens,
-                output_tokens,
-            )
-            payload = {
-                "type": "user_emotion",
-                "session_id": self._session_id,
-                "utterance_id": utterance_id,
-                "seq": seq,
-                "emotion": descriptor.key,
-                "emoji": descriptor.emoji,
-                "title": descriptor.title,
-                "confidence": round(max(0.0, min(1.0, confidence)), 3),
-                "interim": interim,
-                "latency_ms": latency_ms,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "total_input_tokens": self._total_input_tokens,
-                "total_output_tokens": self._total_output_tokens,
-                "model": self._classifier.model or DEFAULT_DECISION_MODEL,
-            }
-            await self.push_frame(
-                OutputTransportMessageUrgentFrame(
-                    message={
-                        "label": "rtvi-ai",
-                        "type": "server-message",
-                        "data": payload,
-                    }
-                )
+            await self._emit_emotion_answer(
+                emotion_answer=emotion_answer,
+                utterance_id=utterance_id,
+                seq=seq,
+                interim=interim,
+                clip_secs=clip_secs,
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                model_id=(self._classifier.model if self._classifier else None) or self._model_name or DEFAULT_DECISION_MODEL,
+                combined_pass=False,
             )
         except asyncio.CancelledError:
             raise
@@ -1012,3 +997,138 @@ class AudioEmotionObserver(FrameProcessor):
         finally:
             if interim:
                 self._interim_in_flight = False
+
+    def enqueue_external_result(
+        self,
+        *,
+        emotion_answer: ChoiceResult,
+        clip_secs: float,
+        latency_ms: int,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        model: str | None = None,
+    ) -> None:
+        """Queue a single-pass Decisions emotion result for the next utterance start."""
+        self._pending_external_emotions.append(
+            {
+                "emotion_answer": emotion_answer,
+                "clip_secs": clip_secs,
+                "latency_ms": latency_ms,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "model": model,
+            }
+        )
+
+    async def record_external_result(
+        self,
+        *,
+        emotion_answer: ChoiceResult,
+        utterance_id: int | None,
+        clip_secs: float,
+        latency_ms: int,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        model: str | None = None,
+    ) -> None:
+        """Emit an emotion result produced by a combined background-gate Decisions call."""
+        self._request_seq += 1
+        seq = self._request_seq
+        resolved_utt = int(utterance_id) if utterance_id and int(utterance_id) > 0 else (
+            self._utterance_id or self._last_completed_utterance_id
+        )
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        self._total_input_tokens += in_tok
+        self._total_output_tokens += out_tok
+        model_id = model or self._model_name or DEFAULT_DECISION_MODEL
+        if self._cost_meter is not None:
+            self._cost_meter.begin(
+                "emotion",
+                model_id,
+                "gemini",
+                "global",
+                complete=True,
+                usage={
+                    "prompt_token_count": in_tok,
+                    "response_token_count": out_tok,
+                    "total_token_count": in_tok + out_tok,
+                    "audio_seconds": round(max(0.0, float(clip_secs)), 3),
+                },
+            )
+        await self._emit_emotion_answer(
+            emotion_answer=emotion_answer,
+            utterance_id=resolved_utt,
+            seq=seq,
+            interim=False,
+            clip_secs=clip_secs,
+            latency_ms=latency_ms,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            model_id=model_id,
+            combined_pass=True,
+        )
+
+    async def _emit_emotion_answer(
+        self,
+        *,
+        emotion_answer: ChoiceResult,
+        utterance_id: int,
+        seq: int,
+        interim: bool,
+        clip_secs: float,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+        model_id: str,
+        combined_pass: bool,
+    ) -> None:
+        final_choice, raw_choice, confidence, top3 = _resolve_emotion_choice(
+            emotion_answer
+        )
+        descriptor = EMOTION_BY_KEY[final_choice]
+        self._latest_emitted_seq = max(self._latest_emitted_seq, seq)
+        top3_str = ",".join(f"{k}:{v:.2f}" for k, v in top3)
+
+        logger.debug(
+            "[EmotionPerception] session={} utt={} emotion={} raw={} ({:.0%}) top3=[{}] clip={:.2f}s interim={} combined={} latency={}ms tok={}/{}",
+            self._session_id or "-",
+            utterance_id,
+            descriptor.key,
+            raw_choice,
+            confidence,
+            top3_str,
+            clip_secs,
+            interim,
+            combined_pass,
+            latency_ms,
+            input_tokens,
+            output_tokens,
+        )
+        payload = {
+            "type": "user_emotion",
+            "session_id": self._session_id,
+            "utterance_id": utterance_id,
+            "seq": seq,
+            "emotion": descriptor.key,
+            "emoji": descriptor.emoji,
+            "title": descriptor.title,
+            "confidence": round(max(0.0, min(1.0, confidence)), 3),
+            "interim": interim,
+            "latency_ms": latency_ms,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_input_tokens": self._total_input_tokens,
+            "total_output_tokens": self._total_output_tokens,
+            "model": model_id,
+            "combined_pass": combined_pass,
+        }
+        await self.push_frame(
+            OutputTransportMessageUrgentFrame(
+                message={
+                    "label": "rtvi-ai",
+                    "type": "server-message",
+                    "data": payload,
+                }
+            )
+        )

@@ -73,6 +73,7 @@ from pipecat.processors.frame_processor import (
 
 from processors.emotion_perception import (
     DEFAULT_DECISION_MODEL,
+    EMOTION_QUESTION,
     resolve_decision_api_key_async,
     resolve_decision_model,
 )
@@ -157,6 +158,7 @@ class BackgroundSpeechDecision:
     output_tokens: int = 0
     utterance_id: int | None = None
     utterance_ids: tuple[int, ...] = ()
+    emotion_result: ChoiceResult | None = None
 
     def with_utterance_ids(
         self,
@@ -183,6 +185,7 @@ class BackgroundSpeechDecision:
             output_tokens=self.output_tokens,
             utterance_id=resolved_id,
             utterance_ids=valid_ids,
+            emotion_result=self.emotion_result,
         )
 
     def with_utterance_id(self, utterance_id: int | None) -> BackgroundSpeechDecision:
@@ -224,6 +227,7 @@ class BackgroundSpeechEvaluator:
         project_id: str | None = None,
         classifier: BaseClassifier | None = None,
         persona_hint: str = "",
+        include_emotion: bool = False,
     ) -> None:
         self.enabled = bool(enabled)
         self._ignore_threshold = max(0.5, min(0.99, float(ignore_threshold)))
@@ -231,6 +235,7 @@ class BackgroundSpeechEvaluator:
         self._model = resolve_decision_model(model)
         self._project_id = project_id
         self._persona_hint = (persona_hint or "").strip()
+        self._include_emotion = bool(include_emotion)
         self._classifier: BaseClassifier | None = classifier
         self._owns_classifier = False
         self._classifier_setup_done = False
@@ -444,12 +449,16 @@ class BackgroundSpeechEvaluator:
             has_audio=has_usable_audio,
         )
 
+        questions: dict[str, Any] = {"addressed": ADDRESSED_TO_ASSISTANT_QUESTION}
+        if self._include_emotion and has_usable_audio:
+            questions["emotion"] = EMOTION_QUESTION
+
         remaining_timeout = max(0.1, self._timeout_secs - (time.monotonic() - t0))
         try:
             results = await asyncio.wait_for(
                 self._classifier.ask(
                     state=state,
-                    questions={"addressed": ADDRESSED_TO_ASSISTANT_QUESTION},
+                    questions=questions,
                     inputs=inputs,
                 ),
                 timeout=remaining_timeout,
@@ -483,6 +492,9 @@ class BackgroundSpeechEvaluator:
                     f"Unexpected Decisions result type: {type(addressed_result).__name__}"
                 )
 
+            raw_emotion = results.get("emotion")
+            emotion_result = raw_emotion if isinstance(raw_emotion, ChoiceResult) else None
+
             self._consecutive_failures = 0
             return BackgroundSpeechDecision(
                 should_respond=should_respond,
@@ -494,6 +506,7 @@ class BackgroundSpeechEvaluator:
                 audio_duration_secs=audio_dur_secs,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
+                emotion_result=emotion_result,
             )
         except asyncio.TimeoutError:
             elapsed_ms = int(round((time.monotonic() - t0) * 1000))
@@ -631,6 +644,7 @@ class LiveBackgroundSpeechGate(FrameProcessor):
         self,
         evaluator: BackgroundSpeechEvaluator,
         *,
+        emotion_observer: Any = None,
         get_last_bot_utterance: Callable[[], str] | None = None,
         on_ignored_barge_in: Callable[[], Any] | None = None,
         max_buffer_secs: float = MAX_BUFFER_SECS,
@@ -640,6 +654,7 @@ class LiveBackgroundSpeechGate(FrameProcessor):
     ) -> None:
         super().__init__(**kwargs)
         self._evaluator = evaluator
+        self._emotion_observer = emotion_observer
         self._get_last_bot_utterance = get_last_bot_utterance
         self._on_ignored_barge_in = on_ignored_barge_in
         self._max_buffer_secs = max(1.0, float(max_buffer_secs))
@@ -708,6 +723,33 @@ class LiveBackgroundSpeechGate(FrameProcessor):
                 }
             )
         )
+
+    async def _forward_combined_emotion(self, decision: BackgroundSpeechDecision) -> None:
+        obs = self._emotion_observer
+        if obs is None or not decision.should_respond or decision.emotion_result is None:
+            return
+        model_id = getattr(getattr(self._evaluator, "classifier", None), "model", None) or getattr(
+            self._evaluator, "_model", DEFAULT_DECISION_MODEL
+        )
+        if self._held_start_frame is not None and hasattr(obs, "enqueue_external_result"):
+            obs.enqueue_external_result(
+                emotion_answer=decision.emotion_result,
+                clip_secs=decision.audio_duration_secs,
+                latency_ms=decision.latency_ms,
+                input_tokens=decision.input_tokens,
+                output_tokens=decision.output_tokens,
+                model=model_id,
+            )
+        elif hasattr(obs, "record_external_result"):
+            await obs.record_external_result(
+                emotion_answer=decision.emotion_result,
+                utterance_id=decision.utterance_id,
+                clip_secs=decision.audio_duration_secs,
+                latency_ms=decision.latency_ms,
+                input_tokens=decision.input_tokens,
+                output_tokens=decision.output_tokens,
+                model=model_id,
+            )
 
     async def _notify_ignored_barge_in(self) -> None:
         if not self._turn_interrupted_bot or self._on_ignored_barge_in is None:
@@ -840,6 +882,7 @@ class LiveBackgroundSpeechGate(FrameProcessor):
                 await self._emit_decision(decision)
                 if decision.should_respond:
                     self._pass_through_turn = True
+                    await self._forward_combined_emotion(decision)
                     await self._flush_held_turn(direction, stop_frame=None)
                 else:
                     await self._notify_ignored_barge_in()
@@ -880,6 +923,7 @@ class LiveBackgroundSpeechGate(FrameProcessor):
                     decision.input_tokens,
                     decision.output_tokens,
                 )
+                await self._forward_combined_emotion(decision)
                 await self._flush_held_turn(direction, stop_frame=frame)
             else:
                 await self._notify_ignored_barge_in()
@@ -1040,6 +1084,25 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                 }
             )
         )
+        obs = self._emotion_observer
+        if (
+            obs is not None
+            and decision.should_respond
+            and decision.emotion_result is not None
+            and hasattr(obs, "record_external_result")
+        ):
+            model_id = getattr(getattr(self._evaluator, "classifier", None), "model", None) or getattr(
+                self._evaluator, "_model", DEFAULT_DECISION_MODEL
+            )
+            await obs.record_external_result(
+                emotion_answer=decision.emotion_result,
+                utterance_id=decision.utterance_id,
+                clip_secs=decision.audio_duration_secs,
+                latency_ms=decision.latency_ms,
+                input_tokens=decision.input_tokens,
+                output_tokens=decision.output_tokens,
+                model=model_id,
+            )
 
     def _finish_ignored_turn(self, turn_origin: Any) -> None:
         if turn_origin is not None and hasattr(turn_origin, "finish"):

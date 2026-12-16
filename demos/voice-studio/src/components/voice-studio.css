@@ -3483,8 +3483,8 @@
 
 .wn-dialog {
   position: relative;
-  width: min(580px, 52vw);
-  max-height: min(86dvh, 640px);
+  width: min(620px, 92vw);
+  max-height: min(86dvh, 680px);
   background: var(--bg-2);
   border: 1px solid var(--line-2);
   border-radius: var(--r-xl);
@@ -3496,6 +3496,7 @@
 }
 
 .wn-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -3564,12 +3565,88 @@
   border-color: var(--line-2);
 }
 
-.wn-list {
-  list-style: none;
-  padding: var(--sp-2) var(--sp-6);
+.wn-timeline {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: var(--sp-4) var(--sp-6);
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
+  gap: var(--sp-5);
+  outline: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-2) transparent;
+}
+
+.wn-timeline::-webkit-scrollbar {
+  width: 6px;
+}
+
+.wn-timeline::-webkit-scrollbar-thumb {
+  background: var(--line-2);
+  border-radius: 999px;
+}
+
+.wn-release {
+  position: relative;
+  padding-left: 18px;
+  border-left: 1px solid var(--line-2);
+}
+
+.wn-release-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.wn-release-dot {
+  position: absolute;
+  left: -5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 2px solid var(--ink-3);
+}
+
+.wn-release-dot.is-latest {
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+.wn-release-date {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+
+.wn-release-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--live-soft);
+  border: 1px solid var(--live-line);
+  color: var(--live-ink);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.wn-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .wn-row {
@@ -3637,6 +3714,7 @@
 }
 
 .wn-footer {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
