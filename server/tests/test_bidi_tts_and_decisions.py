@@ -825,6 +825,104 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         guard.feed(_pcm_tone(1500, 0.4))
         self.assertFalse(guard.should_abort)
 
+    async def test_single_pass_decisions_combines_addressed_and_emotion(self):
+        from types import SimpleNamespace
+        from pipecat.classifiers.base_classifier import ChoiceResult
+        from pipecat.frames.frames import VADUserStartedSpeakingFrame
+
+        # 1. Delegated AudioEmotionObserver creates NO classifier of its own, keeps recording enabled.
+        with patch.object(emotion_perception, "GoogleDecisionsClassifier") as clf_cls:
+            obs = emotion_perception.AudioEmotionObserver(
+                enabled=True,
+                delegate_to_background_gate=True,
+                api_key="fake-key",
+                session_id="sess-1p",
+                cost_meter=cascade_pricing.CascadeCostLedger("sess-1p"),
+            )
+            clf_cls.assert_not_called()
+        self.assertIsNone(obs._classifier)
+        self.assertFalse(obs.is_usable)
+        self.assertTrue(obs._record_utterance_audio)
+
+        # 2. Evaluator with include_emotion=True sends 1 single ask() call with both questions.
+        ask_calls = []
+        usage_box = SimpleNamespace(input_tokens=0, output_tokens=0)
+
+        class _FakeClassifier:
+            model = "gemini-decision-2"
+            client = SimpleNamespace(usage=usage_box)
+
+            async def ask(self, *, state, questions, inputs=()):
+                ask_calls.append((list(questions.keys()), len(inputs)))
+                usage_box.input_tokens += 240
+                return {
+                    "addressed": ChoiceResult(choice="assistant", confidence=0.95, probabilities={"assistant": 0.95, "side_talk": 0.05}),
+                    "emotion": ChoiceResult(choice="calm", confidence=0.82, probabilities={"calm": 0.82, "frustrated": 0.18}),
+                }
+
+        ev = background_speech_gate.BackgroundSpeechEvaluator(
+            enabled=True,
+            classifier=_FakeClassifier(),
+            include_emotion=True,
+        )
+        pcm_16k = _pcm_tone(1500, 0.5, sample_rate=16000)
+        dec = await ev.evaluate(transcript="Check my balance", audio_pcm=pcm_16k, sample_rate=16000)
+        self.assertEqual(ask_calls, [(["addressed", "emotion"], 1)])
+        self.assertTrue(dec.should_respond)
+        self.assertIsNotNone(dec.emotion_result)
+        self.assertEqual(dec.emotion_result.choice, "calm")
+        dec_tagged = dec.with_utterance_ids(7)
+        self.assertIs(dec_tagged.emotion_result, dec.emotion_result)
+
+        # 3. CascadeBackgroundSpeechGate emits user_emotion on respond (combined_pass=True) and suppresses on ignore.
+        pushed = []
+
+        async def capture_push(frame, *a, **kw):
+            pushed.append(frame)
+
+        obs.push_frame = capture_push
+        gate = background_speech_gate.CascadeBackgroundSpeechGate(ev, emotion_observer=obs)
+        gate.push_frame = AsyncMock()
+        await gate._emit_decision(dec_tagged)
+        self.assertEqual(len(pushed), 1)
+        data = pushed[0].message["data"]
+        self.assertEqual(data["type"], "user_emotion")
+        self.assertEqual(data["utterance_id"], 7)
+        self.assertEqual(data["emotion"], "calm")
+        self.assertTrue(data["combined_pass"])
+        self.assertEqual(data["model"], "gemini-decision-2")
+        self.assertEqual(len(obs._cost_meter.records), 1)
+
+        pushed.clear()
+        ignored = background_speech_gate.BackgroundSpeechDecision(
+            should_respond=False,
+            addressed_probability=0.1,
+            background_probability=0.9,
+            latency_ms=40,
+            reason="side_talk",
+            emotion_result=dec.emotion_result,
+        )
+        await gate._emit_decision(ignored)
+        self.assertEqual(pushed, [])
+
+        # 4. LiveBackgroundSpeechGate queues emotion before flushing VAD start, flushed with next utterance_id.
+        obs2 = emotion_perception.AudioEmotionObserver(enabled=True, delegate_to_background_gate=True)
+        pushed2 = []
+
+        async def cap2(frame, *a, **kw):
+            pushed2.append(frame)
+
+        obs2.push_frame = cap2
+        live_gate = background_speech_gate.LiveBackgroundSpeechGate(ev, emotion_observer=obs2)
+        live_gate._held_start_frame = VADUserStartedSpeakingFrame()
+        await live_gate._forward_combined_emotion(dec)
+        self.assertEqual(len(pushed2), 0)
+        obs2._begin_utterance()
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(pushed2), 1)
+        self.assertEqual(pushed2[0].message["data"]["utterance_id"], 1)
+        self.assertTrue(pushed2[0].message["data"]["combined_pass"])
+
 
 if __name__ == "__main__":
     unittest.main()

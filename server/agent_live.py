@@ -3318,6 +3318,8 @@ async def _run_agent_live_session(
 
     emotion_observer = AudioEmotionObserver(
         enabled=emotion_enabled,
+        record_utterance_audio=bool(ignore_background and emotion_enabled),
+        delegate_to_background_gate=bool(emotion_enabled and ignore_background),
         session_id=current_session_id(),
         project_id=project_id,
     )
@@ -3344,9 +3346,11 @@ async def _run_agent_live_session(
             timeout_secs=LIVE_DEFAULT_TIMEOUT_SECS,
             project_id=project_id,
             persona_hint=persona_summary,
+            include_emotion=bool(emotion_enabled),
         )
         bg_gate = LiveBackgroundSpeechGate(
             bg_evaluator,
+            emotion_observer=emotion_observer if emotion_enabled else None,
             get_last_bot_utterance=_last_live_bot_utterance,
             on_ignored_barge_in=llm.clear_pending_filler_after_ignored_turn,
             pre_roll_secs=(
