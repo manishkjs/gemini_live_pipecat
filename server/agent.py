@@ -1843,6 +1843,8 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
         self._bidi_model = base_model
         self._bidi_location = resolve_bidi_location(has_custom_voice=bool(self._voice_key))
         self._bidi_disabled = not bool(self._project_id)
+        self._consecutive_bidi_failures = 0
+        self._max_consecutive_bidi_failures = 2
         self._active_bidi_ws = None
         self._strict_short_cap = _env_flag("GEMINI_BIDI_TTS_STRICT_SHORT_CAP", default=False)
         self._bidi_pool = bidi_pool or BidiTTSWarmPool(
@@ -1874,6 +1876,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
     async def start(self, frame: StartFrame):
         await super().start(frame)
         self._bidi_disabled = not bool(self._project_id)
+        self._consecutive_bidi_failures = 0
         self._bidi_pool.reopen()
         self._schedule_bidi_warm()
 
@@ -2015,10 +2018,13 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                         replenish=True,
                     )
                 except Exception as exc:
+                    if getattr(self._bidi_pool, "closed", False):
+                        all_groups_complete = False
+                        break
                     if not yielded_any:
-                        fatal = is_fatal_bidi_error(exc) or (
-                            bool(self._voice_key) and self._is_voice_key_error(exc)
-                        )
+                        is_setup_fatal = is_fatal_bidi_error(exc)
+                        is_vk_fatal = bool(self._voice_key) and self._is_voice_key_error(exc)
+                        fatal = is_setup_fatal or is_vk_fatal
                         logger.warning(
                             "[BidiTTS] Acquire failed (fatal={}): {}; falling back to HTTP SSE",
                             fatal,
@@ -2026,13 +2032,22 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                         )
                         if fatal:
                             self._bidi_disabled = True
-                            if not isinstance(exc, BidiFatalError):
+                            if is_vk_fatal and not is_setup_fatal and not isinstance(exc, BidiFatalError):
                                 self._bidi_pool.mark_fatal(
                                     self._bidi_location,
                                     self._bidi_voice_id(),
                                     self._bidi_model,
                                     str(exc),
                                     max_output_tokens=max_tok,
+                                    global_scope=True,
+                                )
+                        else:
+                            self._consecutive_bidi_failures += 1
+                            if self._consecutive_bidi_failures >= self._max_consecutive_bidi_failures:
+                                self._bidi_disabled = True
+                                logger.warning(
+                                    "[BidiTTS] Disabling Bidi for this session after {} consecutive failures",
+                                    self._consecutive_bidi_failures,
                                 )
                         fallback_to_sse = True
                         break
@@ -2089,6 +2104,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                                 cache_capture.extend(pcm)
                             if not yielded_any:
                                 yielded_any = True
+                                self._consecutive_bidi_failures = 0
                                 await self.stop_ttfb_metrics()
                             resp_id = getattr(self, "_current_response_id", None)
                             for i in range(0, len(pcm), chunk_size):
@@ -2096,6 +2112,9 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                                 if resp_id and hasattr(audio_frame, "metadata"):
                                     audio_frame.metadata["response_id"] = resp_id
                                 yield audio_frame
+                    if self._active_bidi_ws is not lease.ws:
+                        all_groups_complete = False
+                        break
                     if trimmer is not None:
                         rem = trimmer.flush()
                         if rem:
@@ -2103,6 +2122,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                                 cache_capture.extend(rem)
                             if not yielded_any:
                                 yielded_any = True
+                                self._consecutive_bidi_failures = 0
                                 await self.stop_ttfb_metrics()
                             resp_id = getattr(self, "_current_response_id", None)
                             for i in range(0, len(rem), chunk_size):
@@ -2124,27 +2144,34 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                 except Exception as exc:
                     was_interrupted = self._active_bidi_ws is not lease.ws
                     bg_close_ws(lease.ws)
-                    if was_interrupted:
+                    if was_interrupted or getattr(self._bidi_pool, "closed", False):
                         all_groups_complete = False
                         break
                     if not yielded_any:
-                        fatal = is_fatal_bidi_error(exc) or (
-                            bool(self._voice_key) and self._is_voice_key_error(exc)
-                        )
+                        voice_key_fatal = bool(self._voice_key) and self._is_voice_key_error(exc)
                         logger.warning(
-                            "[BidiTTS] Stream failed before audio (fatal={}): {}; falling back to HTTP SSE",
-                            fatal,
+                            "[BidiTTS] Stream failed before audio (voice_key_fatal={}): {}; falling back to HTTP SSE",
+                            voice_key_fatal,
                             redact_sensitive(str(exc)),
                         )
-                        if fatal:
+                        if voice_key_fatal:
                             self._bidi_disabled = True
-                            if not isinstance(exc, BidiFatalError):
-                                self._bidi_pool.mark_fatal(
-                                    self._bidi_location,
-                                    self._bidi_voice_id(),
-                                    self._bidi_model,
-                                    str(exc),
-                                    max_output_tokens=max_tok,
+                            self._bidi_pool.mark_fatal(
+                                self._bidi_location,
+                                self._bidi_voice_id(),
+                                self._bidi_model,
+                                str(exc),
+                                max_output_tokens=max_tok,
+                                global_scope=True,
+                            )
+                        else:
+                            # Never globally blacklist shared voices on per-turn content errors.
+                            self._consecutive_bidi_failures += 1
+                            if self._consecutive_bidi_failures >= self._max_consecutive_bidi_failures:
+                                self._bidi_disabled = True
+                                logger.warning(
+                                    "[BidiTTS] Disabling Bidi for this session after {} consecutive failures",
+                                    self._consecutive_bidi_failures,
                                 )
                         fallback_to_sse = True
                         break

@@ -80,11 +80,21 @@ def apply_cosine_fade_out_pcm16(
 
 
 def count_spoken_words(text: str) -> int:
-    """Count spoken alphanumeric/Devanagari tokens after removing inline markup."""
+    """Count spoken tokens after removing inline markup (CJK-aware)."""
     spoken = _MARKUP_TAG_RE.sub(" ", text or "").strip()
     if not spoken:
         return 0
-    return sum(1 for word in spoken.split() if _SPOKEN_TOKEN_RE.search(word))
+    total = 0
+    for word in spoken.split():
+        cjk_count = len(_CJK_CHAR_RE.findall(word))
+        if cjk_count:
+            total += max(1, math.ceil(cjk_count / 2.5))
+            rest = _CJK_CHAR_RE.sub("", word)
+            if _SPOKEN_TOKEN_RE.search(rest):
+                total += 1
+        elif _SPOKEN_TOKEN_RE.search(word):
+            total += 1
+    return total
 
 
 def compute_max_tts_duration_s(text: str, *, hard_cap_s: float = 120.0) -> float:
@@ -98,8 +108,7 @@ def compute_max_tts_duration_s(text: str, *, hard_cap_s: float = 120.0) -> float
     compact = re.sub(r"\s+", "", spoken)
     digits = sum(1 for ch in compact if ch.isdigit())
     non_digits = len(compact) - digits
-    cjk_chars = len(_CJK_CHAR_RE.findall(compact))
-    est = 1.8 + 0.55 * max(1, words) + 0.55 * digits + 0.08 * non_digits + 0.25 * cjk_chars
+    est = 1.8 + 0.55 * max(1, words) + 0.55 * digits + 0.08 * non_digits
     cap = max(2.8, float(hard_cap_s))
     return float(min(cap, max(2.8, est)))
 
@@ -131,8 +140,11 @@ def bidi_max_output_tokens_bucket(text: str, *, strict_short_cap: bool = False) 
     When ``strict_short_cap`` is True, 1-2 word lines use 125 tokens (~5 s).
     """
     words = count_spoken_words(text)
-    if strict_short_cap and 0 < words <= 2:
+    has_digits = any(ch.isdigit() for ch in (text or ""))
+    if strict_short_cap and not has_digits and 0 < words <= 2 and compute_max_tts_duration_s(text) <= 4.0:
         return BIDI_SHORT_MAX_OUTPUT_TOKENS
+    if has_digits and sum(1 for ch in (text or "") if ch.isdigit()) >= 30:
+        return None
     if words <= BIDI_NORMAL_WORD_CEILING:
         return BIDI_NORMAL_MAX_OUTPUT_TOKENS
     return None
@@ -154,7 +166,7 @@ def prepare_short_tts_input(
         if clean_style:
             if "whisper" not in clean_style.lower():
                 clean_style = _SHORT_STRETCH_STYLE_RE.sub("", clean_style)
-                clean_style = re.sub(r"\s*,\s*,+", ", ", clean_style)
+                clean_style = re.sub(r"\s*(?:,\s*){2,}", ", ", clean_style)
                 clean_style = re.sub(r"\s+", " ", clean_style).strip(" ,;-")
             if len(clean_style) > max_short_style_chars:
                 cut = clean_style[:max_short_style_chars]
@@ -171,7 +183,7 @@ class TTSAudioRunawayGuard:
     ``should_abort`` becomes ``True`` and a short cosine-faded tail is emitted.
 
     - Short utterances (<= 2 words): 900 ms exact-zero / 1400 ms dead-air abort.
-    - Multi-word utterances (> 2 words): 1500 ms exact-zero / 2200 ms dead-air abort.
+    - Multi-word utterances (> 2 words): 2500 ms exact-zero / 3000 ms dead-air abort.
     - Quiet/whisper styles: lowers RMS floor from 35 to 12 to preserve whispers.
     """
 
@@ -200,10 +212,10 @@ class TTSAudioRunawayGuard:
         self._hard_cap_s = max(2.8, float(hard_cap_s))
         is_short = 0 < count_spoken_words(text) <= 2
         self.max_exact_zero_tail_ms = float(
-            max_exact_zero_tail_ms if max_exact_zero_tail_ms is not None else (900.0 if is_short else 1500.0)
+            max_exact_zero_tail_ms if max_exact_zero_tail_ms is not None else (900.0 if is_short else 2500.0)
         )
         self.max_trailing_silence_ms = float(
-            max_trailing_silence_ms if max_trailing_silence_ms is not None else (1400.0 if is_short else 2200.0)
+            max_trailing_silence_ms if max_trailing_silence_ms is not None else (1400.0 if is_short else 3000.0)
         )
         self.max_leading_silence_ms = float(max_leading_silence_ms)
         self.silence_rms_threshold = float(
@@ -245,9 +257,9 @@ class TTSAudioRunawayGuard:
             is_short = 0 < count_spoken_words(text) <= 2
             self.max_audio_s = compute_max_tts_duration_s(text, hard_cap_s=cap)
             if not self._explicit_zero_ms:
-                self.max_exact_zero_tail_ms = 900.0 if is_short else 1500.0
+                self.max_exact_zero_tail_ms = 900.0 if is_short else 2500.0
             if not self._explicit_trail_ms:
-                self.max_trailing_silence_ms = 1400.0 if is_short else 2200.0
+                self.max_trailing_silence_ms = 1400.0 if is_short else 3000.0
         if style and not self._explicit_rms and _QUIET_STYLE_RE.search(style):
             self.silence_rms_threshold = min(self.silence_rms_threshold, 12.0)
 
@@ -445,7 +457,7 @@ def trim_runaway_silence_pcm16(
 def is_cacheable_short_greeting(text: str) -> bool:
     """True for 1-2 word greetings/fillers eligible for the RAM greeting cache."""
     clean = (text or "").strip()
-    if not clean or len(clean) > 40:
+    if not clean or len(clean) > 40 or any(ch.isdigit() for ch in clean):
         return False
     # Space-less CJK sentences split as 1 whitespace token; cap CJK length.
     if len(_CJK_CHAR_RE.findall(clean)) > 6:
@@ -453,9 +465,14 @@ def is_cacheable_short_greeting(text: str) -> bool:
     return 1 <= count_spoken_words(clean) <= 2
 
 
+def _hash_key_part(value: str) -> str:
+    """Hash cache-key components so raw voice keys or caller text stay out of RAM keys."""
+    return hashlib.sha256((value or "").strip().encode("utf-8")).hexdigest()[:24]
+
+
 def _hash_voice_id(voice: str) -> str:
     """Hash voice identifiers so raw replicated voice keys never live in cache keys."""
-    return hashlib.sha256((voice or "").strip().encode("utf-8")).hexdigest()[:24]
+    return _hash_key_part(voice)
 
 
 class GreetingBackchannelCache:
@@ -483,8 +500,8 @@ class GreetingBackchannelCache:
         return (
             (model or "").strip().lower(),
             _hash_voice_id(voice),
-            (text or "").strip().lower(),
-            (style or "").strip().lower(),
+            _hash_key_part((text or "").strip().lower()),
+            _hash_key_part((style or "").strip().lower()),
             max(8000, int(sample_rate or DEFAULT_SAMPLE_RATE)),
             (language or "").strip().lower(),
             (transport or "").strip().lower(),

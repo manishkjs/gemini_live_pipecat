@@ -180,6 +180,8 @@ class TestTTSReliability(unittest.TestCase):
         self.assertGreater(len(resumed), len(_pcm_tone(2000, 1.50)))
         guard.mark_input_complete(text="This is a longer multi-chunk reply.")
         guard.feed(_pcm_zeros(1.60))
+        self.assertFalse(guard.should_abort)
+        guard.feed(_pcm_zeros(1.10))
         self.assertTrue(guard.should_abort)
 
     def test_runaway_guard_whisper_floor_and_max_duration_cap(self):
@@ -632,6 +634,178 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         snap = ledger.snapshot()
         self.assertEqual([a["stage"] for a in snap["auxiliary_stages"]], ["decision"])
         self.assertEqual(Decimal(snap["auxiliary_stages"][0]["known_usd"]), Decimal("0.0001"))
+
+    async def test_r2_regressions_no_global_poison_circuit_breaker_and_cjk(self):
+        import agent
+        from types import SimpleNamespace
+        from processors.tts_reliability import (
+            TTSAudioRunawayGuard,
+            is_cacheable_short_greeting,
+            prepare_short_tts_input,
+        )
+
+        # 1. Stream-phase INVALID_ARGUMENT on shared Puck must NOT poison User B.
+        async def bad_stream_connect(url, **kwargs):
+            return _FakeWebSocket([
+                json.dumps({"error": {"code": 400, "message": "INVALID_ARGUMENT: bad style"}}),
+            ])
+
+        dials_b = {"n": 0}
+
+        async def ok_stream_connect(url, **kwargs):
+            dials_b["n"] += 1
+            return _FakeWebSocket([
+                json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": base64.b64encode(_pcm_tone(1000, 0.2)).decode(), "mimeType": "audio/pcm;rate=24000"}}]}, "turnComplete": True}}),
+            ])
+
+        async def ok_sse(*, model, contents, config):
+            async def _gen():
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_tone(800, 0.2)))]))])
+            return _gen()
+
+        svc_a = agent.VertexBidiGeminiTTSService(
+            project_id="p-share",
+            voice_id="Puck",
+            bidi_pool=BidiTTSWarmPool(project_id="p-share", token_provider=_FakeTokenProvider(), connect_fn=bad_stream_connect),
+        )
+        svc_a._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=ok_sse)))
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            _ = [f async for f in svc_a.run_tts("Bad turn test reply", "ctx-a")]
+        self.assertFalse(svc_a._bidi_disabled)
+
+        svc_b = agent.VertexBidiGeminiTTSService(
+            project_id="p-share",
+            voice_id="Puck",
+            bidi_pool=BidiTTSWarmPool(project_id="p-share", token_provider=_FakeTokenProvider(), connect_fn=ok_stream_connect),
+        )
+        with patch.object(agent, "publish_cost", AsyncMock()):
+            _ = [f async for f in svc_b.run_tts("Healthy turn reply", "ctx-b")]
+        self.assertGreaterEqual(dials_b["n"], 1)
+        self.assertFalse(svc_b._bidi_disabled)
+        await svc_a._bidi_pool.close_all()
+        await svc_b._bidi_pool.close_all()
+
+        # 2. 2 consecutive transient failures disable Bidi for this session; success resets counter.
+        async def timeout_connect(url, **kwargs):
+            raise asyncio.TimeoutError("brownout")
+
+        svc_cb = agent.VertexBidiGeminiTTSService(
+            project_id="p-cb",
+            voice_id="Puck",
+            bidi_pool=BidiTTSWarmPool(project_id="p-cb", token_provider=_FakeTokenProvider(), connect_fn=timeout_connect),
+        )
+        svc_cb._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=ok_sse)))
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            _ = [f async for f in svc_cb.run_tts("First brownout line", "ctx-1")]
+            self.assertFalse(svc_cb._bidi_disabled)
+            # A successful turn resets the counter back to 0.
+            svc_cb._bidi_pool._connect_fn = ok_stream_connect
+            _ = [f async for f in svc_cb.run_tts("Recovery line ok", "ctx-ok")]
+            self.assertEqual(svc_cb._consecutive_bidi_failures, 0)
+            svc_cb._bidi_pool._connect_fn = timeout_connect
+            await svc_cb._bidi_pool.close_all()
+            svc_cb._bidi_pool.reopen()
+            _ = [f async for f in svc_cb.run_tts("Second brownout 1", "ctx-2a")]
+            self.assertFalse(svc_cb._bidi_disabled)
+            _ = [f async for f in svc_cb.run_tts("Second brownout 2", "ctx-2b")]
+            self.assertTrue(svc_cb._bidi_disabled)
+
+        # 3. _mark_fatal drains queued warm sockets; closed pool does not trigger SSE fallback.
+        warmed_ws = []
+
+        async def track_connect(url, **kwargs):
+            ws = _FakeWebSocket([])
+            warmed_ws.append(ws)
+            return ws
+
+        pool_q = BidiTTSWarmPool(project_id="p-q", target_pool_size=2, token_provider=_FakeTokenProvider(), connect_fn=track_connect)
+        pool_q.schedule_warm("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(warmed_ws), 2)
+        pool_q.mark_fatal("global", "Puck", "gemini-3.8-flash-lite-tts", "403 denied", global_scope=False, max_output_tokens=500)
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(pool_q._pools), 0)
+        self.assertTrue(all(w.closed for w in warmed_ws))
+
+        # 3b. Closed pool during acquire does not trigger SSE fallback.
+        async def _collect(agen):
+            return [f async for f in agen]
+
+        sse_hit = {"n": 0}
+
+        async def counting_sse(**kw):
+            sse_hit["n"] += 1
+            return await ok_sse(**kw)
+
+        acq_started = asyncio.Event()
+        release_acq = asyncio.Event()
+
+        async def slow_connect(url, **kwargs):
+            acq_started.set()
+            await release_acq.wait()
+            return _FakeWebSocket([])
+
+        pool_c = BidiTTSWarmPool(project_id="p-close", token_provider=_FakeTokenProvider(), connect_fn=slow_connect)
+        svc_c = agent.VertexBidiGeminiTTSService(project_id="p-close", voice_id="Puck", bidi_pool=pool_c)
+        svc_c._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=counting_sse)))
+        t = asyncio.create_task(_collect(svc_c.run_tts("Shutdown during acquire", "ctx-c")))
+        await acq_started.wait()
+        pool_c._closed = True
+        release_acq.set()
+        await t
+        self.assertEqual(sse_hit["n"], 0)
+        await pool_c.close_all()
+
+        # 3c. Out-of-band barge-in (ConnectionClosedOK) during Group 1 must not dial Group 2.
+        group_dials = {"n": 0}
+        svc_bi_ref = []
+
+        async def barge_connect(url, **kwargs):
+            group_dials["n"] += 1
+            if group_dials["n"] == 1:
+                class _BargeWS(_FakeWebSocket):
+                    async def recv(self):
+                        import websockets.exceptions
+                        from websockets.frames import Close
+                        if not self._setup_sent:
+                            return await super().recv()
+                        if svc_bi_ref:
+                            svc_bi_ref[0]._active_bidi_ws = None
+                        raise websockets.exceptions.ConnectionClosedOK(Close(1000, "barge"), None)
+                return _BargeWS([])
+            return _FakeWebSocket([])
+
+        svc_bi = agent.VertexBidiGeminiTTSService(
+            project_id="p-bi",
+            voice_id="Puck",
+            bidi_pool=BidiTTSWarmPool(project_id="p-bi", token_provider=_FakeTokenProvider(), connect_fn=barge_connect),
+        )
+        svc_bi._use_speech_style = True
+        svc_bi_ref.append(svc_bi)
+        with patch.object(agent, "publish_cost", AsyncMock()):
+            _ = [f async for f in svc_bi.run_tts("[calm] First part here. [excited] Second part here.", "ctx-bi")]
+        self.assertEqual(group_dials["n"], 1)
+        await svc_bi._bidi_pool.close_all()
+
+        # 4. Greeting cache excludes digits & hashes text; strict_short_cap skips digits; CJK uncapped; commas & pauses.
+        self.assertFalse(is_cacheable_short_greeting("OTP 482913"))
+        self.assertFalse(is_cacheable_short_greeting("+919876543210"))
+        cache = GreetingBackchannelCache(max_entries=8)
+        self.assertTrue(cache.put("m", "Puck", "SecretGreeting", "warm", _pcm_tone(1000, 0.25)))
+        for k in cache._store:
+            self.assertNotIn("secretgreeting", str(k).lower())
+            self.assertNotIn("warm", str(k).lower())
+        self.assertEqual(bidi_max_output_tokens_bucket("+919876543210", strict_short_cap=True), BIDI_NORMAL_MAX_OUTPUT_TOKENS)
+        jp_long = "あ" * 192
+        self.assertIsNone(bidi_max_output_tokens_bucket(jp_long))
+        _, cleaned_style = prepare_short_tts_input("Hello...", "calm, slow, unhurried, conversational")
+        self.assertEqual(cleaned_style, "calm, conversational")
+        guard = TTSAudioRunawayGuard(text="This is a multi word reply with a pause", sample_rate=24000)
+        guard.feed(_pcm_tone(1500, 0.5))
+        guard.feed(_pcm_zeros(1.6))
+        self.assertFalse(guard.should_abort)
+        guard.feed(_pcm_tone(1500, 0.4))
+        self.assertFalse(guard.should_abort)
 
 
 if __name__ == "__main__":

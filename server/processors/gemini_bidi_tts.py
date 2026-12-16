@@ -373,6 +373,11 @@ class BidiTTSWarmPool:
         self._closed = False
         self._fatal_keys: dict[_PoolKey, str] = {}
 
+    @property
+    def closed(self) -> bool:
+        """True once ``close_all()`` has been called (until ``reopen()``)."""
+        return self._closed
+
     def reopen(self) -> None:
         """Allow warming again when a TTS service instance is restarted."""
         self._closed = False
@@ -395,24 +400,41 @@ class BidiTTSWarmPool:
         reason: str,
         *,
         max_output_tokens: Optional[int] = None,
+        global_scope: bool = False,
     ) -> None:
-        """Record a permanent failure for a voice/model key (local + process-wide TTL)."""
-        self._mark_fatal((region, voice, model, max_output_tokens), redact_sensitive(str(reason)))
+        """Record a permanent failure for a voice/model key (optionally process-wide)."""
+        self._mark_fatal(
+            (region, voice, model, max_output_tokens),
+            redact_sensitive(str(reason)),
+            global_scope=global_scope,
+        )
 
-    def _mark_fatal(self, key: _PoolKey, reason: str) -> None:
+    def _mark_fatal(self, key: _PoolKey, reason: str, *, global_scope: bool = True) -> None:
         if len(self._fatal_keys) > self.max_keys * 2:
             self._fatal_keys.clear()
+        region, voice, model, _ = key
         self._fatal_keys[key] = reason
-        if self._use_global_fatal_cache:
-            region, voice, model, _ = key
+        if global_scope and self._use_global_fatal_cache:
             _record_global_fatal(self.project_id, region, voice, model, reason)
+        if global_scope:
+            matching_pool_keys = [k for k in list(self._pools) if k[:3] == (region, voice, model)]
+            matching_inflight_keys = [k for k in list(self._inflight) if k[:3] == (region, voice, model)]
+        else:
+            matching_pool_keys = [key] if key in self._pools else []
+            matching_inflight_keys = [key] if key in self._inflight else []
+        for pk in matching_pool_keys:
+            queue = self._pools.pop(pk, None)
+            if queue:
+                while queue:
+                    bg_close_ws(queue.popleft()["ws"])
         try:
             current = asyncio.current_task()
         except RuntimeError:
             current = None
-        for task in list(self._inflight.get(key, ())):
-            if task is not current and not task.done():
-                task.cancel()
+        for ik in matching_inflight_keys:
+            for task in list(self._inflight.get(ik, ())):
+                if task is not current and not task.done():
+                    task.cancel()
 
     async def _open(
         self,
@@ -555,7 +577,7 @@ class BidiTTSWarmPool:
             else:
                 logger.debug("[BidiTTS] Background warm failed ({}): {}", region, msg)
             return
-        if self._closed or not is_ws_open(entry["ws"]):
+        if self._closed or self._fatal_reason(key) is not None or not is_ws_open(entry["ws"]):
             bg_close_ws(entry["ws"])
             return
         queue = self._prune(key)
