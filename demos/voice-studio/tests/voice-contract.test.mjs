@@ -84,6 +84,7 @@ test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cas
   const {
     isGeminiClonedVoice,
     isLiveCustomVoice,
+    supportsGemini38LibraryVoices,
     supportsGeminiClone,
     isClonedVoice,
     reconcileVoiceForEngine,
@@ -138,7 +139,9 @@ test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cas
   assert.equal(isClonedVoice('Gemini-Clone-Male'), false, 'must not be treated as a Chirp clone (which forces google-tts)');
   assert.equal(isClonedVoice('Custom-Live-Voice'), false);
   for (const m of ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']) assert.equal(supportsGeminiClone(m), true, m);
-  for (const m of ['google-tts', 'gemini-2.5-flash-preview-tts', 'gemini-3.1-flash-tts-preview']) assert.equal(supportsGeminiClone(m), false, m);
+  for (const m of ['gemini-3.8-flash-lite-tts-bidi', 'google-tts', 'gemini-2.5-flash-preview-tts', 'gemini-3.1-flash-tts-preview']) assert.equal(supportsGeminiClone(m), false, m);
+  assert.equal(supportsGemini38LibraryVoices('gemini-3.8-flash-lite-tts-bidi'), true);
+  assert.equal(supportsGemini38LibraryVoices('gemini-3.1-flash-tts-preview'), false);
 
   for (const ttsModel of ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']) {
     const { url, body } = buildConnectRequest({ ...settings, engine: 'cascade', ttsModel, voice: 'Gemini-Clone-Male' });
@@ -148,6 +151,10 @@ test('Gemini 3.8 cloned voices: Gemini-Clone-Male works in both Live 3.8 and Cas
     assert.equal(body.custom_voice_key, undefined);
   }
   assert.throws(() => buildConnectRequest({ ...settings, engine: 'cascade', ttsModel: 'google-tts', voice: 'Gemini-Clone-Male' }), /gemini-3\.8/);
+  assert.throws(() => buildConnectRequest({ ...settings, engine: 'cascade', ttsModel: 'gemini-3.8-flash-lite-tts-bidi', voice: 'Gemini-Clone-Female' }), /Vertex AI/);
+  assert.equal(reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'Gemini-Clone-Female', ttsModel: 'gemini-3.8-flash-lite-tts-bidi' }, 'cascade'), 'Aoede');
+  assert.equal(reconcileVoiceForEngine({ personaId: 'car-negotiator', voice: 'Gemini-Clone-Male', ttsModel: 'gemini-3.8-flash-lite-tts-bidi' }, 'cascade'), 'Puck');
+  assert.equal(reconcileVoiceForEngine({ personaId: 'debt-collector', voice: 'en-in-csagent-3', ttsModel: 'gemini-3.8-flash-lite-tts-bidi' }, 'cascade'), 'en-in-csagent-3');
 
   // Gemini-Clone-Male is also supported in Gemini Live 3.8 (via server-bundled manish_reference_24k.wav + ReplicatedVoiceConfig)
   const { url: liveCloneUrl, body: liveCloneBody } = buildConnectRequest({
@@ -566,9 +573,10 @@ test('visit counter targets /api/visits on configured backend and uses studio-ap
   assert.equal(buildVisitsUrl('https://voice.example.com/demo/'), 'https://voice.example.com/demo/api/visits');
   assert.equal(VISIT_COUNTER_LABEL, 'live studio visits');
   assert.equal(VISIT_COUNTER_LABEL.includes('since 30 Jul'), false);
-  assert.equal(DEFAULT_SETTINGS.ttsModel, 'gemini-3.8-flash-tts');
-  assert.equal(CASCADE_TTS_MODELS[0][0], 'gemini-3.8-flash-tts');
-  assert.equal(CASCADE_TTS_MODELS[1][0], 'gemini-3.8-flash-lite-tts');
+  assert.equal(DEFAULT_SETTINGS.sttModel, 'gemini-transcribe-live-1-aistudio');
+  assert.equal(DEFAULT_SETTINGS.ttsModel, 'gemini-3.8-flash-lite-tts');
+  assert.equal(CASCADE_TTS_MODELS[0][0], 'gemini-3.8-flash-lite-tts');
+  assert.equal(CASCADE_TTS_MODELS[1][0], 'gemini-3.8-flash-tts');
 });
 
 test('ambient sound mixer settings default to office at 10% with tool typing and omit params when off', async () => {
@@ -617,6 +625,35 @@ test('ambient sound mixer settings default to office at 10% with tool typing and
     assert.equal(onReq.url.searchParams.get('ambient_sound'), 'callcenter');
     assert.equal(onReq.url.searchParams.get('ambient_volume'), '0.18');
     assert.equal(onReq.url.searchParams.get('ambient_typing_on_tools'), 'true');
+  }
+});
+
+test('Gemini Transcribe Live 1 appears in both Vertex AI and AI Studio Cascade STT dropdown groups and serializes cleanly', async () => {
+  const { CASCADE_STT_MODEL_GROUPS } = await import('../src/lib/voice-session.ts');
+
+  const vertexGroup = CASCADE_STT_MODEL_GROUPS.find((g) => g.label.includes('Vertex AI'));
+  const aiStudioGroup = CASCADE_STT_MODEL_GROUPS.find((g) => g.label.includes('AI Studio'));
+  assert.ok(vertexGroup, 'Expected Vertex AI STT dropdown group');
+  assert.ok(aiStudioGroup, 'Expected AI Studio STT dropdown group');
+
+  assert.ok(
+    vertexGroup.options.some(([val]) => val === 'gemini-transcribe-live-1'),
+    'Expected gemini-transcribe-live-1 in Vertex AI STT group',
+  );
+  assert.ok(
+    aiStudioGroup.options.some(([val]) => val === 'gemini-transcribe-live-1-aistudio'),
+    'Expected gemini-transcribe-live-1-aistudio in AI Studio STT group',
+  );
+
+  for (const sttModel of ['gemini-transcribe-live-1', 'gemini-transcribe-live-1-aistudio']) {
+    const req = buildConnectRequest({
+      ...DEFAULT_SETTINGS,
+      backendUrl: 'https://voice.example.com',
+      engine: 'cascade',
+      sttModel,
+    });
+    assert.equal(req.url.searchParams.get('bot_type'), 'tts-llm-stt');
+    assert.equal(req.url.searchParams.get('stt_model'), sttModel);
   }
 });
 

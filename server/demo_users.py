@@ -13,10 +13,10 @@ import json
 import os
 import threading
 import time
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Mapping, Optional
 
+import iap_auth
 import visit_counter
 
 COLLECTION = "studio_daily_users"
@@ -38,7 +38,20 @@ def configure_store(path: Optional[str]) -> None:
 
 
 def googler_email(headers: Mapping[str, str]) -> Optional[str]:
-    """The IAP-authenticated email, or None when the request did not come through IAP."""
+    """Return the verified IAP email, or None when unauthenticated.
+
+    When ``IAP_AUDIENCE`` is configured, only a cryptographically verified
+    ``X-Goog-IAP-JWT-Assertion`` is accepted. On Cloud Run (``K_SERVICE`` set)
+    without ``IAP_AUDIENCE``, raw ``X-Goog-Authenticated-User-Email`` headers
+    are ignored (fail closed) unless ``ALLOW_UNVERIFIED_IAP_HEADER=1`` is set,
+    so callers hitting ``*.run.app`` directly cannot spoof daily usage records.
+    """
+    if iap_auth.is_iap_enforced():
+        return iap_auth.verify_iap_request(headers)
+    if os.environ.get("K_SERVICE"):
+        allow_unverified = (os.environ.get("ALLOW_UNVERIFIED_IAP_HEADER") or "").strip().lower()
+        if allow_unverified not in ("1", "true", "yes"):
+            return None
     raw = ""
     for key, value in headers.items():
         if str(key).lower() == IAP_EMAIL_HEADER:
@@ -103,15 +116,14 @@ def _firestore_record(email: str, kind: str, now: datetime, extras: Dict[str, st
             }
         ]
     }
-    req = urllib.request.Request(
-        f"https://firestore.googleapis.com/v1/{db_path}/documents:commit",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=3.0):
-            return True
+        resp = iap_auth.get_shared_http_client().post(
+            f"https://firestore.googleapis.com/v1/{db_path}/documents:commit",
+            content=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            timeout=3.0,
+        )
+        return resp.status_code < 400
     except Exception:
         return False
 

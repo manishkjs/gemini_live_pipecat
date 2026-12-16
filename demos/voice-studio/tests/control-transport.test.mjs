@@ -58,9 +58,9 @@ const TRANSPORT = {
 
   // Turn detection applies to both engines, with different meanings:
   // Cascade drops the VADProcessor; Live defers to Gemini's server-side
-  // endpointing. Either way the backend has to be told.
-  vad:                      { live: 'query:vad',                  cascade: 'query:vad',                   probe: false },
-  vadMode:                  { live: 'query:vad_mode',             cascade: 'query:vad_mode',              probe: 'silero' },
+  // endpointing when Split-Lane is turned off. Either way the backend has to be told.
+  vad:                      { live: 'query:vad',                  cascade: 'query:vad',                   probe: false, requires: { noiseLane: 'off' } },
+  vadMode:                  { live: 'query:vad_mode',             cascade: 'query:vad_mode',              probe: 'silero', requires: { noiseLane: 'off' } },
 
   // Cascade Gemini 3.8 TTS Voice Design parameters
   ttsStyle:                 { live: null,                         cascade: 'query:tts_style',             probe: 'Expressive' },
@@ -75,10 +75,14 @@ const TRANSPORT = {
   avatarCustomImage:        { live: 'body:avatar_custom_image',   cascade: null,                          probe: 'data:image/png;base64,iVBORw0KGgo=', requires: { avatarEnabled: true, avatarName: 'custom' } },
 
   // Pipecat 1.16 Google Decisions (`gemini-decision-1`) caller vocal emotion perception (default ON)
-  emotionPerception:        { live: 'query:emotion_enabled',      cascade: 'query:emotion_enabled',       probe: false },
+  emotionPerception:        { live: 'query:emotion_enabled',      cascade: 'query:emotion_enabled',       probe: true },
 
   // Pipecat 1.16 Google Decisions (`gemini-decision-1`) background speech & side-talk gate (default OFF)
   ignoreBackground:         { live: 'query:ignore_background',    cascade: 'query:ignore_background',     probe: true },
+
+  // Split-lane audio denoising for both Gemini Live and Cascade (default SPLIT; denoiser active when noiseLane != 'off')
+  noiseLane:                { live: 'query:noise_lane',           cascade: 'query:noise_lane',            probe: 'inline' },
+  denoiser:                 { live: 'query:denoiser',             cascade: 'query:denoiser',              probe: 'dpdfnet', requires: { noiseLane: 'split' } },
 
   // Gemini 4 Live vocal delivery style & proactive audio controls
   voiceStyle:               { live: 'query:voice_style',          cascade: null,                          probe: 'Warm and neutral delivery', requires: { model: 'gemini-4-live' } },

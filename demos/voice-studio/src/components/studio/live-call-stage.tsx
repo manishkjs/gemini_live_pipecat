@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { GlassButton, GlassCard } from "@/components/liquid-glass";
 import type { VoiceStudio } from "@/hooks/use-voice-session";
 import {
   buildPostCallSummary,
@@ -12,9 +13,11 @@ import {
 } from "@/lib/call-console";
 import { accumulateSplit, EMPTY_TOKEN_SPLIT, totalIn, totalOut } from "@/lib/pricing";
 import type { Message } from "@/lib/studio-types";
-import { isAvatarActive } from "@/lib/voice-session";
+import { isAvatarActive, resolveNoiseLane } from "@/lib/voice-session";
 import AvatarStagePanel from "./avatar-stage-panel";
 import { ArrowLeftIcon, SlidersIcon } from "./console-icons";
+import { OBSIDIAN_CARD_OPTICS } from "./glass-optics";
+import NoiseLaneScope from "./noise-lane-scope";
 
 interface LiveCallStageProps {
   readonly studio: VoiceStudio;
@@ -32,13 +35,14 @@ function TurnMetricChips({
 }) {
   const metrics = message.metrics;
   if (message.role === "user") {
-    const hasStt = metrics?.sttLatency !== undefined;
+    const rawSttMs = metrics?.sttLatency !== undefined ? Math.round(metrics.sttLatency * 1000) : null;
+    const sttMs = rawSttMs !== null && rawSttMs > 0 ? rawSttMs : null;
+    const hasStt = sttMs !== null;
     const emotion = metrics?.userEmotion;
     const gate = metrics?.backgroundGate;
     const showGateChip = Boolean(gate && !gate.continuation);
     const showEmotionChip = Boolean(emotion && gate?.decision !== "ignore");
     if (!hasStt && !showEmotionChip && !showGateChip) return null;
-    const sttMs = hasStt && metrics?.sttLatency !== undefined ? Math.round(metrics.sttLatency * 1000) : null;
     const addressedPct = gate ? Math.round(gate.addressedProbability * 100) : null;
     return (
       <div className="chips">
@@ -48,7 +52,7 @@ function TurnMetricChips({
               className={`chip bg-gate ${gate.decision === "respond" ? "respond" : "quiet"}`}
               title={
                 gate.decision === "respond"
-                  ? `Addressed to assistant (${addressedPct}% confidence, ${gate.latencyMs}ms via gemini-decision-1)`
+                  ? `Addressed to assistant (${addressedPct}% confidence, ${gate.latencyMs}ms via gemini-decision-2)`
                   : `Ignored background speech / side-talk (${addressedPct}% addressed, ${Math.round(gate.backgroundProbability * 100)}% background, ${gate.latencyMs}ms)`
               }
             >
@@ -78,7 +82,8 @@ function TurnMetricChips({
   const engineMode = isCascade ? "cascade" : "live";
   const totalTtfbSec = computeTurnTtfbSeconds(metrics, engineMode);
   const llmMs = metrics?.llmLatency !== undefined ? Math.round(metrics.llmLatency * 1000) : null;
-  const sttMs = metrics?.sttLatency !== undefined ? Math.round(metrics.sttLatency * 1000) : null;
+  const rawAssistantSttMs = metrics?.sttLatency !== undefined ? Math.round(metrics.sttLatency * 1000) : null;
+  const sttMs = rawAssistantSttMs !== null && rawAssistantSttMs > 0 ? rawAssistantSttMs : null;
   const ttsMs = metrics?.ttsLatency !== undefined ? Math.round(metrics.ttsLatency * 1000) : null;
   const split = metrics?.usage ? accumulateSplit(EMPTY_TOKEN_SPLIT, metrics.usage) : null;
   const inTok = split ? totalIn(split) : 0;
@@ -102,7 +107,14 @@ function TurnMetricChips({
     <div className="chips">
       {isStreamingAssistant && <span className="chip status">Speaking now</span>}
       {totalTtfbSec !== null && (
-        <span className={`chip ${isFastTtfbSeconds(totalTtfbSec, engineMode) ? "fast" : "warn"}`}>
+        <span
+          className={`chip ${isFastTtfbSeconds(totalTtfbSec, engineMode) ? "fast" : "warn"}`}
+          title={
+            isCascade && typeof metrics?.turnTtfb === "number" && metrics.turnTtfb > 0
+              ? "Measured speech-end to first audio (VAD + STT final + turn check + LLM + TTS)"
+              : undefined
+          }
+        >
           TTFB {formatLatencySeconds(totalTtfbSec)}
         </span>
       )}
@@ -155,6 +167,9 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
     lastTTFB,
     interruptCount,
     gateStats,
+    noiseLaneStatus,
+    subscribeNoiseLaneRms,
+    getNoiseLaneRmsSnapshot,
     engineName,
     currentPhase,
     visitedPhases,
@@ -172,6 +187,8 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
 
   const showAvatarSplit = isAvatarActive(settings);
   const isCascade = settings.engine === "cascade";
+  const noiseLaneMode = resolveNoiseLane(settings);
+  const showNoiseScope = noiseLaneMode !== "off";
   const roleSubtitle = getPersonaCastRole(persona);
 
   const syncFlowOverflow = useCallback(() => {
@@ -244,7 +261,9 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
       : null;
 
   return (
-    <div className={`live-wrap${showAvatarSplit ? " is-split" : ""}`}>
+    <div
+      className={`live-wrap${showAvatarSplit ? " is-split" : ""}${showNoiseScope ? " has-noise-scope" : ""}`}
+    >
       <header className="live-head">
         <div className="lh-left">
           <div className={`lh-ring${active && phase === "speaking" && sound ? " is-talking" : ""}`}>
@@ -302,23 +321,39 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
           )}
 
           {messages.length > 0 && (
-            <button type="button" className="ghost-btn" onClick={() => void copyTranscript()}>
+            <GlassButton size="sm" pull={false} onClick={() => void copyTranscript()}>
               {copied ? "Copied" : "Copy"}
-            </button>
+            </GlassButton>
           )}
           {!active && (
-            <button
-              type="button"
-              className="back-personas-btn"
+            <GlassButton
+              size="sm"
+              pull={false}
               id="btn-back-setup"
+              icon={<ArrowLeftIcon />}
+              iconPosition="start"
               onClick={resetToSetup}
             >
-              <ArrowLeftIcon />
-              <span>All personas</span>
-            </button>
+              All personas
+            </GlassButton>
           )}
         </div>
       </header>
+
+      {showNoiseScope && (
+        <div className="noise-scope-bar">
+          <NoiseLaneScope
+            variant="stage"
+            noiseLane={noiseLaneMode}
+            active={active}
+            muted={muted}
+            noiseLaneStatus={noiseLaneStatus}
+            subscribeNoiseLaneRms={subscribeNoiseLaneRms}
+            getNoiseLaneRmsSnapshot={getNoiseLaneRmsSnapshot}
+            onOpenObservability={onOpenObservability}
+          />
+        </div>
+      )}
 
       {showAvatarSplit && <AvatarStagePanel studio={studio} />}
 
@@ -409,9 +444,13 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
           )}
 
           {postCallSummary && (
-            <section
-              className="post-call-summary"
+            <GlassCard
+              blur={12}
+              tint={0.62}
+              optics={OBSIDIAN_CARD_OPTICS}
+              className="post-call-summary rounded-[16px]"
               id="post-call-summary"
+              role="region"
               aria-label="Post-call summary"
             >
               <div className="pcs-head">
@@ -467,7 +506,7 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
                   </div>
                 )}
               </div>
-            </section>
+            </GlassCard>
           )}
         </div>
       </div>

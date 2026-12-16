@@ -7,12 +7,20 @@ import voice_profiles
 
 class TestSessionAccess(unittest.TestCase):
     def setUp(self):
+        import sys
         session_access._sessions.clear()
         voice_profiles.clear()
+        srv = sys.modules.get("server")
+        if srv is not None and hasattr(srv, "_CONNECT_LIMITER"):
+            srv._CONNECT_LIMITER.clear()
 
     def tearDown(self):
+        import sys
         session_access._sessions.clear()
         voice_profiles.clear()
+        srv = sys.modules.get("server")
+        if srv is not None and hasattr(srv, "_CONNECT_LIMITER"):
+            srv._CONNECT_LIMITER.clear()
 
     def test_capability_and_join_are_separate_and_join_is_single_use(self):
         sid, token, join = session_access.issue("A")
@@ -601,7 +609,7 @@ class TestSessionAccess(unittest.TestCase):
         self.assertEqual(s3, "conc_3")
 
         # End-to-end /connect -> /ws disconnect releases active capacity immediately,
-        # AND S8: anonymous raw /ws (no connection_id) enforces MAX_SESSIONS with zero shared-store calls.
+        # AND anonymous raw /ws (no connection_id) is rejected with 1008 with zero shared-store calls.
         client = TestClient(server.app)
         mock_shared = MagicMock()
         mock_shared.create_session.return_value = True
@@ -616,13 +624,13 @@ class TestSessionAccess(unittest.TestCase):
              patch.object(server, "load_pipeline", return_value=AsyncMock(return_value=None)):
             r1 = client.post("/connect?bot_type=tts-llm-stt", json={})
             self.assertEqual(r1.status_code, 200)
-            # While r1 is pending join (active_count == 1 == MAX_SESSIONS), an anonymous /ws is rejected with 1013
+            # An anonymous raw /ws (missing connection_id) is always rejected with 1008.
             session_access.configure_shared_store(mock_shared)
             try:
                 with self.assertRaises(WebSocketDisconnect) as ws_exc:
                     with client.websocket_connect("/ws?bot_type=tts-llm-stt") as ws:
                         ws.receive_text()
-                self.assertEqual(ws_exc.exception.code, 1013)
+                self.assertEqual(ws_exc.exception.code, 1008)
                 mock_shared.take_handoff.assert_not_called()
             finally:
                 session_access.configure_shared_store(None)
@@ -631,11 +639,13 @@ class TestSessionAccess(unittest.TestCase):
             ws_rel_1 = urlparse(d1["ws_url"]).path + "?" + urlparse(d1["ws_url"]).query
             with client.websocket_connect(ws_rel_1):
                 pass
-            # Slot is now released, so both an anonymous /ws AND a 2nd /connect succeed!
+            # Slot is now released: anonymous /ws is still rejected (1008), while a 2nd /connect succeeds.
             session_access.configure_shared_store(mock_shared)
             try:
-                with client.websocket_connect("/ws?bot_type=tts-llm-stt"):
-                    pass
+                with self.assertRaises(WebSocketDisconnect) as ws_exc:
+                    with client.websocket_connect("/ws?bot_type=tts-llm-stt") as ws:
+                        ws.receive_text()
+                self.assertEqual(ws_exc.exception.code, 1008)
                 mock_shared.take_handoff.assert_not_called()
                 mock_shared.clear_handoff_payloads.assert_not_called()
             finally:

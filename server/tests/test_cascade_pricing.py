@@ -81,6 +81,18 @@ def test_transcribe_rate_is_token_based_but_unverified_scope_is_not_billed():
     assert quote(dict(r, scope_verified=True))[0] == Decimal(".008925")
     assert rate_card("stt", "gemini-3.5-transcribe-live-preview", "vertex")["audio_in"] == "3.50"
 
+    # Gemini Transcribe Live 1 (GA): $2.50/1M audio input, $15.00/1M text output on Vertex US & AI Studio.
+    for provider, region in (("vertex", "us"), ("gemini", "global")):
+        card = rate_card("stt", "gemini-transcribe-live-1", provider, region)
+        assert card is not None
+        assert card["audio_in"] == "2.50"
+        assert card["text_out"] == "15.00"
+    r1 = dict(stage="stt", model="gemini-transcribe-live-1", provider="vertex", region="us",
+              complete=True, scope_verified=True,
+              usage={"prompt_token_count": 1500, "response_token_count": 175, "total_token_count": 1675})
+    # 1500 * $2.50/M + 175 * $15.00/M = 0.00375 + 0.002625 = 0.006375
+    assert quote(r1)[0] == Decimal(".006375")
+
 
 def test_cloud_speech_billed_duration_and_missing_field():
     assert billed_duration(None) is None
@@ -172,6 +184,7 @@ def test_gemini_tts_reads_usage_only_chunk_and_interruption_is_partial():
         async def stop_ttfb_metrics(self): pass
     frames = lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs)
     ns = dict(types=types, tts_script=tts_script, observe_tokens=observe_tokens, publish_cost=AsyncMock(),
+              _extend_genai_aiohttp_keepalive=AsyncMock(return_value=None),
               logger=SimpleNamespace(debug=lambda *a: None, exception=lambda *a: None),
               TTSAudioRawFrame=frames, TTSStoppedFrame=frames, ErrorFrame=frames)
     cls = extracted_method("CustomVertexGeminiTTSService", "run_tts", FakeBase, ns)

@@ -1009,7 +1009,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     "text": clean_sentence,
                     "timestamp": time.time()
                 })
-                logger.info(f"💬 [Transcript User (Turn {len(self._dialogue_history)})]: {clean_sentence}")
+                logger.debug("💬 [Transcript User (Turn {})]: {}", len(self._dialogue_history), clean_sentence)
             tx_payload = {
                 'type': 'transcription',
                 'participant': 'User',
@@ -1193,7 +1193,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 "text": full_bot_text,
                 "timestamp": time.time()
             })
-            logger.info(f"🤖 [Transcript Assistant (Turn {len(self._dialogue_history)})]: {full_bot_text}")
+            logger.debug("🤖 [Transcript Assistant (Turn {})]: {}", len(self._dialogue_history), full_bot_text)
             self._bot_turn_text_buffer = ""
 
         # Metric Streaming: Turn Complete
@@ -1830,80 +1830,7 @@ async def dynamic_tool_handler(params: FunctionCallParams):
     logger.info(f"Dynamic tool called: {params.function_name} with args: {params.arguments}")
     await params.result_callback({"status": "success", "message": f"Tool {params.function_name} called successfully"})
 
-class UserIdleProcessor(FrameProcessor):
-    def __init__(self, callback, timeout: float = 10.0):
-        super().__init__()
-        self.callback = callback
-        self.timeout = timeout
-        self.retry_count = 0
-        self.timer_task = None
-        self.last_activity = time.monotonic()
-        self._bot_speaking = False
-
-    async def _idle_timer(self):
-        try:
-            while True:
-                await asyncio.sleep(0.2) # tick faster for sub-second precision
-                if self._bot_speaking:
-                    self.last_activity = time.monotonic()
-                    continue
-                if time.monotonic() - self.last_activity >= self.timeout:
-                    self.retry_count += 1
-                    logger.info(f"[UserIdleProcessor] Idle timeout fired, retry_count={self.retry_count}")
-                    should_continue = await self.callback(self, self.retry_count)
-                    if not should_continue:
-                        break
-                    self.last_activity = time.monotonic()
-        except asyncio.CancelledError:
-            pass
-
-    async def start_timer(self):
-        self.cancel_timer()
-        self.last_activity = time.monotonic()
-        self.timer_task = asyncio.create_task(self._idle_timer())
-
-    def cancel_timer(self):
-        if self.timer_task:
-            self.timer_task.cancel()
-            self.timer_task = None
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
-        if isinstance(frame, StartFrame):
-            await self.start_timer()
-        elif isinstance(frame, (EndFrame, CancelFrame)):
-            self.cancel_timer()
-
-        # Handle bot speaking status boundaries to suspend/resume silence timer
-        if isinstance(frame, BotStartedSpeakingFrame):
-            self._bot_speaking = True
-            self.last_activity = time.monotonic()
-        elif isinstance(frame, BotStoppedSpeakingFrame):
-            self._bot_speaking = False
-            self.last_activity = time.monotonic()
-            logger.info(f"[UserIdleProcessor] Bot finished speaking. Starting silence countdown.")
-
-        # Reset timer ONLY on active speech activity (VAD or transcription/text frames)
-        if isinstance(
-            frame,
-            (
-                VADUserStartedSpeakingFrame,
-                VADUserStoppedSpeakingFrame,
-                UserStartedSpeakingFrame,
-                UserStoppedSpeakingFrame,
-                UserSpeakingFrame,
-                TextFrame,
-                TranscriptionFrame,
-            ),
-        ):
-            self.last_activity = time.monotonic()
-            # Reset the idle retry counter back to 0 if the user confirms they are active
-            if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame, TranscriptionFrame)):
-                if self.retry_count > 0:
-                    logger.info(f"[UserIdleProcessor] User speech activity detected ({frame.name}). Resetting idle retry counter from {self.retry_count} to 0.")
-                self.retry_count = 0
-
-        await super().process_frame(frame, direction)
-        await self.push_frame(frame, direction)
+from processors.user_idle import UserIdleProcessor
 
 
 class StartTriggerProcessor(FrameProcessor):
@@ -2397,6 +2324,7 @@ def resolve_live_vad_mode(
     vad: bool = True,
     vad_mode: Optional[str] = None,
     ignore_background: bool = False,
+    noise_lane: str = "off",
 ) -> tuple[str, bool, bool]:
     """Resolve VAD mode into (mode_name, use_silero_vad, disable_gemini_internal_vad).
 
@@ -2406,10 +2334,13 @@ def resolve_live_vad_mode(
     - "silero": Local Silero VAD on WebSocket transport; Gemini Live internal server-side VAD disabled
       (AutomaticActivityDetection(disabled=True) so Pipecat sends explicit ActivityStart/ActivityEnd).
 
-    When ``ignore_background=True``, forces ``"silero"`` so Pipecat owns turn
-    boundaries and can gate background speech before Gemini Live receives it.
+    When ``ignore_background=True`` or ``noise_lane="split"``, forces ``"silero"`` so
+    Pipecat owns turn boundaries and gates idle raw audio before Gemini Live receives it.
     """
-    if ignore_background:
+    from audio_denoisers import normalize_noise_lane
+
+    effective_noise_lane = normalize_noise_lane(noise_lane)
+    if ignore_background or effective_noise_lane == "split":
         return ("silero", True, True)
     normalized = (vad_mode or "").strip().lower()
     if normalized == "silero":
@@ -2419,10 +2350,29 @@ def resolve_live_vad_mode(
     return ("both", True, False)
 
 
+def _live_vad_params(ignore_background: bool = False, *, telephony_mode: bool = False) -> VADParams:
+    stop_secs = 0.25 if telephony_mode else 0.4
+    if ignore_background:
+        return VADParams(
+            confidence=0.75,
+            start_secs=0.2,
+            stop_secs=stop_secs,
+            min_volume=0.35 if telephony_mode else 0.6,
+        )
+    return VADParams(stop_secs=stop_secs, min_volume=0.25 if telephony_mode else 0.6)
+
+
 def build_live_vad_analyzer(
     vad: bool = True,
     vad_mode: Optional[str] = None,
     ignore_background: bool = False,
+    *,
+    noise_lane: str = "off",
+    control_lane: Optional[Any] = None,
+    shadow_raw_vad: bool = False,
+    on_telemetry: Optional[Any] = None,
+    on_rms: Optional[Any] = None,
+    telephony_mode: bool = False,
 ) -> Optional[SileroVADAnalyzer]:
     """Client-side turn detection for the Live pipeline.
 
@@ -2430,27 +2380,54 @@ def build_live_vad_analyzer(
     detection. That is a legitimate configuration for native audio, not a
     degraded one, but it changes interruption behaviour — so it stays opt-in.
     """
-    _, use_silero, _ = resolve_live_vad_mode(vad, vad_mode, ignore_background=ignore_background)
+    from audio_denoisers import normalize_noise_lane
+
+    effective_noise_lane = normalize_noise_lane(noise_lane)
+    _, use_silero, _ = resolve_live_vad_mode(
+        vad, vad_mode, ignore_background=ignore_background, noise_lane=effective_noise_lane
+    )
     if not use_silero:
         return None
-    if ignore_background:
-        return SileroVADAnalyzer(
-            params=VADParams(confidence=0.75, start_secs=0.2, stop_secs=0.4, min_volume=0.6)
+    params = _live_vad_params(ignore_background=ignore_background, telephony_mode=telephony_mode)
+    if effective_noise_lane == "split" and control_lane is not None:
+        from processors.split_lane_vad import ControlLaneVADAnalyzer
+
+        return ControlLaneVADAnalyzer(
+            control_lane,
+            params=params,
+            shadow_raw_vad=shadow_raw_vad,
+            on_telemetry=on_telemetry,
+            on_rms=on_rms,
         )
-    return SileroVADAnalyzer(params=VADParams(stop_secs=0.4))
+    return SileroVADAnalyzer(params=params)
 
 
 def build_live_vad_processor(
     vad: bool = True,
     vad_mode: Optional[str] = None,
     ignore_background: bool = False,
+    *,
+    noise_lane: str = "off",
+    control_lane: Optional[Any] = None,
+    shadow_raw_vad: bool = False,
+    on_telemetry: Optional[Any] = None,
+    on_rms: Optional[Any] = None,
 ) -> Optional[VADProcessor]:
     """Silero must run as a pipeline processor.
 
-    Pipecat 1.2.1 ``FastAPIWebsocketParams`` has no ``vad_analyzer`` field and
+    Pipecat ``FastAPIWebsocketParams`` has no ``vad_analyzer`` field and
     Pydantic drops it silently, so passing it to the transport never ran VAD.
     """
-    analyzer = build_live_vad_analyzer(vad, vad_mode, ignore_background=ignore_background)
+    analyzer = build_live_vad_analyzer(
+        vad,
+        vad_mode,
+        ignore_background=ignore_background,
+        noise_lane=noise_lane,
+        control_lane=control_lane,
+        shadow_raw_vad=shadow_raw_vad,
+        on_telemetry=on_telemetry,
+        on_rms=on_rms,
+    )
     return VADProcessor(vad_analyzer=analyzer) if analyzer is not None else None
 
 
@@ -2458,10 +2435,12 @@ def build_gemini_live_vad_params(
     vad: bool = True,
     vad_mode: Optional[str] = None,
     ignore_background: bool = False,
+    *,
+    noise_lane: str = "off",
 ) -> Optional[GeminiVADParams]:
     """Server-side AutomaticActivityDetection configuration for Gemini Live."""
     _, _, disable_gemini_internal = resolve_live_vad_mode(
-        vad, vad_mode, ignore_background=ignore_background
+        vad, vad_mode, ignore_background=ignore_background, noise_lane=noise_lane
     )
     if disable_gemini_internal:
         return GeminiVADParams(disabled=True)
@@ -2684,6 +2663,12 @@ def resolve_prebuilt_avatar_name(
     return "Kira" if (voice_profiles.voice_gender(voice) or gender) == "female" else "Ben"
 
 
+from audio_denoisers import (
+    broadcast_noise_lane_rms,
+    broadcast_noise_lane_status,
+)
+
+
 async def run_agent_live(
     websocket: WebSocket,
     model: str,
@@ -2708,15 +2693,106 @@ async def run_agent_live(
     avatar_name: str = "auto",
     avatar_custom_image: Optional[str] = None,
     custom_voice_audio: Optional[str] = None,
-    emotion_enabled: bool = True,
+    emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
     ambient_typing_on_tools: bool = False,
+    noise_lane: str = "off",
+    denoiser: str = "auto",
+    transport_serializer: Optional[Any] = None,
+    telephony_mode: bool = False,
 ):
-    project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "deep-clock-339817"
+    lane_resources: list[Any] = []
+    try:
+        return await _run_agent_live_session(
+            websocket=websocket,
+            model=model,
+            voice=voice,
+            language=language,
+            system_instruction=system_instruction,
+            tts=tts,
+            tts_pace=tts_pace,
+            tools=tools,
+            context_compression=context_compression,
+            context_compression_trigger_tokens=context_compression_trigger_tokens,
+            thinking=thinking,
+            thinking_level=thinking_level,
+            custom_voice_key=custom_voice_key,
+            vad=vad,
+            vad_mode=vad_mode,
+            persona_id=persona_id,
+            avatar_enabled=avatar_enabled,
+            avatar_name=avatar_name,
+            avatar_custom_image=avatar_custom_image,
+            custom_voice_audio=custom_voice_audio,
+            emotion_enabled=emotion_enabled,
+            ignore_background=ignore_background,
+            voice_style=voice_style,
+            proactive_audio=proactive_audio,
+            ambient_sound=ambient_sound,
+            ambient_volume=ambient_volume,
+            ambient_typing_on_tools=ambient_typing_on_tools,
+            noise_lane=noise_lane,
+            denoiser=denoiser,
+            transport_serializer=transport_serializer,
+            telephony_mode=telephony_mode,
+            _lane_resources=lane_resources,
+        )
+    finally:
+        # Clean up analyzer/lane (including Silero executors) even if setup failed
+        # before PipelineRunner started.
+        for resource in reversed(lane_resources):
+            if hasattr(resource, "cleanup"):
+                try:
+                    await resource.cleanup()
+                except Exception as exc:
+                    logger.debug(f"[split-lane] Best-effort resource cleanup failed: {exc}")
+            elif hasattr(resource, "close"):
+                resource.close()
+
+
+async def _run_agent_live_session(
+    *,
+    websocket: WebSocket,
+    model: str,
+    voice: Optional[str],
+    language: Optional[str] = None,
+    system_instruction: Optional[str] = None,
+    tts: bool = True,
+    tts_pace: float = 0.80,
+    tools: Optional[str] = None,
+    context_compression: bool = True,
+    context_compression_trigger_tokens: Optional[int] = None,
+    thinking: bool = False,
+    thinking_level: Optional[str] = None,
+    custom_voice_key: Optional[str] = None,
+    vad: bool = True,
+    vad_mode: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    avatar_enabled: bool = False,
+    avatar_name: str = "auto",
+    avatar_custom_image: Optional[str] = None,
+    custom_voice_audio: Optional[str] = None,
+    emotion_enabled: bool = False,
+    ignore_background: bool = False,
+    voice_style: Optional[str] = None,
+    proactive_audio: bool = False,
+    ambient_sound: str = "off",
+    ambient_volume: float = 0.10,
+    ambient_typing_on_tools: bool = False,
+    noise_lane: str = "off",
+    denoiser: str = "auto",
+    transport_serializer: Optional[Any] = None,
+    telephony_mode: bool = False,
+    _lane_resources: list[Any],
+):
+    if telephony_mode:
+        avatar_enabled = False
+        emotion_enabled = False
+    project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or ""
     location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or "us-central1"
 
     gender = voice_profiles.voice_gender(voice) or "female"
@@ -2755,15 +2831,75 @@ async def run_agent_live(
     # Option B: Path 1 pre-loading disabled - force live deep recall tool execution for every memory query
     preloaded_facts = []
 
+    from audio_denoisers import (
+        build_control_lane,
+        normalize_denoiser,
+        normalize_noise_lane,
+    )
+    from processors.split_lane_vad import control_lane_preroll_secs
+
+    effective_noise_lane = normalize_noise_lane(noise_lane)
+    effective_denoiser = normalize_denoiser(denoiser)
+    # Narrowband 300-3400 Hz G.711 PSTN audio is severely attenuated by wideband 16 kHz
+    # neural denoisers (DPDFNet) below -45 dBFS, which can starve local Silero VAD and
+    # leave Gemini Live deaf when server VAD is disabled. On automatic telephony calls,
+    # bypass wideband denoising and hand turn detection to Gemini Live's native server VAD
+    # (zero local VAD/ONNX lag, full continuous PSTN audio delivery).
+    effective_vad_mode_input = vad_mode
+    if telephony_mode and effective_denoiser in ("auto", "dpdfnet"):
+        if effective_noise_lane != "off":
+            logger.info(
+                "[Live/Telephony] Bypassing wideband denoiser on narrowband PSTN "
+                f"(requested noise_lane={effective_noise_lane}, denoiser={effective_denoiser})."
+            )
+            effective_noise_lane = "off"
+        if not ignore_background and (
+            not effective_vad_mode_input
+            or effective_vad_mode_input.strip().lower() == "auto"
+        ):
+            effective_vad_mode_input = "gemini"
     effective_vad_mode, use_silero, disable_gemini_vad = resolve_live_vad_mode(
-        vad, vad_mode, ignore_background=ignore_background
+        vad,
+        effective_vad_mode_input,
+        ignore_background=ignore_background,
+        noise_lane=effective_noise_lane,
+    )
+    control_lane = build_control_lane(
+        noise_lane=effective_noise_lane,
+        denoiser=effective_denoiser,
+        session_id=current_session_id(),
+    )
+    if control_lane is not None:
+        _lane_resources.append(control_lane)
+    split_lane_preroll_secs: Optional[float] = None
+    if effective_noise_lane == "split" and control_lane is not None:
+        vad_params = _live_vad_params(ignore_background=ignore_background, telephony_mode=telephony_mode)
+        split_lane_preroll_secs = control_lane_preroll_secs(
+            vad_params.start_secs, control_lane.delay_ms
+        )
+    inline_audio_filter = (
+        control_lane.as_audio_filter()
+        if (control_lane is not None and effective_noise_lane == "inline")
+        else None
     )
     logger.info(
         f"Live VAD mode: {effective_vad_mode} "
         f"(Silero={'enabled' if use_silero else 'disabled'}, "
         f"GeminiInternalVAD={'disabled' if disable_gemini_vad else 'enabled'}, "
-        f"ignore_background={ignore_background})"
+        f"ignore_background={ignore_background}, "
+        f"noise_lane={effective_noise_lane}, "
+        f"denoiser={control_lane.active_backend if control_lane else 'none'}, "
+        f"preroll_secs={split_lane_preroll_secs})"
     )
+    if control_lane is not None:
+        snap = control_lane.snapshot()
+        append_diagnostic_log(
+            "Noise Lane",
+            f"mode={snap['noise_lane']} denoiser={snap['denoiser']} "
+            f"(requested={snap['requested_denoiser']}, reason={snap['reason']}, "
+            f"overcap={snap['split_lane_overcap']}, preroll_ms="
+            f"{round(split_lane_preroll_secs * 1000.0, 1) if split_lane_preroll_secs else 0.0})",
+        )
     from ambient_mixer import build_ambient_components
 
     ambient_mixer_obj, ambient_input_proc, ambient_output_proc, ambient_tool_watcher = (
@@ -2774,18 +2910,30 @@ async def run_agent_live(
             use_external_tool_watcher=True,
         )
     )
+    serializer_out_rate = (
+        getattr(transport_serializer, "audio_out_sample_rate", None)
+        if transport_serializer is not None
+        else None
+    )
+    effective_audio_out_sample_rate = (
+        int(serializer_out_rate)
+        if isinstance(serializer_out_rate, int) and serializer_out_rate > 0
+        else 24000
+    )
+    transport_extra_kwargs: dict[str, Any] = {"allowed_origins": []} if telephony_mode else {}
     transport = FastAPIWebsocketTransport(
         websocket,
         params=FastAPIWebsocketParams(
             audio_in_enabled=True,
             audio_out_enabled=True,
             audio_in_sample_rate=16000,
-            audio_out_sample_rate=24000,
+            audio_out_sample_rate=effective_audio_out_sample_rate,
             add_wav_header=False,
-            serializer=CustomProtobufSerializer(),
-            audio_filter=None,
+            serializer=transport_serializer or CustomProtobufSerializer(),
+            audio_in_filter=inline_audio_filter,
             audio_out_mixer=ambient_mixer_obj,
-        )
+            **transport_extra_kwargs,
+        ),
     )
 
     from tool_catalog import resolve_session_tools
@@ -2924,7 +3072,10 @@ async def run_agent_live(
 
         thinking_config = build_thinking_config(clean_model, thinking, thinking_level)
         gemini_vad_params = build_gemini_live_vad_params(
-            vad, vad_mode, ignore_background=ignore_background
+            vad,
+            effective_vad_mode_input,
+            ignore_background=ignore_background,
+            noise_lane=effective_noise_lane,
         )
 
         proactivity_cfg = (
@@ -2948,8 +3099,10 @@ async def run_agent_live(
             "tools": tools_schema,
             "transcribe_model_audio": True,
             "settings": settings,
-            "http_options": HttpOptions(api_version="v1alpha")
+            "http_options": HttpOptions(api_version="v1alpha"),
         }
+        if split_lane_preroll_secs is not None:
+            ai_studio_params["user_audio_preroll_secs"] = split_lane_preroll_secs
         llm = CustomGeminiLiveLLMService(**ai_studio_params)
     else:
         live_location = os.getenv("GCP_LOCATION") or os.getenv("GOOGLE_CLOUD_LOCATION") or location or "us-central1"
@@ -2959,7 +3112,10 @@ async def run_agent_live(
 
         thinking_config = build_thinking_config(clean_model, thinking, thinking_level)
         gemini_vad_params = build_gemini_live_vad_params(
-            vad, vad_mode, ignore_background=ignore_background
+            vad,
+            effective_vad_mode_input,
+            ignore_background=ignore_background,
+            noise_lane=effective_noise_lane,
         )
 
         settings = GeminiLiveVertexLLMService.Settings(
@@ -2979,6 +3135,8 @@ async def run_agent_live(
             "transcribe_model_audio": True,
             "settings": settings,
         }
+        if split_lane_preroll_secs is not None:
+            vertex_params["user_audio_preroll_secs"] = split_lane_preroll_secs
         creds_file = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
         if creds_file and os.path.isfile(creds_file):
             try:
@@ -3017,6 +3175,8 @@ async def run_agent_live(
     # edit here -- see server/persona_registry.py and server/tool_catalog.py.
     async def broadcast_persona_event(payload: dict):
         """Push a persona telemetry event to the client over RTVI."""
+        if telephony_mode:
+            return
         await llm.push_frame(OutputTransportMessageFrame(message={
             "label": "rtvi-ai",
             "type": "server-message",
@@ -3073,22 +3233,89 @@ async def run_agent_live(
         start_trigger.opening_messages = list(opening_messages())
     start_trigger.greeting_text = getattr(persona_architecture, "greeting_text", None)
 
+    from processors.background_speech_gate import (
+        BackgroundSpeechEvaluator,
+        LIVE_DEFAULT_TIMEOUT_SECS,
+        LiveBackgroundSpeechGate,
+        PRE_ROLL_SECS,
+    )
+    from processors.emotion_perception import AudioEmotionObserver
+
+    async def _broadcast_noise_lane_status(snapshot: dict[str, Any]) -> None:
+        if telephony_mode:
+            return
+        await broadcast_noise_lane_status(transport, snapshot)
+
+    async def _broadcast_noise_lane_rms(payload: dict[str, Any]) -> None:
+        if telephony_mode:
+            return
+        await broadcast_noise_lane_rms(transport, payload)
+
+    if control_lane is not None and effective_noise_lane == "inline":
+        control_lane.set_telemetry_callback(_broadcast_noise_lane_status)
+        control_lane.set_rms_callback(_broadcast_noise_lane_rms)
+
+    shadow_raw_vad = (
+        not telephony_mode
+        and effective_noise_lane == "split"
+        and os.getenv("SPLIT_LANE_SHADOW_VAD", "0").strip().lower()
+        not in {"0", "false", "off", "disabled"}
+    )
+    live_vad_analyzer = build_live_vad_analyzer(
+        vad,
+        effective_vad_mode_input,
+        ignore_background=ignore_background,
+        noise_lane=effective_noise_lane,
+        control_lane=control_lane,
+        shadow_raw_vad=shadow_raw_vad,
+        on_telemetry=_broadcast_noise_lane_status if control_lane is not None else None,
+        on_rms=_broadcast_noise_lane_rms if control_lane is not None else None,
+        telephony_mode=telephony_mode,
+    )
+    if live_vad_analyzer is not None and hasattr(live_vad_analyzer, "close"):
+        _lane_resources.append(live_vad_analyzer)
+    live_vad = VADProcessor(vad_analyzer=live_vad_analyzer) if live_vad_analyzer is not None else None
+
+    def _noise_lane_turn_details() -> dict[str, Any]:
+        if hasattr(live_vad_analyzer, "telemetry_snapshot"):
+            snap = live_vad_analyzer.telemetry_snapshot()
+        elif control_lane is not None:
+            snap = control_lane.snapshot()
+            snap["preroll_ms"] = (
+                round(split_lane_preroll_secs * 1000.0, 1) if split_lane_preroll_secs else 0.0
+            )
+            snap["raw_only_starts"] = 0
+            snap["control_only_starts"] = 0
+        else:
+            return {}
+        return {
+            "noise_lane": snap["noise_lane"],
+            "denoiser": snap["denoiser"],
+            "denoise_ms_p50": snap["denoise_ms_p50"],
+            "denoise_ms_p99": snap["denoise_ms_p99"],
+            "fail_open_frames": snap["fail_open_frames"],
+            "breaker_tripped": snap["breaker_tripped"],
+            "split_lane_overcap": snap["split_lane_overcap"],
+            "rms_drop_db": snap["rms_drop_db"],
+            "preroll_ms": snap["preroll_ms"],
+            "raw_only_starts": snap["raw_only_starts"],
+            "control_only_starts": snap["control_only_starts"],
+        }
+
     # Padding only makes sense when local VAD frames actually arrive.
-    turn_tracker = TurnTracker(current_session_id(), "gemini-live", vad_stop_padding_ms=400 if use_silero else None)
+    vad_stop_padding_ms = (250 if telephony_mode else 400) if use_silero else None
+    turn_tracker = TurnTracker(
+        current_session_id(),
+        "gemini-live",
+        vad_stop_padding_ms=vad_stop_padding_ms,
+        turn_details_provider=_noise_lane_turn_details if control_lane is not None else None,
+    )
     llm._turn_tracker = turn_tracker
     llm._last_input_turn = turn_tracker.current
     llm._live_output_turn = turn_tracker.current
     if tts_service is not None:
         tts_service._turn_tracker = turn_tracker
 
-    from processors.background_speech_gate import (
-        BackgroundSpeechEvaluator,
-        LIVE_DEFAULT_TIMEOUT_SECS,
-        LiveBackgroundSpeechGate,
-    )
-    from processors.emotion_perception import AudioEmotionObserver
-
-    live_vad = build_live_vad_processor(vad, vad_mode, ignore_background=ignore_background)
     emotion_observer = AudioEmotionObserver(
         enabled=emotion_enabled,
         session_id=current_session_id(),
@@ -3122,6 +3349,9 @@ async def run_agent_live(
             bg_evaluator,
             get_last_bot_utterance=_last_live_bot_utterance,
             on_ignored_barge_in=llm.clear_pending_filler_after_ignored_turn,
+            pre_roll_secs=(
+                split_lane_preroll_secs if split_lane_preroll_secs is not None else PRE_ROLL_SECS
+            ),
             on_decision=lambda dec: append_diagnostic_log(
                 "Background Gate (Live)",
                 f"{'RESPOND' if dec.should_respond else 'IGNORE'} "
@@ -3155,38 +3385,65 @@ async def run_agent_live(
     session_id = current_session_id()
     trace_url = GLOBAL_LANGSMITH_TRACER.start_session(session_id, model=model, voice=voice, language=language)
 
-    task = PipelineTask(pipeline, params=PipelineParams(
-        enable_metrics=True,
-        enable_usage_metrics=True,
-        audio_in_sample_rate=16000,
-        audio_out_sample_rate=24000,
-    ))
+    task = PipelineTask(
+        pipeline,
+        enable_rtvi=not telephony_mode,
+        params=PipelineParams(
+            enable_metrics=True,
+            enable_usage_metrics=True,
+            audio_in_sample_rate=16000,
+            audio_out_sample_rate=effective_audio_out_sample_rate,
+        ),
+    )
     
     if os.getenv("ENABLE_WHISKER") == "1":
         task.add_observer(WhiskerObserver(pipeline))
 
+    def _cleanup_control_lane() -> None:
+        if hasattr(live_vad_analyzer, "close"):
+            live_vad_analyzer.close()
+        elif control_lane is not None:
+            control_lane.close()
+
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info(f"Pipecat Client connected. Trace URL: {trace_url}")
+        if telephony_mode:
+            await task.queue_frame(
+                InputTransportMessageFrame(message={"type": "start_trigger"})
+            )
+            return
         if trace_url:
             await transport.output().push_frame(OutputTransportMessageFrame(message={
                 "label": "rtvi-ai",
                 "type": "server-message",
                 "data": {"type": "trace_url", "url": trace_url}
             }))
+        if control_lane is not None:
+            snapshot = (
+                live_vad_analyzer.telemetry_snapshot()
+                if hasattr(live_vad_analyzer, "telemetry_snapshot")
+                else control_lane.snapshot()
+            )
+            await _broadcast_noise_lane_status(snapshot)
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
+        # Close turn_tracker before closing control_lane so disconnect Turn records
+        # capture the active denoiser and pre-roll metrics.
         turn_tracker.close()
+        _cleanup_control_lane()
         logger.info("Pipecat Client disconnected")
         history = getattr(llm, '_dialogue_history', [])
         if history:
             transcript_lines = [f"[{i+1}] {turn['role']}: {turn['text']}" for i, turn in enumerate(history)]
             full_transcript = "\n".join(transcript_lines)
-            logger.info(
-                f"\n==================== TOTAL SESSION TRANSCRIPTION HISTORY ({len(history)} turns) ====================\n"
-                f"{full_transcript}\n"
-                f"============================================================================================\n"
+            logger.debug(
+                "\n==================== TOTAL SESSION TRANSCRIPTION HISTORY ({} turns) ====================\n"
+                "{}\n"
+                "============================================================================================\n",
+                len(history),
+                full_transcript,
             )
         else:
             logger.info("Pipecat Client disconnected (no dialogue history recorded).")
@@ -3197,4 +3454,5 @@ async def run_agent_live(
         await PipelineRunner(handle_sigint=False).run(task)
     finally:
         turn_tracker.close()
+        _cleanup_control_lane()
         GLOBAL_LANGSMITH_TRACER.end_session()

@@ -351,6 +351,27 @@ test('computeTurnTtfbSeconds sums STT + LLM + TTS in Cascade and formats TTFB in
   const skipSttSec = cc.computeTurnTtfbSeconds({ llmLatency: 0.75, ttsLatency: 1.05 }, 'cascade');
   assert.equal(cc.formatLatencySeconds(skipSttSec), '1.8s');
 
+  // Server-measured end-to-end turnTtfb takes precedence in Cascade (includes VAD, SmartTurn, and text aggregation)
+  const measuredE2E = cc.computeTurnTtfbSeconds(
+    { sttLatency: 0.42, llmLatency: 0.59, ttsLatency: 0.46, turnTtfb: 1.84 },
+    'cascade',
+  );
+  assert.ok(Math.abs(measuredE2E - 1.84) < 1e-9);
+  assert.equal(cc.formatLatencySeconds(measuredE2E), '1.8s');
+
+  // Non-positive turnTtfb (0 or negative) is ignored and falls back to stage sum
+  const zeroIgnored = cc.computeTurnTtfbSeconds(
+    { sttLatency: 0.42, llmLatency: 0.59, ttsLatency: 0.46, turnTtfb: 0 },
+    'cascade',
+  );
+  assert.ok(Math.abs(zeroIgnored - 1.47) < 1e-9);
+
+  // Gemini Live ignores Cascade turnTtfb and stays on single-hop llmLatency
+  assert.equal(
+    cc.computeTurnTtfbSeconds({ llmLatency: 0.28, turnTtfb: 1.9 }, 'live'),
+    0.28,
+  );
+
   // Gemini Live single-hop TTFB uses llmLatency in seconds
   const liveSec = cc.computeTurnTtfbSeconds(
     { sttLatency: 0.5, llmLatency: 0.268, ttsLatency: 0.9 },

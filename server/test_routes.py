@@ -82,7 +82,7 @@ class TestDiagnosticsAndTracing(unittest.TestCase):
 
     def test_tracer_session(self):
         url = GLOBAL_LANGSMITH_TRACER.start_session("test_sess", "gemini-live-2.5-flash-native-audio", "Puck", "en-US")
-        self.assertIsNotNone(url)
+        self.assertIsNone(url)
         GLOBAL_LANGSMITH_TRACER.record_user_turn("Hello Gemini")
         GLOBAL_LANGSMITH_TRACER.record_bot_turn("Hello!", ttfb_ms=350.0)
         GLOBAL_LANGSMITH_TRACER.record_tool_call("get_current_time", {}, "14:15 UTC", 10.0)

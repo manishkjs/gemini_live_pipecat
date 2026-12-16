@@ -35,6 +35,11 @@ def metadata_dict(value):
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _strip_tts_transport_suffix(model):
+    """Strip transport routing suffixes (``-aistudio``, ``-bidi``) from TTS model IDs."""
+    return (model or "").removesuffix("-aistudio").removesuffix("-bidi")
+
+
 def rate_card(stage, model, provider, region="global", at=None):
     """Exact allowlist; region/date are the actual request configuration."""
     at = at or datetime.now(timezone.utc).date().isoformat()
@@ -74,13 +79,15 @@ def rate_card(stage, model, provider, region="global", at=None):
             values = tuple(str(Decimal(v) * Decimal("1.1")) for v in values)
         card.update(dict(zip(("text_in", "audio_in", "text_out", "cached_text_in", "cached_audio_in"), values)))
         card["source"] = SOURCES[provider]
+    elif stage == "stt" and model == "gemini-transcribe-live-1" and provider in ("vertex", "gemini"):
+        card.update(audio_in="2.50", text_out="15.00", source=SOURCES[provider])
     elif stage == "stt" and model in ("gemini-3.5-transcribe-live", "gemini-3.5-transcribe-live-preview") and provider in ("vertex", "gemini"):
         card.update(audio_in="3.50", text_out="21.00", source=SOURCES[provider])
     elif stage == "stt" and provider == "cloud-speech-v2" and model in ("chirp_3", "chirp_2", "latest_long", "latest_short", "telephony"):
         # Standard recognition, first monthly tier. Invoice tiers are account-wide.
         card.update(audio_minute="0.016", source=SOURCES["speech"])
-    elif stage == "tts" and model.replace("-aistudio", "") in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts") and provider in ("gemini", "vertex"):
-        clean_tts_model = model.replace("-aistudio", "")
+    elif stage == "tts" and _strip_tts_transport_suffix(model) in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts") and provider in ("gemini", "vertex"):
+        clean_tts_model = _strip_tts_transport_suffix(model)
         tts_prices = {
             "gemini-3.8-flash-tts": ("0.50", "9.00") if at <= "2026-12-31" else ("1.00", "18.00"),
             "gemini-3.8-flash-lite-tts": ("0.50", "6.00") if at <= "2026-12-31" else ("1.00", "12.00"),
@@ -99,6 +106,9 @@ def rate_card(stage, model, provider, region="global", at=None):
                     audio_out="20.00" if higher_rate else "10.00", source=SOURCES["tts"])
     elif stage == "tts" and provider == "cloud-tts" and model in ("chirp3-hd", "chirp3-instant-custom-voice"):
         card.update(characters="60.00" if model == "chirp3-instant-custom-voice" else "30.00", source=SOURCES["tts"])
+    elif stage in ("emotion", "decision") and model in ("gemini-decision-1", "gemini-decision-2") and provider in ("gemini", "vertex"):
+        # Decisions API bills input tokens uniformly across modalities ($0.10 / 1M); 0 output tokens.
+        card.update(text_in="0.10", audio_in="0.10", text_out="0.00", source=SOURCES[provider])
     else:
         return None
     return card
@@ -186,6 +196,10 @@ def quote(record):
         if cache or thinking:
             return None, "Unexpected cached/thinking usage for STT", card
         return (Decimal(input_total) * Decimal(card["audio_in"]) + Decimal(output) * Decimal(card["text_out"])) / MILLION, None, card
+    if record["stage"] in ("emotion", "decision"):
+        if cache or thinking:
+            return None, "Unexpected cached/thinking usage for Decisions", card
+        return (Decimal(input_total) * Decimal(card["text_in"])) / MILLION, None, card
     # LLM: output includes thinking; cached input (cached_content_token_count) is billed
     # at cached_text_in / cached_audio_in, and remaining uncached input at text_in / audio_in.
     details = modality_counts(u.get("prompt_tokens_details"))
@@ -307,6 +321,10 @@ class CascadeCostLedger:
         self.records[key] = {**self.records.get(key, {}), **values}
         self.revision += 1
 
+    def discard(self, key):
+        if self.records.pop(key, None) is not None:
+            self.revision += 1
+
     def snapshot(self):
         stages = []
         for stage in ("stt", "llm", "tts"):
@@ -334,8 +352,33 @@ class CascadeCostLedger:
             if stage == "llm":
                 stage_entry.update(_llm_stage_usage_summary(records))
             stages.append(stage_entry)
-        return {"type": "cascade_cost", "session_id": self.session_id, "revision": self.revision,
-                "currency": "USD", "basis": "public-list-price", "reviewed_at": REVIEWED_AT,
-                "known_usd": str(sum((Decimal(s["known_usd"]) for s in stages), Decimal(0))),
-                "complete": all(s["complete"] for s in stages), "stages": stages}
+        snapshot = {"type": "cascade_cost", "session_id": self.session_id, "revision": self.revision,
+                    "currency": "USD", "basis": "public-list-price", "reviewed_at": REVIEWED_AT,
+                    "known_usd": str(sum((Decimal(s["known_usd"]) for s in stages), Decimal(0))),
+                    "complete": all(s["complete"] for s in stages), "stages": stages}
+        auxiliary = []
+        for aux_stage in ("emotion", "decision"):
+            aux_records = [r for r in self.records.values() if r.get("stage") == aux_stage]
+            if not aux_records:
+                continue
+            prompt_tok = sum(int((r.get("usage") or {}).get("prompt_token_count") or 0) for r in aux_records)
+            output_tok = sum(int((r.get("usage") or {}).get("response_token_count") or 0) for r in aux_records)
+            audio_secs = round(sum(float((r.get("usage") or {}).get("audio_seconds") or 0.0) for r in aux_records), 3)
+            quoted = [quote(r) for r in aux_records]
+            aux_usd = sum((amt for amt, _, _ in quoted if amt is not None), Decimal(0))
+            issues = sorted({err for _, err, _ in quoted if err})
+            auxiliary.append({
+                "stage": aux_stage,
+                "model": aux_records[-1].get("model") or "gemini-decision-2",
+                "requests": len(aux_records),
+                "prompt_tokens": prompt_tok,
+                "output_tokens": output_tok,
+                "audio_seconds": audio_secs,
+                "known_usd": str(aux_usd),
+                "complete": all(amt is not None for amt, _, _ in quoted),
+                "issues": issues,
+            })
+        if auxiliary:
+            snapshot["auxiliary_stages"] = auxiliary
+        return snapshot
 

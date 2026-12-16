@@ -12,3 +12,8 @@ export function diagnosticHeaders(sessionId?: string): Record<string, string> {
   const token = sessionId ? access.get(sessionId) : undefined;
   return token ? { "X-Session-Token": token } : {};
 }
+
+/** True only after createDiagnosticAccess() has minted a session token for this sessionId. */
+export function hasDiagnosticAccess(sessionId?: string): boolean {
+  return Boolean(diagnosticHeaders(sessionId)["X-Session-Token"]);
+}

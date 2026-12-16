@@ -1,6 +1,6 @@
 """Non-blocking user vocal emotion perception powered by Pipecat 1.16 Decisions.
 
-Streams short slices of caller microphone audio to Google's ``gemini-decision-1``
+Streams short slices of caller microphone audio to Google's ``gemini-decision-2``
 classifier (`GoogleDecisionsClassifier`) out-of-band so neither Gemini Live nor
 Cascade incurs any Time-To-First-Byte (TTFB) or session-startup penalty. Emits
 ``user_emotion`` RTVI server messages both while the caller is speaking (interim
@@ -50,7 +50,16 @@ from pipecat.processors.frame_processor import (
 )
 
 
-DEFAULT_DECISION_MODEL = "gemini-decision-1"
+DEFAULT_DECISION_MODEL = "gemini-decision-2"
+DECISION_MODEL_ENV_VAR = "GEMINI_DECISION_MODEL"
+
+
+def resolve_decision_model(explicit: str | None = None) -> str:
+    """Return the Decisions API model ID, honoring ``GEMINI_DECISION_MODEL`` for rollback."""
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip()
+    env_model = (os.getenv(DECISION_MODEL_ENV_VAR) or "").strip()
+    return env_model or DEFAULT_DECISION_MODEL
 DEFAULT_TIMEOUT_SECS = 4.0
 MIN_INTERIM_SECS = 1.2
 INTERIM_INTERVAL_SECS = 1.6
@@ -373,18 +382,21 @@ class AudioEmotionObserver(FrameProcessor):
         session_id: str | None = None,
         api_key: str | None = None,
         project_id: str | None = None,
-        model: str = DEFAULT_DECISION_MODEL,
+        model: str | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECS,
         classifier: BaseClassifier | None = None,
         record_utterance_audio: bool = False,
+        cost_meter: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        resolved_model = resolve_decision_model(model)
         self._session_id = session_id or ""
         self._sample_rate = 16000
-        self._model_name = model
+        self._model_name = resolved_model
         self._timeout_secs = timeout
         self._record_utterance_audio = bool(record_utterance_audio)
+        self._cost_meter = cost_meter
         self._owns_classifier = False
         self._classifier: BaseClassifier | None = None
         self._deferred_project_id = ""
@@ -399,7 +411,7 @@ class AudioEmotionObserver(FrameProcessor):
                 if resolved_key:
                     self._classifier = GoogleDecisionsClassifier(
                         api_key=resolved_key,
-                        model=model,
+                        model=resolved_model,
                         timeout=timeout,
                     )
                     self._owns_classifier = True
@@ -426,7 +438,7 @@ class AudioEmotionObserver(FrameProcessor):
                 if immediate_key:
                     self._classifier = GoogleDecisionsClassifier(
                         api_key=immediate_key,
-                        model=model,
+                        model=resolved_model,
                         timeout=timeout,
                     )
                     self._owns_classifier = True
@@ -914,6 +926,23 @@ class AudioEmotionObserver(FrameProcessor):
                 )
                 input_tokens, output_tokens = self._consume_call_tokens()
 
+            clip_secs = len(pcm_bytes) / max(1, sample_rate * 2)
+            if self._cost_meter is not None:
+                model_id = (self._classifier.model if self._classifier else None) or self._model_name or DEFAULT_DECISION_MODEL
+                self._cost_meter.begin(
+                    "emotion",
+                    model_id,
+                    "gemini",
+                    "global",
+                    complete=True,
+                    usage={
+                        "prompt_token_count": input_tokens,
+                        "response_token_count": output_tokens,
+                        "total_token_count": input_tokens + output_tokens,
+                        "audio_seconds": round(clip_secs, 3),
+                    },
+                )
+
             self._consecutive_failures = 0
             emotion_answer: ChoiceResult | None = answers.get("emotion")
             if emotion_answer is None:
@@ -932,7 +961,6 @@ class AudioEmotionObserver(FrameProcessor):
             descriptor = EMOTION_BY_KEY[final_choice]
             latency_ms = int(round((time.perf_counter() - started) * 1000))
             self._latest_emitted_seq = max(self._latest_emitted_seq, seq)
-            clip_secs = len(pcm_bytes) / max(1, sample_rate * 2)
             top3_str = ",".join(f"{k}:{v:.2f}" for k, v in top3)
 
             logger.debug(

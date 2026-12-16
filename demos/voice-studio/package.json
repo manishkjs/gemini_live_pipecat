@@ -13,17 +13,17 @@
     "test": "node --experimental-strip-types --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@pipecat-ai/voice-ui-kit": "0.14.2",
     "@pipecat-ai/client-js": "1.16.0",
-    "@pipecat-ai/client-react": "1.11.0",
     "@pipecat-ai/websocket-transport": "1.8.2",
-    "react": "19.2.6",
-    "react-dom": "19.2.6",
-    "motion": "13.2.0",
-    "lucide-react": "^1.31.0",
+    "@ui-sdk/core": "^0.1.0-beta.13",
+    "@ui-sdk/react": "^0.1.0-beta.13",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
+    "lucide-react": "^1.31.0",
+    "motion": "13.2.0",
     "radix-ui": "^1.6.7",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
     "tailwind-merge": "3.6.0"
   },
   "devDependencies": {

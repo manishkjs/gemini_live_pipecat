@@ -20,6 +20,13 @@
 *.key
 **/*.key
 
+# Ignore tests outside runtime image
+server/tests
+server/tests/
+server/test_routes.py
+demos/voice-studio/tests
+demos/voice-studio/tests/
+
 # Ignore virtual environments, worktrees, and docs-site
 .venv
 **/.venv

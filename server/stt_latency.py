@@ -39,6 +39,10 @@ class FirstByteAfterSpeechEnd:
         """End of speech -> final transcript (what turn-taking actually waits for)."""
         return self._plausible(now - self._speech_end) if self._speech_end is not None else None
 
+    def reopen(self) -> None:
+        """Re-arm reporting after a suppressed or pre-flush arrival."""
+        self._reported = False
+
     def _report(self, arrived_at: float) -> Optional[float]:
         if self._reported:
             return None

@@ -59,6 +59,48 @@ class TestGeminiTranscribeLiveService(unittest.IsolatedAsyncioTestCase):
             api_key="test_api_key", http_options={"api_version": "v1beta"}
         )
 
+    def test_init_transcribe_live_1_vertex_ai_keeps_ga_name_and_us_eu_location(self):
+        service = CustomGeminiTranscribeLiveService(
+            project_id="example-gcp-project",
+            location="global",
+            model="gemini-transcribe-live-1",
+            languages=[Language("en-US"), Language("hi-IN")],
+            is_ai_studio=False,
+        )
+        self.assertEqual(service.model_name, "gemini-transcribe-live-1")
+        self.assertFalse(service.is_ai_studio)
+        self.assertEqual(service.location, "us")
+        self.client_factory.assert_called_once_with(
+            vertexai=True, project="example-gcp-project", location="us"
+        )
+
+        self.client_factory.reset_mock()
+        eu_service = CustomGeminiTranscribeLiveService(
+            project_id="example-gcp-project",
+            location="europe-west4",
+            model="gemini-transcribe-live-1",
+            languages=[Language("en-US")],
+            is_ai_studio=False,
+        )
+        self.assertEqual(eu_service.model_name, "gemini-transcribe-live-1")
+        self.assertEqual(eu_service.location, "eu")
+        self.client_factory.assert_called_once_with(
+            vertexai=True, project="example-gcp-project", location="eu"
+        )
+
+    def test_init_transcribe_live_1_ai_studio(self):
+        service = CustomGeminiTranscribeLiveService(
+            api_key="test_api_key",
+            model="gemini-transcribe-live-1-aistudio",
+            languages=[Language("en-US")],
+            is_ai_studio=True,
+        )
+        self.assertEqual(service.model_name, "gemini-transcribe-live-1")
+        self.assertTrue(service.is_ai_studio)
+        self.client_factory.assert_called_once_with(
+            api_key="test_api_key", http_options={"api_version": "v1beta"}
+        )
+
 
 class TestTranscribeLiveFinals(unittest.IsolatedAsyncioTestCase):
     """Live probe (2026-09-24): `input_transcription` is one FINAL per utterance, not a

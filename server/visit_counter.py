@@ -1,9 +1,10 @@
 import json
 import os
 import threading
-import urllib.request
 from collections import OrderedDict
 from typing import Dict, Optional
+
+import iap_auth
 
 VISIT_LABEL = "live studio visits"
 VISIT_COUNTER_DB_ID = "v2v-demo-visits"
@@ -14,6 +15,7 @@ _DEFAULT_PATH = os.environ.get(
 )
 
 _lock = threading.Lock()
+_creds_lock = threading.Lock()
 _store_path: Optional[str] = _DEFAULT_PATH
 _initial_seed: int = _DEFAULT_SEED
 _count: Optional[int] = None
@@ -27,17 +29,18 @@ _creds = None
 
 def _get_firestore_token() -> Optional[str]:
     global _creds
-    try:
-        import google.auth
-        from google.auth.transport.requests import Request as GoogleAuthRequest
+    with _creds_lock:
+        try:
+            import google.auth
+            from google.auth.transport.requests import Request as GoogleAuthRequest
 
-        if _creds is None:
-            _creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/datastore"])
-        if not _creds.valid:
-            _creds.refresh(GoogleAuthRequest())
-        return _creds.token
-    except Exception:
-        return None
+            if _creds is None:
+                _creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/datastore"])
+            if not _creds.valid:
+                _creds.refresh(GoogleAuthRequest())
+            return _creds.token
+        except Exception:
+            return None
 
 
 def _firestore_db_path() -> Optional[str]:
@@ -62,16 +65,18 @@ def _firestore_get_visits() -> Optional[int]:
     if not doc_path or not token:
         return None
     url = f"https://firestore.googleapis.com/v1/{doc_path}"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            raw_val = data.get("fields", {}).get("visits", {}).get("integerValue")
-            if raw_val is not None:
-                return max(0, int(raw_val))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
+        resp = iap_auth.get_shared_http_client().get(
+            url, headers={"Authorization": f"Bearer {token}"}, timeout=3.0
+        )
+        if resp.status_code == 404:
             return 0
+        if resp.status_code >= 400:
+            return None
+        data = resp.json()
+        raw_val = data.get("fields", {}).get("visits", {}).get("integerValue")
+        if raw_val is not None:
+            return max(0, int(raw_val))
     except Exception:
         pass
     return None
@@ -99,23 +104,24 @@ def _firestore_increment_visits() -> Optional[int]:
             }
         ]
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results = data.get("writeResults") or []
-            if results:
-                transform_results = results[0].get("transformResults") or []
-                if transform_results and "integerValue" in transform_results[0]:
-                    return max(0, int(transform_results[0]["integerValue"]))
+        resp = iap_auth.get_shared_http_client().post(
+            url,
+            content=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            timeout=3.0,
+        )
+        if resp.status_code >= 400:
+            return None
+        data = resp.json()
+        results = data.get("writeResults") or []
+        if results:
+            transform_results = results[0].get("transformResults") or []
+            if transform_results and "integerValue" in transform_results[0]:
+                return max(0, int(transform_results[0]["integerValue"]))
     except Exception:
         pass
     return None

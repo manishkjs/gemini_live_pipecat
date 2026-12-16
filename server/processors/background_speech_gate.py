@@ -1,4 +1,4 @@
-"""Background speech & side-talk gate powered by Google Decisions (`gemini-decision-1`).
+"""Background speech & side-talk gate powered by Google Decisions (`gemini-decision-2`).
 
 Provides two Pipecat processors that prevent background voices (TV, radio,
 announcements, or side-talk to others in the room) from triggering unwanted
@@ -71,10 +71,13 @@ from pipecat.processors.frame_processor import (
     FrameProcessorSetup,
 )
 
-from processors.emotion_perception import resolve_decision_api_key_async
+from processors.emotion_perception import (
+    DEFAULT_DECISION_MODEL,
+    resolve_decision_api_key_async,
+    resolve_decision_model,
+)
 from processors.turn_telemetry import ORIGIN_KEY
 
-DEFAULT_DECISION_MODEL = "gemini-decision-1"
 DEFAULT_TIMEOUT_SECS = 2.5
 LIVE_DEFAULT_TIMEOUT_SECS = 1.5
 DEFAULT_IGNORE_THRESHOLD = 0.55
@@ -216,7 +219,7 @@ class BackgroundSpeechEvaluator:
         enabled: bool = True,
         ignore_threshold: float = DEFAULT_IGNORE_THRESHOLD,
         timeout_secs: float = DEFAULT_TIMEOUT_SECS,
-        model: str = DEFAULT_DECISION_MODEL,
+        model: str | None = None,
         api_key: str | None = None,
         project_id: str | None = None,
         classifier: BaseClassifier | None = None,
@@ -225,7 +228,7 @@ class BackgroundSpeechEvaluator:
         self.enabled = bool(enabled)
         self._ignore_threshold = max(0.5, min(0.99, float(ignore_threshold)))
         self._timeout_secs = max(0.2, float(timeout_secs))
-        self._model = model
+        self._model = resolve_decision_model(model)
         self._project_id = project_id
         self._persona_hint = (persona_hint or "").strip()
         self._classifier: BaseClassifier | None = classifier
@@ -255,7 +258,7 @@ class BackgroundSpeechEvaluator:
             if resolved_key:
                 self._classifier = GoogleDecisionsClassifier(
                     api_key=resolved_key,
-                    model=model,
+                    model=self._model,
                     timeout=self._timeout_secs,
                 )
                 self._owns_classifier = True
@@ -1408,6 +1411,13 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                 self._unanswered_addressed_turn and not self._inflight_entries
             ):
                 self._unanswered_addressed_turn = False
+                if (
+                    turn_origin is not None
+                    and getattr(turn_origin, "status", None) is None
+                    and frame.metadata.get(ORIGIN_KEY) is None
+                ):
+                    frame.metadata[ORIGIN_KEY] = turn_origin
+                    frame.metadata["turn_id"] = turn_origin.turn_id
                 await self.push_frame(frame, direction)
             return
 

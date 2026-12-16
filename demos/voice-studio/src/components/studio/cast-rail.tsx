@@ -1,7 +1,26 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { getPersonaCastRole } from "@/lib/call-console";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { GlassLayer } from "@/components/liquid-glass";
+import { getPersonaCastRole, getPersonaUiAccent } from "@/lib/call-console";
 import { PERSONAS, type Persona } from "@/lib/personas";
 import { SlidersIcon } from "./console-icons";
+
+const ACTIVE_CAST_OPTICS = {
+  bendMode: "radial" as const,
+  refraction: 1.05,
+  bendDepth: 0.6,
+  bendCurve: 10,
+  saturation: 1.5,
+  frostMix: 0.9,
+  borderWidth: 1,
+  dark: {
+    tintColor: "#0f1c32",
+    tint: 0.56,
+    borderColor: "#7dd3fc",
+    borderAlpha: 0.42,
+    outlineColor: "#000000",
+    outlineAlpha: 0.25,
+  },
+};
 
 interface CastRailProps {
   readonly selectedPersonaId: string;
@@ -103,16 +122,19 @@ export default function CastRail({
           const selected = item.id === selectedPersonaId;
           const isCustom = item.id === "custom";
           const roleText = getPersonaCastRole(item);
+          const itemAccent = getPersonaUiAccent(item.id);
           return (
             <button
               key={item.id}
               type="button"
               role="option"
               data-persona-id={item.id}
+              data-glass-host={selected ? "" : undefined}
               aria-selected={selected}
               aria-disabled={active ? true : undefined}
               tabIndex={selected ? 0 : -1}
-              className={`cast-item${isCustom ? " is-custom" : ""}`}
+              style={{ "--item-accent": itemAccent } as CSSProperties}
+              className={`cast-item${isCustom ? " is-custom" : ""}${selected ? " is-selected" : ""}`}
               onClick={() => {
                 if (active) {
                   onLockedAttempt();
@@ -121,6 +143,16 @@ export default function CastRail({
                 onSelectPersona(item.id);
               }}
             >
+              {selected && (
+                <GlassLayer
+                  material="clear"
+                  tint={0.56}
+                  blur={10}
+                  swell={false}
+                  pull={false}
+                  optics={ACTIVE_CAST_OPTICS}
+                />
+              )}
               <span className="cast-portrait" aria-hidden="true">
                 <CastPortrait persona={item} />
               </span>

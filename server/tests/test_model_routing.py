@@ -11,15 +11,59 @@ from agent import validate_stt_model, validate_llm_model, validate_tts_model
 
 class TestModelRouting(unittest.TestCase):
     def test_stt_model_validation(self):
-        # Gemini 3.5 Transcribe Live
+        from agent import is_gemini_transcribe_live_model, resolve_transcribe_live_route
+
+        # Gemini Transcribe Live 1 (GA: Vertex AI US/EU + AI Studio)
+        self.assertEqual(validate_stt_model("gemini-transcribe-live-1"), "gemini-transcribe-live-1")
+        self.assertEqual(
+            validate_stt_model("gemini-transcribe-live-1-aistudio"),
+            "gemini-transcribe-live-1-aistudio",
+        )
+        self.assertTrue(is_gemini_transcribe_live_model("gemini-transcribe-live-1"))
+        self.assertTrue(is_gemini_transcribe_live_model("gemini-transcribe-live-1-aistudio"))
+        self.assertFalse(is_gemini_transcribe_live_model("chirp_3"))
+        self.assertFalse(is_gemini_transcribe_live_model("gemini-transcribe-1"))
+
+        # Vertex AI gemini-transcribe-live-1 must stay on Vertex AI (even when GEMINI_API_KEY is set),
+        # keep its exact GA model name (no -preview), and map to supported multi-regions us/eu only.
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1", location="us-central1", has_api_key=True),
+            (False, "gemini-transcribe-live-1", "us"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1", location="global", has_api_key=True),
+            (False, "gemini-transcribe-live-1", "us"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1", location="europe-west4", has_api_key=True),
+            (False, "gemini-transcribe-live-1", "eu"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-transcribe-live-1-aistudio", location="us-central1", has_api_key=True),
+            (True, "gemini-transcribe-live-1", "us-central1"),
+        )
+
+        # Gemini 3.5 Transcribe Live (legacy routing preserved)
         self.assertEqual(validate_stt_model("gemini-3.5-transcribe-live"), "gemini-3.5-transcribe-live")
         self.assertEqual(validate_stt_model("gemini-3.5-transcribe-live-aistudio"), "gemini-3.5-transcribe-live-aistudio")
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-3.5-transcribe-live-preview", location="us-central1", has_api_key=True),
+            (False, "gemini-3.5-transcribe-live-preview", "global"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-3.5-transcribe-live", location="us-central1", has_api_key=True),
+            (True, "gemini-3.5-transcribe-live", "us-central1"),
+        )
+        self.assertEqual(
+            resolve_transcribe_live_route("gemini-3.5-transcribe-live", location="us-central1", has_api_key=False),
+            (False, "gemini-3.5-transcribe-live-preview", "global"),
+        )
         # Legacy Cloud Speech v2 models
         self.assertEqual(validate_stt_model("chirp_3"), "chirp_3")
         self.assertEqual(validate_stt_model("chirp_2"), "chirp_2")
         self.assertEqual(validate_stt_model("latest_long"), "latest_long")
-        # Fallback for unknown defaults to gemini-3.5-transcribe-live-aistudio
-        self.assertEqual(validate_stt_model("unknown_stt"), "gemini-3.5-transcribe-live-aistudio")
+        # Fallback for unknown defaults to gemini-transcribe-live-1-aistudio
+        self.assertEqual(validate_stt_model("unknown_stt"), "gemini-transcribe-live-1-aistudio")
 
     def test_llm_model_validation(self):
         from agent import build_cascade_thinking_config, supports_cascade_audio_input
@@ -65,7 +109,7 @@ class TestModelRouting(unittest.TestCase):
         self.assertEqual(validate_tts_model("gemini-2.5-flash-lite-preview-tts"), "gemini-2.5-flash-lite-preview-tts")
         self.assertEqual(validate_tts_model("gemini-2.5-flash-preview-tts"), "gemini-2.5-flash-preview-tts")
         self.assertEqual(validate_tts_model("google-tts"), "google-tts")
-        self.assertEqual(validate_tts_model("unknown_tts"), "gemini-3.8-flash-tts")
+        self.assertEqual(validate_tts_model("unknown_tts"), "gemini-3.8-flash-lite-tts")
 
     def test_live_model_gateway_routing(self):
         from agent_live import resolve_live_model_gateway, build_thinking_config

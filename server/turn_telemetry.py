@@ -6,6 +6,7 @@ No acoustic speech-end or client playback timestamp is invented.
 import time
 import math
 from dataclasses import dataclass
+from typing import Any, Callable, Optional
 from diagnostic_buffer import record_metric
 
 
@@ -18,6 +19,8 @@ class Turn:
     vad_stop_padding_ms: float | None = None
     first_audio: float | None = None
     status: str | None = None
+    context_bindable: bool = True
+    details_provider: Optional[Callable[[], dict[str, Any]]] = None
 
     def metric(self, stage, seconds):
         if (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
@@ -34,6 +37,16 @@ class Turn:
         self.status = status
         details = {"vad_stop_padding_ms": self.vad_stop_padding_ms,
                    "endpoint": "first_server_audio_emission"}
+        if self.details_provider is not None:
+            try:
+                extra = self.details_provider()
+                if isinstance(extra, dict):
+                    for key, value in extra.items():
+                        if key not in details:
+                            details[key] = value
+            except Exception:
+                # Best-effort extra telemetry must never prevent turn completion recording.
+                extra = None
         if status == "ok" and self.vad_stop is not None and self.first_audio is not None:
             elapsed = (self.first_audio - self.vad_stop) * 1000
             if elapsed >= 0:
@@ -45,13 +58,31 @@ class Turn:
 
 
 class TurnTracker:
-    def __init__(self, session_id, bot_type, *, vad_stop_padding_ms=None):
+    def __init__(
+        self,
+        session_id,
+        bot_type,
+        *,
+        vad_stop_padding_ms=None,
+        turn_details_provider: Optional[Callable[[], dict[str, Any]]] = None,
+    ):
         self.session_id, self.bot_type = session_id, bot_type
         self.padding = vad_stop_padding_ms
+        self._turn_details_provider = turn_details_provider
         self.counter = 0
-        self.current = Turn(session_id, 0, bot_type)  # Synthetic greeting: no VAD interval.
+        self.current = Turn(
+            session_id, 0, bot_type, details_provider=self._turn_details_provider
+        )  # Synthetic greeting: no VAD interval.
         self.speaking = False
         self.stopped = False
+
+    def set_turn_details_provider(
+        self,
+        provider: Optional[Callable[[], dict[str, Any]]],
+    ) -> None:
+        """Attach or replace the extra turn-details callback for current and future turns."""
+        self._turn_details_provider = provider
+        self.current.details_provider = provider
 
     def start(self):
         if not self.speaking:
@@ -62,7 +93,12 @@ class TurnTracker:
         if not self.stopped:
             self.current.finish("abandoned")
             self.counter += 1
-            self.current = Turn(self.session_id, self.counter, self.bot_type)
+            self.current = Turn(
+                self.session_id,
+                self.counter,
+                self.bot_type,
+                details_provider=self._turn_details_provider,
+            )
             self.stopped = True
         self.speaking = False
         if vad and self.current.vad_stop is None:
@@ -75,6 +111,10 @@ class TurnTracker:
 
     def mark_ignored(self):
         self.current.finish("ignored")
+
+    def disallow_context_binding(self) -> None:
+        """Prevent a non-VAD synthetic LLM trigger from inheriting an earlier idle VAD turn."""
+        self.current.context_bindable = False
 
     def close(self):
         self.current.finish("abandoned")

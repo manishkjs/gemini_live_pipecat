@@ -1,4 +1,10 @@
 import { useSyncExternalStore, type CSSProperties } from "react";
+import {
+  GlassButton,
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from "@/components/liquid-glass";
 import type { VoiceStudio } from "@/hooks/use-voice-session";
 import {
   computeBubbleBarScale,
@@ -218,50 +224,54 @@ export default function CallDock({
   return (
     <footer className="call-dock" role="region" aria-label="Call controls">
       <div className="dock-left">
-        <button
-          type="button"
-          className="round-btn"
-          id="btn-mic"
-          aria-pressed={muted}
-          aria-label="Mute microphone"
-          onClick={handleToggleMic}
+        <GlassButtonGroup
+          material="clear"
+          size="lg"
+          aria-label="Audio and video controls"
+          className="dock-glass-group"
         >
-          {muted ? <MicOffIcon /> : <MicOnIcon />}
-          <span className="round-lbl" aria-hidden="true">
-            {muted ? "Muted" : "Mic"}
-          </span>
-        </button>
+          <GlassButtonGroupItem
+            id="btn-mic"
+            aria-pressed={muted}
+            aria-label="Mute microphone"
+            className={`dock-group-btn${muted ? " is-danger" : ""}`}
+            onClick={handleToggleMic}
+          >
+            {muted ? <MicOffIcon size={17} /> : <MicOnIcon size={17} />}
+            <span className="dock-group-lbl">{muted ? "Muted" : "Mic"}</span>
+          </GlassButtonGroupItem>
 
-        <button
-          type="button"
-          className="round-btn"
-          id="btn-spk"
-          aria-pressed={!sound}
-          aria-label="Mute speaker"
-          onClick={toggleSound}
-        >
-          {sound ? <SpeakerOnIcon /> : <SpeakerOffIcon />}
-          <span className="round-lbl" aria-hidden="true">
-            {sound ? "Speaker" : "Spk off"}
-          </span>
-        </button>
+          <GlassButtonGroupSeparator />
 
-        <button
-          type="button"
-          className={`round-btn${avatarCompatPaused ? " paused" : ""}`}
-          id="btn-avatar"
-          role="switch"
-          aria-checked={avatarEnabled}
-          aria-disabled={active ? true : undefined}
-          title={active ? "End session or use Settings to toggle 3.8 Live Avatar" : undefined}
-          aria-label={avatarAriaLabel}
-          onClick={handleToggleAvatar}
-        >
-          {avatarEnabled ? <VideoOnIcon /> : <VideoOffIcon />}
-          <span className="round-lbl" aria-hidden="true">
-            {avatarCompatPaused ? "Paused" : "Avatar"}
-          </span>
-        </button>
+          <GlassButtonGroupItem
+            id="btn-spk"
+            aria-pressed={!sound}
+            aria-label="Mute speaker"
+            className={`dock-group-btn${!sound ? " is-danger" : ""}`}
+            onClick={toggleSound}
+          >
+            {sound ? <SpeakerOnIcon size={17} /> : <SpeakerOffIcon size={17} />}
+            <span className="dock-group-lbl">{sound ? "Speaker" : "Spk off"}</span>
+          </GlassButtonGroupItem>
+
+          <GlassButtonGroupSeparator />
+
+          <GlassButtonGroupItem
+            id="btn-avatar"
+            role="switch"
+            aria-checked={avatarEnabled}
+            aria-disabled={active ? true : undefined}
+            title={active ? "End session or use Settings to toggle 3.8 Live Avatar" : undefined}
+            aria-label={avatarAriaLabel}
+            className={`dock-group-btn${
+              avatarCompatPaused ? " is-warn" : avatarEnabled ? " is-accent" : ""
+            }`}
+            onClick={handleToggleAvatar}
+          >
+            {avatarEnabled ? <VideoOnIcon size={17} /> : <VideoOffIcon size={17} />}
+            <span className="dock-group-lbl">{avatarCompatPaused ? "Paused" : "Avatar"}</span>
+          </GlassButtonGroupItem>
+        </GlassButtonGroup>
       </div>
 
       <div className="dock-center">
@@ -273,42 +283,47 @@ export default function CallDock({
             subscribeAudioLevel={subscribeAudioLevel}
             getAudioLevel={getAudioLevel}
             liveEmotion={dockEmotion}
-            emotionEnabled={settings.emotionPerception !== false}
+            emotionEnabled={Boolean(settings.emotionPerception)}
           />
         )}
 
         {isPostCall && (
-          <button
-            type="button"
-            className="dock-secondary-cta"
+          <GlassButton
+            size="md"
+            pull={false}
             id="btn-dock-personas"
+            icon={<ArrowLeftIcon />}
+            iconPosition="start"
             onClick={resetToSetup}
           >
-            <ArrowLeftIcon />
-            <span>All personas</span>
-          </button>
+            All personas
+          </GlassButton>
         )}
 
         {active ? (
-          <button
-            type="button"
-            className="cta end"
+          <GlassButton
+            material="tinted"
+            size="lg"
             id="btn-cta"
+            className="bg-[#f43f5e] text-white dock-cta-end"
+            icon={<PhoneEndIcon />}
+            iconPosition="start"
             onClick={() => void endSession()}
           >
-            <PhoneEndIcon />
-            <span>End call</span>
-          </button>
+            End call
+          </GlassButton>
         ) : (
-          <button
-            type="button"
-            className="cta"
+          <GlassButton
+            material="tinted"
+            size="lg"
             id="btn-cta"
+            className="bg-[#38bdf8] text-[#05121d] dock-cta-start"
+            icon={<MicOnIcon />}
+            iconPosition="start"
             onClick={() => void startBackend()}
           >
-            <MicOnIcon />
-            <span>{startLabel}</span>
-          </button>
+            {startLabel}
+          </GlassButton>
         )}
       </div>
 

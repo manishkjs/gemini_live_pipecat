@@ -515,6 +515,78 @@ class TestLiveWebSocketWireContracts(unittest.IsolatedAsyncioTestCase):
         finals = [f.text for f in emitted_frames if isinstance(f, TranscriptionFrame)]
         self.assertEqual(finals, ["Hello in US English."])
 
+    async def test_transcribe_live_1_aistudio_and_vertex_us_wire_contracts(self) -> None:
+        captured_sockets: list[_FakeLiveWebSocket] = []
+
+        @contextlib.asynccontextmanager
+        async def _fake_ws_connect(uri: str, additional_headers: Any = None, **kwargs: Any):
+            ws = _FakeLiveWebSocket(uri, additional_headers)
+            captured_sockets.append(ws)
+            yield ws
+
+        fake_creds = SimpleNamespace(
+            token="fake-vertex-token",
+            expired=False,
+            valid=True,
+            quota_project_id=None,
+            refresh=lambda _req: None,
+        )
+
+        with (
+            patch("google.genai.live.ws_connect", _fake_ws_connect),
+            patch("google.auth.default", return_value=(fake_creds, "test-proj")),
+        ):
+            for is_ai_studio, model_id, loc in (
+                (True, "gemini-transcribe-live-1-aistudio", "us-central1"),
+                (False, "gemini-transcribe-live-1", "us"),
+            ):
+                svc = agent.CustomGeminiTranscribeLiveService(
+                    project_id="test-proj",
+                    location=loc,
+                    api_key="fake-ai-studio-key" if is_ai_studio else None,
+                    model=model_id,
+                    languages=[Language.EN_US],
+                    is_ai_studio=is_ai_studio,
+                )
+                emitted_frames: list[Any] = []
+
+                async def _capture_push(frame: Any, direction: Any = None) -> None:
+                    emitted_frames.append(frame)
+
+                svc.push_frame = _capture_push
+                svc._handle_transcription = AsyncMock()
+                svc.stop_processing_metrics = AsyncMock()
+
+                worker = asyncio.create_task(svc._streaming_worker())
+                await svc._audio_queue.put(
+                    InputAudioRawFrame(audio=b"\x01\x02" * 320, sample_rate=16000, num_channels=1)
+                )
+                await asyncio.sleep(0.12)
+                svc._stopping = True
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+                finals = [f.text for f in emitted_frames if isinstance(f, TranscriptionFrame)]
+                self.assertEqual(finals, ["Hello in US English."])
+
+        self.assertEqual(len(captured_sockets), 2)
+        ais_ws, vertex_ws = captured_sockets
+        self.assertIn("v1beta.GenerativeService.BidiGenerateContent", ais_ws.uri)
+        self.assertEqual(ais_ws.sent_messages[0]["setup"]["model"], "models/gemini-transcribe-live-1")
+        self.assertEqual(ais_ws.sent_messages[0]["setup"]["generationConfig"]["responseModalities"], ["TEXT"])
+
+        self.assertIn("aiplatform.us.rep.googleapis.com", vertex_ws.uri)
+        self.assertEqual(
+            vertex_ws.sent_messages[0]["setup"]["model"],
+            "projects/test-proj/locations/us/publishers/google/models/gemini-transcribe-live-1",
+        )
+        self.assertEqual(vertex_ws.sent_messages[0]["setup"]["generationConfig"]["responseModalities"], ["TEXT"])
+        vertex_input_tx = vertex_ws.sent_messages[0]["setup"]["inputAudioTranscription"]
+        self.assertEqual(
+            vertex_input_tx.get("language_codes") or vertex_input_tx.get("languageCodes"),
+            ["en-US"],
+        )
+
     def test_gemini_live_aistudio_client_uses_v1beta_by_default_and_preserves_v1alpha(self) -> None:
         svc_default = object.__new__(agent_live.CustomGeminiLiveLLMService)
         svc_default._api_key = "fake-live-key"

@@ -77,13 +77,14 @@ class LangSmithTracer:
     def start_session(self, session_id: str, model: str, voice: Optional[str], language: str, extra_metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
         self.active_session_id = session_id or str(uuid.uuid4())
         self.turn_counter = 0
-        
-        run_id = str(uuid.uuid4())
-        self.current_trace_url = f"https://smith.langchain.com/public/{run_id}/r"
 
         if not self.enabled or not RunTree:
-            logger.info(f"[LangSmith] Session started: {self.active_session_id} (Trace URL: {self.current_trace_url})")
-            return self.current_trace_url
+            self.current_trace_url = None
+            logger.debug("[LangSmith] Tracing disabled for session {}", self.active_session_id)
+            return None
+
+        run_id = str(uuid.uuid4())
+        self.current_trace_url = f"https://smith.langchain.com/public/{run_id}/r"
 
         try:
             metadata = {
@@ -112,6 +113,7 @@ class LangSmithTracer:
 
             logger.info(f"[LangSmith] Root Run posted: {run_id} -> {self.current_trace_url}")
         except Exception as e:
+            self.current_trace_url = None
             logger.error(f"[LangSmith] Failed to start root run: {e}")
 
         return self.current_trace_url

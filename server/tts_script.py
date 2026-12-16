@@ -74,7 +74,8 @@ _SENTINEL_RE = re.compile("\ue100(\\d+)\ue101")
 
 
 def is_gemini_38_tts(model: str | None) -> bool:
-    return (model or "").replace("-aistudio", "") in GEMINI_38_TTS_MODELS
+    clean = (model or "").removesuffix("-aistudio").removesuffix("-bidi")
+    return clean in GEMINI_38_TTS_MODELS
 
 
 def use_vocal_tags() -> bool:
@@ -113,7 +114,7 @@ def speech_prompt_for(
     expressive: bool | None = None,
 ) -> str:
     """The TTS footer for the LLM: what the voice can perform, then how this persona sounds."""
-    model = (tts_model or "").replace("-aistudio", "")
+    model = (tts_model or "").removesuffix("-aistudio").removesuffix("-bidi")
     if model in GEMINI_38_TTS_MODELS:
         from persona_prompt_cards.voice_notes import voice_notes_for  # local: avoids a cycle at import
 

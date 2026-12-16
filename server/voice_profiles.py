@@ -33,6 +33,59 @@ PROFILE_TTL_SECONDS = 300
 
 _PREFIX = "vp_"
 
+_FILE_CACHE_LOCK = threading.Lock()
+_TEXT_FILE_CACHE: Dict[str, tuple[int, int, str]] = {}
+_BYTES_FILE_CACHE: Dict[str, tuple[int, int, bytes]] = {}
+
+
+def _read_cached_text(path: str) -> Optional[str]:
+    """Read a stripped text file with ``(mtime_ns, size)`` RAM caching for fast GCSFuse reads."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    with _FILE_CACHE_LOCK:
+        cached = _TEXT_FILE_CACHE.get(path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2] or None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+    except OSError:
+        return None
+    with _FILE_CACHE_LOCK:
+        _TEXT_FILE_CACHE[path] = (st.st_mtime_ns, st.st_size, content)
+    return content or None
+
+
+def _read_cached_bytes(path: str) -> Optional[bytes]:
+    """Read a binary asset with ``(mtime_ns, size)`` RAM caching to avoid repeated GCSFuse I/O."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    with _FILE_CACHE_LOCK:
+        cached = _BYTES_FILE_CACHE.get(path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2] or None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    with _FILE_CACHE_LOCK:
+        _BYTES_FILE_CACHE[path] = (st.st_mtime_ns, st.st_size, data)
+    return data if data else None
+
+
+def warm_voice_profile_caches() -> None:
+    """Pre-load configured voice keys and Live reference WAV samples into RAM."""
+    for gender in ("male", "female"):
+        load_voice_cloning_key(gender)
+        load_gemini_voice_key(gender)
+    for voice_name in GEMINI_CLONE_VOICES:
+        load_gemini_live_voice_sample(voice_name)
+
 
 def get_voice_cloning_key_file(gender: str) -> Optional[str]:
     """Resolve the voice cloning key file path with automatic fallbacks."""
@@ -58,13 +111,7 @@ def load_voice_cloning_key(gender: str) -> Optional[str]:
     """Read the voice cloning key for male or female from env or local file."""
     path = get_voice_cloning_key_file(gender)
     if path and os.path.isfile(path):
-        try:
-            with open(path, "r") as f:
-                content = f.read().strip()
-                if content:
-                    return content
-        except Exception:
-            pass
+        return _read_cached_text(path)
     return None
 
 
@@ -116,7 +163,12 @@ def is_gemini_clone_voice(voice: Optional[str]) -> bool:
 
 
 def supports_gemini_clone(tts_model: Optional[str]) -> bool:
-    return (tts_model or "").replace("-aistudio", "") in GEMINI_CLONE_TTS_MODELS
+    """True only for AI Studio Gemini 3.8 TTS models (not Vertex Bidi or other Vertex models)."""
+    raw = (tts_model or "").strip()
+    if raw.endswith("-bidi"):
+        return False
+    clean = raw.removesuffix("-aistudio")
+    return clean in GEMINI_CLONE_TTS_MODELS
 
 
 def get_gemini_voice_key_file(gender: str) -> Optional[str]:
@@ -143,11 +195,7 @@ def load_gemini_voice_key(gender: str) -> Optional[str]:
     path = get_gemini_voice_key_file(gender)
     if not path:
         return None
-    try:
-        with open(path, "r") as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
+    return _read_cached_text(path)
 
 
 def resolve_gemini_voice_key(voice: Optional[str]) -> Optional[str]:
@@ -330,12 +378,7 @@ def load_gemini_live_voice_sample(voice: Optional[str]) -> Optional[bytes]:
     path = get_gemini_live_voice_sample_file(gender)
     if not path:
         return None
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-            return data if data else None
-    except OSError:
-        return None
+    return _read_cached_bytes(path)
 
 
 

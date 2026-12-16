@@ -40,6 +40,7 @@ export type MessageMetrics = {
   sttLatency?: number; // In seconds
   llmLatency?: number; // In seconds (TTFB)
   ttsLatency?: number; // In seconds
+  turnTtfb?: number; // Measured speech-end -> first server audio in seconds (Cascade)
   interruptedMs?: number;
   turnCostUSD?: number;
   usage?: UsageTokenData;
@@ -154,6 +155,26 @@ class StudioMicPcm16Processor extends AudioWorkletProcessor {
 registerProcessor("studio-mic-pcm16-processor", StudioMicPcm16Processor);
 `;
 
+let pipecatModulesPromise: Promise<
+  [typeof import("@pipecat-ai/websocket-transport"), typeof import("@pipecat-ai/client-js")]
+> | null = null;
+
+/** Preload heavy Pipecat WebSocket SDK chunks during idle time so Start Call is instant. */
+export function preloadPipecatModules(): Promise<
+  [typeof import("@pipecat-ai/websocket-transport"), typeof import("@pipecat-ai/client-js")]
+> {
+  if (!pipecatModulesPromise) {
+    pipecatModulesPromise = Promise.all([
+      import("@pipecat-ai/websocket-transport"),
+      import("@pipecat-ai/client-js"),
+    ]).catch((err) => {
+      pipecatModulesPromise = null;
+      throw err;
+    });
+  }
+  return pipecatModulesPromise;
+}
+
 /** Connects to this repository's /connect + custom protobuf message contract.
  * Uses public Pipecat transport APIs because this backend does not emit the
  * bot-ready handshake that the higher-level PipecatClient.connect() waits for.
@@ -165,9 +186,7 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
   if (window.location.protocol === "https:" && endpoint.protocol !== "https:") {
     throw new Error("Use an HTTPS backend for this hosted demo. Run the demo locally to connect to localhost over HTTP.");
   }
-  const [{ WebSocketTransport }, { RTVIMessage }] = await Promise.all([
-    import("@pipecat-ai/websocket-transport"), import("@pipecat-ai/client-js"),
-  ]);
+  const [{ WebSocketTransport }, { RTVIMessage }] = await preloadPipecatModules();
   let stopped = false;
   let initialized = false;
   let wsConnected = false;
@@ -189,6 +208,9 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
   // Latency buffers according to canonical protocol invariants
   let pendingSTTLatency: number | null = null;
   let lastTurnSTTLatency: number | null = null;
+  let awaitingLateStt = false;
+  let awaitingLateSttAt = 0;
+  let activeAssistantResponseIdForStt: string | null = null;
   let pendingLLMLatency: number | null = null;
   let pendingTTSLatency: number | null = null;
 
@@ -256,6 +278,10 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         audio: audioConstraints,
         video: false,
       });
+      if (stopped) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       this.micStream = stream;
       const track = stream.getAudioTracks()[0];
       if (track) {
@@ -272,8 +298,22 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       } finally {
         URL.revokeObjectURL(workletUrl);
       }
+      if (stopped) {
+        stream.getTracks().forEach((t) => t.stop());
+        this.micStream = null;
+        this.micContext = null;
+        if (micCtx.state !== "closed") await micCtx.close().catch(() => {});
+        return;
+      }
       if (micCtx.state === "suspended") {
         await micCtx.resume();
+      }
+      if (stopped) {
+        stream.getTracks().forEach((t) => t.stop());
+        this.micStream = null;
+        this.micContext = null;
+        if (micCtx.state !== "closed") await micCtx.close().catch(() => {});
+        return;
       }
 
       const sourceNode = micCtx.createMediaStreamSource(stream);
@@ -506,6 +546,15 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
     playerSampleRate: 24000,
   });
 
+  const releaseLocalMediaAndAudio = async () => {
+    try { transport.tracks().local?.audio?.stop(); } catch { /* Initialization may be incomplete. */ }
+    try { await transport.disconnect(); } catch { /* Release the remaining local media below. */ }
+    destination?.stream.getTracks().forEach((track) => track.stop());
+    if (context && context.state !== "closed") {
+      try { await context.close(); } catch { /* Ignore double close. */ }
+    }
+  };
+
   const disconnect = async () => {
     if (stopped) return;
     stopped = true;
@@ -517,12 +566,7 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       botSpeechStopTimer = null;
     }
     await media.userStartedSpeaking();
-    if (initialized) {
-      try { transport.tracks().local?.audio?.stop(); } catch { /* Initialization may be incomplete. */ }
-      try { await transport.disconnect(); } catch { /* Release the remaining local media below. */ }
-    }
-    destination?.stream.getTracks().forEach((track) => track.stop());
-    if (context && context.state !== "closed") await context.close();
+    await releaseLocalMediaAndAudio();
     events.onTrack(null);
     events.onLevel(0);
   };
@@ -690,10 +734,14 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
           }
         }
         events.onPartialUser("");
-        const effStt = data.stt_latency !== undefined ? data.stt_latency : (pendingSTTLatency !== null ? pendingSTTLatency : undefined);
+        const rawStt = data.stt_latency !== undefined ? data.stt_latency : (pendingSTTLatency !== null ? pendingSTTLatency : undefined);
+        const effStt = typeof rawStt === "number" && Number.isFinite(rawStt) && rawStt > 0 ? rawStt : undefined;
         pendingSTTLatency = null;
         if (!isAlreadyIgnored) {
           lastTurnSTTLatency = effStt ?? null;
+          awaitingLateStt = effStt === undefined;
+          awaitingLateSttAt = effStt === undefined ? performance.now() : 0;
+          activeAssistantResponseIdForStt = null;
         }
         events.onMessage("user", data.text, false, {
           sttLatency: effStt,
@@ -714,6 +762,9 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         pendingTTSLatency = null;
         const effStt = settings.engine === "cascade" ? (lastTurnSTTLatency ?? undefined) : undefined;
         lastTurnSTTLatency = null;
+        if (settings.engine === "cascade" && effStt === undefined && awaitingLateStt && data.response_id) {
+          activeAssistantResponseIdForStt = data.response_id;
+        }
 
         if (isAvatarActive(settings)) {
           events.onPhase("speaking");
@@ -738,6 +789,12 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       }
     } else if (data.type === "interim_transcription" || data.type === "interim_input_transcription") {
       if (typeof data.text === "string") {
+        if (data.text.trim()) {
+          // New speech segment has started; any pending late STT backfill for an earlier
+          // bubble has expired so the next stt_latency belongs to this new segment.
+          awaitingLateStt = false;
+          activeAssistantResponseIdForStt = null;
+        }
         events.onPartialUser(data.text);
       }
     } else if (data.type === "metrics") {
@@ -749,7 +806,10 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         avatarSpeechInTurn = false;
         pendingLLMLatency = null;
         pendingTTSLatency = null;
+        pendingSTTLatency = null;
         lastTurnSTTLatency = null;
+        awaitingLateStt = false;
+        activeAssistantResponseIdForStt = null;
         if (isAvatarActive(settings) && !hadAvatarSpeech) {
           events.onPhase("listening");
         }
@@ -757,20 +817,39 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
       } else if (p.type === "interruption") {
         turnStarted = false;
         avatarSpeechInTurn = false;
+        pendingSTTLatency = null;
+        awaitingLateStt = false;
+        activeAssistantResponseIdForStt = null;
         void media.userStartedSpeaking();
         events.onAvatarInterrupted?.();
         events.onPhase("listening");
         events.onMetricUpdate?.("interruption", p);
       } else if (p.type === "stt_latency") {
-        pendingSTTLatency = p.value ?? null;
-        lastTurnSTTLatency = p.value ?? null;
-        events.onMetricUpdate?.("stt_latency", p);
+        if (typeof p.value === "number" && Number.isFinite(p.value) && p.value > 0) {
+          const isLateBackfill = awaitingLateStt && (performance.now() - awaitingLateSttAt) <= 450;
+          const lateAssistantResponseId = isLateBackfill ? activeAssistantResponseIdForStt : null;
+          awaitingLateStt = false;
+          activeAssistantResponseIdForStt = null;
+          if (!isLateBackfill) {
+            pendingSTTLatency = p.value;
+          }
+          lastTurnSTTLatency = p.value;
+          events.onMetricUpdate?.("stt_latency", {
+            ...p,
+            backfill_user: isLateBackfill,
+            ...(lateAssistantResponseId ? { assistant_response_id: lateAssistantResponseId } : {}),
+          });
+        }
       } else if (p.type === "llm_latency") {
         pendingLLMLatency = p.value ?? null;
         events.onMetricUpdate?.("llm_latency", p);
       } else if (p.type === "tts_latency") {
         pendingTTSLatency = p.value ?? null;
         events.onMetricUpdate?.("tts_latency", p);
+      } else if (p.type === "turn_ttfb") {
+        if (typeof p.value === "number" && Number.isFinite(p.value) && p.value > 0) {
+          events.onMetricUpdate?.("turn_ttfb", p);
+        }
       } else if (p.type === "cascade_cost") {
         events.onMetricUpdate?.("cascade_cost", p);
       } else if (p.type === "usage") {
@@ -829,6 +908,10 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         }
       }
       events.onMetricUpdate?.("background_gate", data);
+    } else if (data.type === "noise_lane_status") {
+      events.onMetricUpdate?.("noise_lane_status", data);
+    } else if (data.type === "noise_lane_rms") {
+      events.onMetricUpdate?.("noise_lane_rms", data);
     } else if (data.type === "error" || message.type === "error") {
       events.onError("Your backend reported an error. Check its logs and selected model.");
     }
@@ -836,51 +919,86 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
 
   return {
     async connect() {
-      let response: Response;
+      // Overlap POST /connect, AudioContext + mic AudioWorklet initialization, and cross-origin
+      // SNI priming so browser Start Call drops from ~2.3s to ~0.3s.
       const timeout = setTimeout(() => controller.abort(), 20000);
+      const connectFetchPromise = (async (): Promise<string> => {
+        let response: Response;
+        try {
+          response = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...diagnosticHeaders(settings.sessionId) },
+            credentials: "include",
+            body: JSON.stringify(request.body),
+            signal: controller.signal,
+          });
+        } catch (error) {
+          if (stopped) return "";
+          throw new Error(error instanceof DOMException && error.name === "AbortError"
+            ? "The backend took too long to respond. Check the address and try again."
+            : "Cannot reach your backend. Check its HTTPS address, CORS settings, and that it is running.");
+        } finally { clearTimeout(timeout); }
+        if (!response.ok) throw new Error(`Backend returned HTTP ${response.status}. Check that /connect is available.`);
+        const result = await response.json() as { ws_url?: unknown };
+        return validateSocketUrl(result.ws_url, settings.backendUrl);
+      })();
+
+      const audioInitPromise = (async (): Promise<void> => {
+        const AudioCtx =
+          window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        context = new AudioCtx({ sampleRate: 24000, latencyHint: "interactive" });
+        speakerGain = context.createGain();
+        speakerGain.gain.value = soundEnabled ? 1 : 0;
+        speakerGain.connect(context.destination);
+        destination = context.createMediaStreamDestination();
+        analyser = context.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.connect(destination);
+        await context.resume();
+        initialized = true;
+        try { await transport.initDevices(); }
+        catch { throw new Error("Microphone access failed. Allow microphone access in your browser, then try again."); }
+      })();
+
+      const needsOriginSniPrime =
+        typeof window !== "undefined" &&
+        window.location.protocol === "https:" &&
+        endpoint.origin !== window.location.origin;
+      const sniPrimePromise = needsOriginSniPrime
+        ? fetch(window.location.origin + "/connect/system-prompt", {
+            credentials: "include",
+            signal: controller.signal,
+          }).catch(() => {})
+        : Promise.resolve();
+
+      let wsUrl: string;
       try {
-        response = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...diagnosticHeaders(settings.sessionId) },
-          credentials: "include",
-          body: JSON.stringify(request.body),
-          signal: controller.signal,
-        });
-      } catch (error) {
-        if (stopped) return;
-        throw new Error(error instanceof DOMException && error.name === "AbortError"
-          ? "The backend took too long to respond. Check the address and try again."
-          : "Cannot reach your backend. Check its HTTPS address, CORS settings, and that it is running.");
-      } finally { clearTimeout(timeout); }
-      if (!response.ok) throw new Error(`Backend returned HTTP ${response.status}. Check that /connect is available.`);
-      const result = await response.json() as { ws_url?: unknown };
-      const wsUrl = validateSocketUrl(result.ws_url, settings.backendUrl);
-      if (stopped) return;
-      const AudioCtx =
-        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      context = new AudioCtx({ sampleRate: 24000, latencyHint: "interactive" });
-      speakerGain = context.createGain();
-      speakerGain.gain.value = soundEnabled ? 1 : 0;
-      speakerGain.connect(context.destination);
-      destination = context.createMediaStreamDestination();
-      analyser = context.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.connect(destination);
-      await context.resume();
-      initialized = true;
-      try { await transport.initDevices(); }
-      catch { throw new Error("Microphone access failed. Allow microphone access in your browser, then try again."); }
+        [wsUrl] = await Promise.all([connectFetchPromise, audioInitPromise, sniPrimePromise]);
+      } catch (err) {
+        // Abort sibling fetches immediately so mic denial doesn't block up to 20s,
+        // then wait for any in-flight media init and release resources even if already stopped.
+        controller.abort();
+        await Promise.allSettled([connectFetchPromise, audioInitPromise, sniPrimePromise]);
+        if (stopped) {
+          await releaseLocalMediaAndAudio();
+          return;
+        }
+        await disconnect();
+        throw err;
+      }
+      if (stopped || !wsUrl) {
+        await releaseLocalMediaAndAudio();
+        return;
+      }
       if (!media.isMicEnabled) {
         media.enableMic(false);
         transport.enableMic?.(false);
       }
-      if (stopped) {
-        transport.tracks().local?.audio?.stop();
-        await transport.disconnect();
-        return;
-      }
-      events.onTrack(destination.stream.getAudioTracks()[0]);
-      const values = new Float32Array(analyser.fftSize);
+      const activeDestination = destination;
+      const activeAnalyser = analyser;
+      if (!activeDestination || !activeAnalyser) return;
+      events.onTrack(activeDestination.stream.getAudioTracks()[0]);
+      const values = new Float32Array(activeAnalyser.fftSize);
       levelTimer = setInterval(() => {
         if (!analyser || !context || stopped) return;
         const nowSec = context.currentTime;
@@ -902,15 +1020,6 @@ export async function createLiveSession(settings: SessionSettings, events: Sessi
         const effectiveRms = Math.max(analyserRms, activeEnv?.rms ?? 0);
         events.onLevel(Math.min(1, effectiveRms * 6));
       }, 80);
-
-      // Prime connection to resolve SNI matching before establishing WebSocket
-      if (typeof window !== "undefined" && window.location.protocol === "https:") {
-        try {
-          await fetch(window.location.origin + "/connect/system-prompt", { credentials: "include" });
-        } catch {
-          // ignore
-        }
-      }
 
       try {
         await transport.connect({ wsUrl });

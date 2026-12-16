@@ -1,22 +1,45 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { GlassButton, GlassCard, GlassTabs } from "@/components/liquid-glass";
 import type { VoiceStudio } from "@/hooks/use-voice-session";
 import { formatVoiceShortLabel, getPipelineNodes, getScenarioStages } from "@/lib/call-console";
 import { getPersonaPrompt } from "@/lib/personas";
 import { estimateTokens } from "@/lib/pricing";
-import { buildPersonaPromptUrl } from "@/lib/voice-session";
-import { ChevronRightIcon, PlaySampleIcon, SlidersIcon, StopSampleIcon } from "./console-icons";
+import { vobizNoiseLaneLabel } from "@/lib/vobiz-telephony";
+import {
+  buildPersonaPromptUrl,
+  isAvatarActive,
+  resolveNoiseLane,
+} from "@/lib/voice-session";
+import {
+  ChevronRightIcon,
+  MicOnIcon,
+  PhoneCallIcon,
+  PlaySampleIcon,
+  SlidersIcon,
+  StopSampleIcon,
+} from "./console-icons";
+import { OBSIDIAN_CARD_OPTICS } from "./glass-optics";
 
 type PreCallTab = "scenario" | "prompt" | "pipeline";
 
-const TAB_ORDER: readonly PreCallTab[] = ["scenario", "prompt", "pipeline"];
-
 interface PreCallCardProps {
   readonly studio: VoiceStudio;
+  readonly onOpenVobiz?: () => void;
 }
 
-/** Persona-centered Pre-Call setup card with Scenario, System prompt, and Pipeline tabs. */
-export default function PreCallCard({ studio }: PreCallCardProps) {
-  const { persona, custom, settings, playingSample, showInlineEditor, setShowInlineEditor, toggleVoiceSample, update } = studio;
+/** Persona-centered Liquid Glass Pre-Call setup card with Scenario, System prompt, and Pipeline tabs. */
+export default function PreCallCard({ studio, onOpenVobiz }: PreCallCardProps) {
+  const {
+    persona,
+    custom,
+    settings,
+    playingSample,
+    showInlineEditor,
+    setShowInlineEditor,
+    toggleVoiceSample,
+    startBackend,
+    update,
+  } = studio;
   const [activeTab, setActiveTab] = useState<PreCallTab>("scenario");
   const [copiedQuote, setCopiedQuote] = useState(false);
   const [portraitFailed, setPortraitFailed] = useState(false);
@@ -111,6 +134,17 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
   const isLockedPrompt = Boolean(persona.architectureLocked);
   const isMultistage = stages.length > 4;
   const timelineCols = stages.length === 3 ? "cols-3" : "cols-4";
+  const isCascade = settings.engine === "cascade";
+  const avatarLiveActive = isAvatarActive(settings);
+  const noiseLaneMode = resolveNoiseLane(settings);
+  const modelPillLabel = isCascade
+    ? settings.llmModel
+    : settings.model.replace(/-aistudio$/, "");
+  const startLabel = isCascade
+    ? "Start Cascade Session"
+    : avatarLiveActive
+      ? "Start Live Avatar"
+      : "Start Voice Session";
 
   const handleCopyOpening = async () => {
     if (!persona.opening) return;
@@ -124,23 +158,6 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
     }
   };
 
-  const handleTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
-    e.preventDefault();
-    const idx = TAB_ORDER.indexOf(activeTab);
-    let nextIdx = idx;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % TAB_ORDER.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
-    else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = TAB_ORDER.length - 1;
-    const nextTab = TAB_ORDER[nextIdx];
-    if (!nextTab) return;
-    setActiveTab(nextTab);
-    requestAnimationFrame(() => {
-      document.getElementById(`cc-tab-${nextTab}`)?.focus();
-    });
-  };
-
   const panelClass = [
     "cc-panel",
     "scroll-area",
@@ -151,7 +168,12 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
     .join(" ");
 
   return (
-    <div className="call-card">
+    <GlassCard
+      blur={14}
+      tint={0.58}
+      optics={OBSIDIAN_CARD_OPTICS}
+      className="call-card rounded-[20px]"
+    >
       <div className="cc-portrait-wrap">
         <div className={`cc-portrait${playingSample ? " is-speaking" : ""}`}>
           {persona.portrait && !portraitFailed ? (
@@ -168,10 +190,13 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
           )}
         </div>
         <span className="cc-voice">{voiceCaption}</span>
-        <button
-          type="button"
+        <GlassButton
           id="btn-sample"
-          className="cc-sample"
+          size="sm"
+          pull={false}
+          material={playingSample ? "tinted" : "clear"}
+          icon={playingSample ? <StopSampleIcon /> : <PlaySampleIcon />}
+          iconPosition="start"
           aria-pressed={playingSample}
           aria-label={
             playingSample
@@ -179,11 +204,11 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
               : "Preview opening line with browser speech synthesis"
           }
           title="Previews the opening line using browser speech synthesis"
+          className={`cc-sample-glass ${playingSample ? "bg-[#38bdf8]/25 text-[#7dd3fc]" : ""}`}
           onClick={toggleVoiceSample}
         >
-          {playingSample ? <StopSampleIcon /> : <PlaySampleIcon />}
-          <span>{playingSample ? "Stop preview" : "Browser preview"}</span>
-        </button>
+          {playingSample ? "Stop preview" : "Browser preview"}
+        </GlassButton>
       </div>
 
       <div className="cc-body">
@@ -192,11 +217,51 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
             {custom ? persona.name : persona.agentName}
             {!custom && <small>· {persona.name}</small>}
           </h1>
+          <span
+            className={`cc-engine-badge ${isCascade ? "is-cascade" : "is-live"}`}
+            data-testid="precall-engine-badge"
+          >
+            <span className="cc-engine-dot" aria-hidden="true" />
+            <span>{isCascade ? "Cascade" : "Live"}</span>
+          </span>
+        </div>
+
+        <div className="cc-meta-pills" aria-label="Active session stack">
+          <span className="cc-meta-pill is-model">{modelPillLabel}</span>
+          <span className="cc-meta-pill">{formatVoiceShortLabel(settings.voice)}</span>
+          <span className="cc-meta-pill is-lane">{vobizNoiseLaneLabel(noiseLaneMode)}</span>
         </div>
 
         <p className="cc-role">
           <strong>Your role:</strong> {persona.userRole}
         </p>
+
+        <div className="cc-cta-row">
+          <GlassButton
+            id="btn-precall-start"
+            material="tinted"
+            size="lg"
+            className="bg-[#38bdf8] text-[#05121d] cc-primary-cta"
+            icon={<MicOnIcon size={17} />}
+            iconPosition="start"
+            onClick={() => void startBackend()}
+          >
+            {startLabel}
+          </GlassButton>
+          {onOpenVobiz && (
+            <GlassButton
+              id="btn-precall-vobiz"
+              material="clear"
+              size="lg"
+              className="cc-vobiz-cta"
+              icon={<PhoneCallIcon size={16} />}
+              iconPosition="start"
+              onClick={onOpenVobiz}
+            >
+              Call My Phone · India
+            </GlassButton>
+          )}
+        </div>
 
         {persona.opening ? (
           <div className="cc-quote">
@@ -229,43 +294,20 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
           </div>
         )}
 
-        <div className="cc-tabs" role="tablist" aria-label="Persona details" onKeyDown={handleTabKeyDown}>
-          <button
-            type="button"
-            role="tab"
-            id="cc-tab-scenario"
-            aria-controls="cc-tabpanel"
-            aria-selected={activeTab === "scenario"}
-            tabIndex={activeTab === "scenario" ? 0 : -1}
-            className="cc-tab"
-            onClick={() => setActiveTab("scenario")}
-          >
-            Scenario · {stages.length} stages
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="cc-tab-prompt"
-            aria-controls="cc-tabpanel"
-            aria-selected={activeTab === "prompt"}
-            tabIndex={activeTab === "prompt" ? 0 : -1}
-            className="cc-tab"
-            onClick={() => setActiveTab("prompt")}
-          >
-            System prompt
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="cc-tab-pipeline"
-            aria-controls="cc-tabpanel"
-            aria-selected={activeTab === "pipeline"}
-            tabIndex={activeTab === "pipeline" ? 0 : -1}
-            className="cc-tab"
-            onClick={() => setActiveTab("pipeline")}
-          >
-            Pipeline
-          </button>
+        <div className="cc-glass-tabs-wrap">
+          <GlassTabs<PreCallTab>
+            aria-label="Persona details"
+            size="sm"
+            value={activeTab}
+            onValueChange={setActiveTab}
+            highlightClassName="bg-white/15 border border-white/25"
+            className="cc-glass-tabs"
+            options={[
+              { value: "scenario", label: `Scenario · ${stages.length} stages` },
+              { value: "prompt", label: "System prompt" },
+              { value: "pipeline", label: "Pipeline" },
+            ]}
+          />
         </div>
 
         <div
@@ -375,6 +417,6 @@ export default function PreCallCard({ studio }: PreCallCardProps) {
           )}
         </div>
       </div>
-    </div>
+    </GlassCard>
   );
 }

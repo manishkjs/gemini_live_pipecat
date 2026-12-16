@@ -380,6 +380,9 @@ class FirestoreSharedStore:
         return f"{self._db_path}/documents/studio_voice_profiles/{_doc_key(profile_id)}"
 
     def _request(self, method: str, url: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        import io
+        import iap_auth
+
         token = self._token()
         if not token:
             raise SharedStoreError("Shared session store access token unavailable")
@@ -387,13 +390,23 @@ class FirestoreSharedStore:
         headers = {"Authorization": f"Bearer {token}"}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError:
-            raise
+            resp = iap_auth.get_shared_http_client().request(
+                method, url, content=data, headers=headers, timeout=5.0
+            )
+        except Exception as exc:
+            raise SharedStoreError(f"Firestore request failed ({method}): {exc}") from exc
+        if resp.status_code >= 400:
+            raise urllib.error.HTTPError(
+                url,
+                resp.status_code,
+                resp.reason_phrase or "",
+                dict(resp.headers),
+                io.BytesIO(resp.content),
+            )
+        try:
+            raw = resp.text
+            return json.loads(raw) if raw else {}
         except Exception as exc:
             raise SharedStoreError(f"Firestore request failed ({method}): {exc}") from exc
 
