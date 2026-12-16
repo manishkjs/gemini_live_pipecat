@@ -52,7 +52,7 @@ function TurnMetricChips({
               className={`chip bg-gate ${gate.decision === "respond" ? "respond" : "quiet"}`}
               title={
                 gate.decision === "respond"
-                  ? `Addressed to assistant (${addressedPct}% confidence, ${gate.latencyMs}ms via gemini-decision-1)`
+                  ? `Addressed to assistant (${addressedPct}% confidence, ${gate.latencyMs}ms via gemini-decision-2)`
                   : `Ignored background speech / side-talk (${addressedPct}% addressed, ${Math.round(gate.backgroundProbability * 100)}% background, ${gate.latencyMs}ms)`
               }
             >

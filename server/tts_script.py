@@ -74,7 +74,8 @@ _SENTINEL_RE = re.compile("\ue100(\\d+)\ue101")
 
 
 def is_gemini_38_tts(model: str | None) -> bool:
-    return (model or "").replace("-aistudio", "") in GEMINI_38_TTS_MODELS
+    clean = (model or "").removesuffix("-aistudio").removesuffix("-bidi")
+    return clean in GEMINI_38_TTS_MODELS
 
 
 def use_vocal_tags() -> bool:

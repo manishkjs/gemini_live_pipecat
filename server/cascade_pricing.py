@@ -35,6 +35,11 @@ def metadata_dict(value):
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _strip_tts_transport_suffix(model):
+    """Strip transport routing suffixes (``-aistudio``, ``-bidi``) from TTS model IDs."""
+    return (model or "").removesuffix("-aistudio").removesuffix("-bidi")
+
+
 def rate_card(stage, model, provider, region="global", at=None):
     """Exact allowlist; region/date are the actual request configuration."""
     at = at or datetime.now(timezone.utc).date().isoformat()
@@ -81,8 +86,8 @@ def rate_card(stage, model, provider, region="global", at=None):
     elif stage == "stt" and provider == "cloud-speech-v2" and model in ("chirp_3", "chirp_2", "latest_long", "latest_short", "telephony"):
         # Standard recognition, first monthly tier. Invoice tiers are account-wide.
         card.update(audio_minute="0.016", source=SOURCES["speech"])
-    elif stage == "tts" and model.replace("-aistudio", "") in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts") and provider in ("gemini", "vertex"):
-        clean_tts_model = model.replace("-aistudio", "")
+    elif stage == "tts" and _strip_tts_transport_suffix(model) in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts") and provider in ("gemini", "vertex"):
+        clean_tts_model = _strip_tts_transport_suffix(model)
         tts_prices = {
             "gemini-3.8-flash-tts": ("0.50", "9.00") if at <= "2026-12-31" else ("1.00", "18.00"),
             "gemini-3.8-flash-lite-tts": ("0.50", "6.00") if at <= "2026-12-31" else ("1.00", "12.00"),
@@ -101,6 +106,9 @@ def rate_card(stage, model, provider, region="global", at=None):
                     audio_out="20.00" if higher_rate else "10.00", source=SOURCES["tts"])
     elif stage == "tts" and provider == "cloud-tts" and model in ("chirp3-hd", "chirp3-instant-custom-voice"):
         card.update(characters="60.00" if model == "chirp3-instant-custom-voice" else "30.00", source=SOURCES["tts"])
+    elif stage in ("emotion", "decision") and model in ("gemini-decision-1", "gemini-decision-2") and provider in ("gemini", "vertex"):
+        # Decisions API bills input tokens uniformly across modalities ($0.10 / 1M); 0 output tokens.
+        card.update(text_in="0.10", audio_in="0.10", text_out="0.00", source=SOURCES[provider])
     else:
         return None
     return card
@@ -188,6 +196,10 @@ def quote(record):
         if cache or thinking:
             return None, "Unexpected cached/thinking usage for STT", card
         return (Decimal(input_total) * Decimal(card["audio_in"]) + Decimal(output) * Decimal(card["text_out"])) / MILLION, None, card
+    if record["stage"] in ("emotion", "decision"):
+        if cache or thinking:
+            return None, "Unexpected cached/thinking usage for Decisions", card
+        return (Decimal(input_total) * Decimal(card["text_in"])) / MILLION, None, card
     # LLM: output includes thinking; cached input (cached_content_token_count) is billed
     # at cached_text_in / cached_audio_in, and remaining uncached input at text_in / audio_in.
     details = modality_counts(u.get("prompt_tokens_details"))
@@ -345,16 +357,18 @@ class CascadeCostLedger:
             prompt_tok = sum(int((r.get("usage") or {}).get("prompt_token_count") or 0) for r in emotion_records)
             output_tok = sum(int((r.get("usage") or {}).get("response_token_count") or 0) for r in emotion_records)
             audio_secs = round(sum(float((r.get("usage") or {}).get("audio_seconds") or 0.0) for r in emotion_records), 3)
-            issues = sorted({r.get("issue") or "No verified rate for this model/provider" for r in emotion_records})
+            quoted = [quote(r) for r in emotion_records]
+            emo_usd = sum((amt for amt, _, _ in quoted if amt is not None), Decimal(0))
+            issues = sorted({err for _, err, _ in quoted if err})
             snapshot["auxiliary_stages"] = [{
                 "stage": "emotion",
-                "model": emotion_records[-1].get("model") or "gemini-decision-1",
+                "model": emotion_records[-1].get("model") or "gemini-decision-2",
                 "requests": len(emotion_records),
                 "prompt_tokens": prompt_tok,
                 "output_tokens": output_tok,
                 "audio_seconds": audio_secs,
-                "known_usd": "0",
-                "complete": False,
+                "known_usd": str(emo_usd),
+                "complete": all(amt is not None for amt, _, _ in quoted),
                 "issues": issues,
             }]
         return snapshot

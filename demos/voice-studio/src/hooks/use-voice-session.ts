@@ -1112,7 +1112,7 @@ export function useVoiceSession() {
               latencyMs: Number.isFinite(val.latency_ms) ? Math.max(0, Math.round(Number(val.latency_ms))) : 0,
               inputTokens: Number.isFinite(val.input_tokens) ? Math.max(0, Math.round(Number(val.input_tokens))) : 0,
               outputTokens: Number.isFinite(val.output_tokens) ? Math.max(0, Math.round(Number(val.output_tokens))) : 0,
-              model: typeof val.model === "string" ? val.model : "gemini-decision-1",
+              model: typeof val.model === "string" ? val.model : "gemini-decision-2",
               seq: typeof val.seq === "number" ? val.seq : undefined,
               utteranceId: typeof val.utterance_id === "number" ? val.utterance_id : undefined,
             };

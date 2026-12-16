@@ -586,7 +586,7 @@ export default function ObservabilityDrawer({
                   <span className="k">Perception</span>
                   <span className="v">
                     {Boolean(settings.emotionPerception)
-                      ? "gemini-decision-1 (audio)"
+                      ? `${liveEmotion?.model ?? "gemini-decision-2"} (audio)`
                       : "Off"}
                   </span>
                 </div>
@@ -745,7 +745,7 @@ export default function ObservabilityDrawer({
                   <h3>
                     <span>Caller perception</span>
                     <span className="mono-pill">
-                      {liveEmotion?.model ?? "gemini-decision-1"}
+                      {liveEmotion?.model ?? "gemini-decision-2"}
                     </span>
                   </h3>
                   {liveEmotion ? (
@@ -786,7 +786,7 @@ export default function ObservabilityDrawer({
                 <section className="cs-sec" id="obs-bg-gate-sec">
                   <h3>
                     <span>Background speech gate</span>
-                    <span className="mono-pill">gemini-decision-1</span>
+                    <span className="mono-pill">gemini-decision-2</span>
                   </h3>
                   {gateStats && gateStats.count > 0 ? (
                     <>

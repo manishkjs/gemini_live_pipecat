@@ -1,0 +1,461 @@
+"""Unit tests for Decisions API v2 defaults/pricing, TTS runaway guard, and Vertex Bidi TTS."""
+from __future__ import annotations
+
+import asyncio
+import base64
+from decimal import Decimal
+import json
+import os
+import sys
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import numpy as np
+
+SERVER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if SERVER_DIR not in sys.path:
+    sys.path.insert(0, SERVER_DIR)
+
+import cascade_pricing  # noqa: E402
+from processors import background_speech_gate, emotion_perception  # noqa: E402
+from processors.gemini_bidi_tts import (  # noqa: E402
+    BidiTTSWarmPool,
+    bidi_ws_url,
+    build_bidi_chunk_frame,
+    build_bidi_setup_frame,
+    normalize_bidi_usage_metadata,
+    redact_sensitive,
+    resolve_bidi_location,
+    stream_bidi_tts_turn,
+)
+from processors.tts_reliability import (  # noqa: E402
+    BIDI_NORMAL_MAX_OUTPUT_TOKENS,
+    BIDI_SHORT_MAX_OUTPUT_TOKENS,
+    GreetingBackchannelCache,
+    TTSAudioRunawayGuard,
+    bidi_max_output_tokens_bucket,
+    compute_bidi_max_output_tokens,
+    prepare_short_tts_input,
+    trim_runaway_silence_pcm16,
+)
+import tts_script  # noqa: E402
+import voice_profiles  # noqa: E402
+
+
+def _pcm_tone(amplitude: int, duration_s: float, sample_rate: int = 24000) -> bytes:
+    n = max(1, int(round(sample_rate * duration_s)))
+    return np.full(n, amplitude, dtype="<i2").tobytes()
+
+
+def _pcm_zeros(duration_s: float, sample_rate: int = 24000) -> bytes:
+    n = max(1, int(round(sample_rate * duration_s)))
+    return bytes(n * 2)
+
+
+class _FakeWebSocket:
+    """Minimal in-memory WebSocket matching ``websockets`` client behavior."""
+
+    def __init__(self, incoming: list[str | Exception], *, sid: str = "srv-1", send_setup_ok: bool = True):
+        self._incoming: list[str | Exception] = []
+        if send_setup_ok:
+            self._incoming.append(json.dumps({"setupComplete": {"sessionId": sid}}))
+        self._incoming.extend(incoming)
+        self.sent: list[dict] = []
+        self.closed = False
+        self.close_calls = 0
+
+    async def send(self, data: str) -> None:
+        if self.closed:
+            raise RuntimeError("send on closed socket")
+        self.sent.append(json.loads(data))
+
+    async def recv(self) -> str:
+        if self.closed:
+            import websockets
+
+            raise websockets.exceptions.ConnectionClosedOK(None, None)
+        if not self._incoming:
+            import websockets
+
+            raise websockets.exceptions.ConnectionClosedOK(None, None)
+        item = self._incoming.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+        self.close_calls += 1
+
+
+class _FakeTokenProvider:
+    async def get_token(self) -> str:
+        return "fake-oauth-token"
+
+
+class TestDecisionsV2ConfigAndPricing(unittest.TestCase):
+    def test_default_model_and_env_rollback(self):
+        self.assertEqual(emotion_perception.DEFAULT_DECISION_MODEL, "gemini-decision-2")
+        self.assertEqual(background_speech_gate.DEFAULT_DECISION_MODEL, "gemini-decision-2")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_DECISION_MODEL", None)
+            self.assertEqual(emotion_perception.resolve_decision_model(), "gemini-decision-2")
+        with patch.dict(os.environ, {"GEMINI_DECISION_MODEL": "gemini-decision-1"}, clear=False):
+            self.assertEqual(emotion_perception.resolve_decision_model(), "gemini-decision-1")
+            self.assertEqual(emotion_perception.resolve_decision_model("custom-model"), "custom-model")
+        # Negative case: blank env var falls back cleanly to default.
+        with patch.dict(os.environ, {"GEMINI_DECISION_MODEL": "   "}, clear=False):
+            self.assertEqual(emotion_perception.resolve_decision_model(), "gemini-decision-2")
+
+    def test_decisions_pricing_and_bidi_tts_rate_card(self):
+        card = cascade_pricing.rate_card("emotion", "gemini-decision-2", "gemini")
+        self.assertIsNotNone(card)
+        self.assertEqual(card["text_in"], "0.10")
+        self.assertEqual(card["text_out"], "0.00")
+
+        ledger = cascade_pricing.CascadeCostLedger("sess-dec")
+        ledger.begin(
+            "emotion",
+            "gemini-decision-2",
+            "gemini",
+            complete=True,
+            usage={
+                "prompt_token_count": 10_000,
+                "response_token_count": 0,
+                "total_token_count": 10_000,
+                "audio_seconds": 2.0,
+            },
+        )
+        snap = ledger.snapshot()
+        aux = snap["auxiliary_stages"][0]
+        self.assertTrue(aux["complete"])
+        self.assertEqual(Decimal(aux["known_usd"]), Decimal("0.001"))
+        self.assertEqual(aux["issues"], [])
+
+        # Bidi TTS suffix maps to the exact gemini-3.8-flash-lite-tts rate card.
+        bidi_card = cascade_pricing.rate_card("tts", "gemini-3.8-flash-lite-tts-bidi", "vertex", at="2026-12-16")
+        self.assertEqual((bidi_card["text_in"], bidi_card["audio_out"]), ("0.50", "6.00"))
+        self.assertTrue(tts_script.is_gemini_38_tts("gemini-3.8-flash-lite-tts-bidi"))
+        self.assertTrue(voice_profiles.supports_gemini_clone("gemini-3.8-flash-lite-tts-bidi"))
+        # Negative case: unrelated model stays unsupported.
+        self.assertFalse(tts_script.is_gemini_38_tts("gemini-3.1-flash-tts-preview"))
+        self.assertFalse(voice_profiles.supports_gemini_clone("google-tts"))
+
+
+class TestTTSReliability(unittest.TestCase):
+    def test_prepare_short_tts_input_trims_ellipsis_and_stretch_words(self):
+        text, style = prepare_short_tts_input("Hello...", "warm, sleepy, trailing off, unhurried")
+        self.assertEqual(text, "Hello")
+        self.assertEqual(style, "warm")
+        # Whisper style is preserved; multi-word lines stay untouched.
+        t_long, s_long = prepare_short_tts_input("Wait for a second...", "slowly, unhurried")
+        self.assertEqual(t_long, "Wait for a second...")
+        self.assertEqual(s_long, "slowly, unhurried")
+        _, s_whisper = prepare_short_tts_input("Hi...", "soft whisper, trailing off")
+        self.assertIn("whisper", s_whisper)
+
+    def test_runaway_guard_aborts_exact_zeros_after_input_complete(self):
+        guard = TTSAudioRunawayGuard(text="hello", style="warm", input_complete=True)
+        out_speech = guard.feed(_pcm_tone(2000, 0.30))
+        self.assertGreater(len(out_speech), 0)
+        self.assertFalse(guard.should_abort)
+        # 1.2s of exact zeros exceeds 0.9s short-utterance threshold.
+        out_tail = guard.feed(_pcm_zeros(1.20))
+        self.assertTrue(guard.should_abort)
+        self.assertEqual(guard.clip_reason, "exact_zero_runaway")
+        # Only ~40 ms cosine-faded tail should be emitted, not 1.2 s of zeros.
+        self.assertLessEqual(len(out_tail), int(24000 * 0.05) * 2)
+
+    def test_runaway_guard_preserves_mid_turn_pause_before_input_complete(self):
+        guard = TTSAudioRunawayGuard(text="This is a longer multi-chunk reply.", input_complete=False)
+        self.assertGreater(len(guard.feed(_pcm_tone(2000, 0.30))), 0)
+        # 1.6s silence before mark_input_complete must NOT abort.
+        guard.feed(_pcm_zeros(1.60))
+        self.assertFalse(guard.should_abort)
+        # Speech resumes: buffered pause is kept intact.
+        resumed = guard.feed(_pcm_tone(2000, 0.20))
+        self.assertGreater(len(resumed), len(_pcm_tone(2000, 1.50)))
+        guard.mark_input_complete(text="This is a longer multi-chunk reply.")
+        guard.feed(_pcm_zeros(1.60))
+        self.assertTrue(guard.should_abort)
+
+    def test_runaway_guard_whisper_floor_and_max_duration_cap(self):
+        whisper = TTSAudioRunawayGuard(text="secret message here", style="soft intimate whisper")
+        self.assertEqual(whisper.silence_rms_threshold, 12.0)
+        self.assertGreater(len(whisper.feed(_pcm_tone(20, 0.20))), 0)
+        self.assertTrue(whisper.had_real_speech)
+
+        capped = TTSAudioRunawayGuard(text="hello", max_audio_s=0.50)
+        out = capped.feed(_pcm_tone(3000, 1.20))
+        self.assertTrue(capped.should_abort)
+        self.assertEqual(capped.clip_reason, "max_duration_cap")
+        self.assertLessEqual(len(out), int(24000 * 0.52) * 2)
+
+    def test_runaway_guard_finish_drops_zeros_preserves_brief_quiet_nonzero(self):
+        zero_guard = TTSAudioRunawayGuard(text="hello")
+        self.assertEqual(zero_guard.feed(_pcm_zeros(0.20)), b"")
+        self.assertEqual(zero_guard.finish(), b"")
+
+        long_zero = TTSAudioRunawayGuard(text="hello")
+        self.assertEqual(long_zero.feed(_pcm_zeros(1.60)), b"")
+        self.assertTrue(long_zero.should_abort)
+        self.assertEqual(long_zero.clip_reason, "leading_silence_only")
+
+        quiet_nonzero = TTSAudioRunawayGuard(text="hello")
+        raw = _pcm_tone(16, 0.02)
+        self.assertEqual(quiet_nonzero.feed(raw), b"")
+        self.assertEqual(quiet_nonzero.finish(), raw)
+        self.assertFalse(quiet_nonzero.had_real_speech)
+
+    def test_greeting_cache_hashes_voice_key_and_evicts_lru(self):
+        cache = GreetingBackchannelCache(max_entries=2)
+        secret_key = "voicekey_SUPER_SECRET_SHOULD_NOT_APPEAR"
+        pcm = _pcm_tone(1500, 0.40) + _pcm_zeros(0.80)
+        self.assertTrue(cache.put("gemini-3.8-flash-lite-tts", secret_key, "Hello?", "warm", pcm))
+        for key in cache._store:
+            self.assertNotIn("SUPER_SECRET", repr(key))
+        hit = cache.lookup("gemini-3.8-flash-lite-tts", secret_key, "hello?", "WARM")
+        self.assertIsNotNone(hit)
+        self.assertLess(len(hit), len(pcm))
+        # Reject multi-word lines and all-silent PCM.
+        self.assertFalse(cache.put("gemini-3.8-flash-lite-tts", "Puck", "one two three words", "", _pcm_tone(1500, 0.40)))
+        self.assertFalse(cache.put("gemini-3.8-flash-lite-tts", "Puck", "Hi", "", _pcm_zeros(0.40)))
+        trimmed, clipped, reason = trim_runaway_silence_pcm16(pcm, text="Hello?")
+        self.assertTrue(clipped and reason == "exact_zero_runaway" and len(trimmed) < len(pcm))
+
+    def test_bidi_token_buckets_and_compute(self):
+        self.assertEqual(bidi_max_output_tokens_bucket("Hello"), BIDI_NORMAL_MAX_OUTPUT_TOKENS)
+        self.assertEqual(bidi_max_output_tokens_bucket("Hello", strict_short_cap=True), BIDI_SHORT_MAX_OUTPUT_TOKENS)
+        self.assertIsNone(bidi_max_output_tokens_bucket(" ".join(["word"] * 35)))
+        self.assertGreaterEqual(compute_bidi_max_output_tokens("Hello"), 85)
+
+
+class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
+    def test_url_setup_usage_and_redaction(self):
+        self.assertIn("aiplatform.googleapis.com", bidi_ws_url("global"))
+        self.assertIn("aiplatform.us.rep.googleapis.com", bidi_ws_url("us"))
+        self.assertIn("aiplatform.eu.rep.googleapis.com", bidi_ws_url("eu"))
+        with self.assertRaises(ValueError):
+            bidi_ws_url("us/../evil")
+        self.assertEqual(resolve_bidi_location(has_custom_voice=True), "global")
+        setup = build_bidi_setup_frame("proj-1", "global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=125)
+        self.assertEqual(setup["setup"]["generationConfig"]["maxOutputTokens"], 125)
+        self.assertEqual(setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["voice"], "Puck")
+        c0 = build_bidi_chunk_frame("Hi ", style="warm", turn_complete=False)
+        c1 = build_bidi_chunk_frame("there", style=None, turn_complete=True)
+        self.assertIn("speechMetadata", c0["clientContent"]["turns"][0]["parts"][0])
+        self.assertNotIn("speechMetadata", c1["clientContent"]["turns"][0]["parts"][0])
+        norm = normalize_bidi_usage_metadata({"promptTokenCount": 7, "candidatesTokenCount": 48, "totalTokenCount": 55})
+        self.assertEqual(norm, {"prompt_token_count": 7, "candidates_token_count": 48, "total_token_count": 55})
+        self.assertNotIn("SECRET", redact_sensitive("Bearer tokSECRET voicekey_SECRET voice_SECRET"))
+
+    async def test_warm_pool_replenishes_enforces_one_turn_and_closes_cleanly(self):
+        now = [100.0]
+        created: list[_FakeWebSocket] = []
+
+        async def fake_connect(url, **kwargs):
+            ws = _FakeWebSocket([], sid=f"sid-{len(created) + 1}")
+            created.append(ws)
+            return ws
+
+        pool = BidiTTSWarmPool(
+            project_id="proj-1",
+            target_pool_size=2,
+            idle_ttl_s=45.0,
+            token_provider=_FakeTokenProvider(),
+            connect_fn=fake_connect,
+            clock=lambda: now[0],
+        )
+        pool.schedule_warm("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        await asyncio.sleep(0.05)
+        self.assertEqual(pool.queued_count("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500), 2)
+
+        lease1 = await pool.acquire("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        self.assertTrue(lease1.was_warm)
+        await asyncio.sleep(0.05)
+        # Acquire immediately replenished back to 2 warm sockets.
+        self.assertEqual(pool.queued_count("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500), 2)
+
+        lease2 = await pool.acquire("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        self.assertNotEqual(lease1.ws, lease2.ws)
+        self.assertTrue(lease2.was_warm)
+
+        # Idle TTL expiry closes stale sockets.
+        await asyncio.sleep(0.05)
+        now[0] += 50.0
+        lease3 = await pool.acquire("global", "Puck", "gemini-3.8-flash-lite-tts", max_output_tokens=500, replenish=False)
+        self.assertFalse(lease3.was_warm)
+
+        await pool.close_all()
+        await asyncio.sleep(0.02)
+        for ws in created:
+            if ws not in (lease1.ws, lease2.ws, lease3.ws):
+                self.assertTrue(ws.closed)
+
+    async def test_stream_bidi_turn_chunk0_only_style_and_timeout_and_close(self):
+        tone = _pcm_tone(2500, 0.20)
+        ws = _FakeWebSocket(
+            [
+                json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": base64.b64encode(tone).decode()}}]}}}),
+                json.dumps({"usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 10, "totalTokenCount": 15}, "serverContent": {"turnComplete": True}}),
+            ],
+            send_setup_ok=False,
+        )
+        events = [e async for e in stream_bidi_tts_turn(ws, ["Hello ", "world"], style="warm")]
+        await asyncio.sleep(0.02)
+        self.assertTrue(ws.closed)
+        self.assertEqual(len(ws.sent), 3)  # chunk 0, chunk 1, turnComplete
+        self.assertEqual(ws.sent[0]["clientContent"]["turns"][0]["parts"][0]["speechMetadata"], {"style": "warm"})
+        self.assertNotIn("speechMetadata", ws.sent[1]["clientContent"]["turns"][0]["parts"][0])
+        self.assertTrue(ws.sent[2]["clientContent"]["turnComplete"])
+        self.assertTrue(any(e.turn_complete for e in events))
+        self.assertTrue(any(e.pcm == tone for e in events))
+
+    async def test_vertex_bidi_service_falls_back_to_sse_on_clone_key_1007(self):
+        import agent
+        from types import SimpleNamespace
+        import websockets
+        from websockets.frames import Close
+
+        async def fail_connect(url, **kwargs):
+            return _FakeWebSocket(
+                [websockets.exceptions.ConnectionClosedError(Close(1007, "Failed to decrypt Voice Replication Key"), None)],
+                send_setup_ok=False,
+            )
+
+        pool = BidiTTSWarmPool(
+            project_id="proj-1",
+            token_provider=_FakeTokenProvider(),
+            connect_fn=fail_connect,
+        )
+        svc = agent.VertexBidiGeminiTTSService(
+            project_id="proj-1",
+            voice_id="Gemini-Clone-Male",
+            voice_key="voicekey_OTHER_PROJECT_KEY",
+            bidi_pool=pool,
+        )
+        sse_pcm = _pcm_tone(2000, 0.15)
+        sse_calls = []
+
+        async def fake_sse_stream(*, model, contents, config):
+            sse_calls.append(model)
+            async def _gen():
+                yield SimpleNamespace(
+                    usage_metadata={"prompt_token_count": 4, "candidates_token_count": 8, "total_token_count": 12},
+                    candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=sse_pcm))]))],
+                )
+            return _gen()
+
+        svc._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=fake_sse_stream)))
+        svc._cascade_meter = cascade_pricing.CascadeCostLedger("sess-fb")
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            frames = [f async for f in svc.run_tts("Hello from fallback", "ctx-1")]
+        self.assertTrue(svc._bidi_disabled)
+        self.assertEqual(sse_calls, ["gemini-3.8-flash-lite-tts"])
+        self.assertTrue(len(frames) >= 1)
+        # Clone voice key must stay intact for AI Studio SSE fallback.
+        self.assertEqual(svc._voice_key, "voicekey_OTHER_PROJECT_KEY")
+        await svc._close_client()
+
+    async def test_sse_runaway_abort_closes_stream_and_greeting_cache_hits(self):
+        import agent
+        from types import SimpleNamespace
+
+        cache = GreetingBackchannelCache(max_entries=16)
+        svc = agent.CustomVertexGeminiTTSService(
+            project_id="proj-1",
+            location="global",
+            voice_id="Puck",
+            model="gemini-3.8-flash-lite-tts",
+        )
+        svc._get_greeting_cache = lambda: cache
+        closed_flag = {"closed": False}
+
+        async def runaway_sse(*, model, contents, config):
+            async def _gen():
+                try:
+                    yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_tone(2000, 0.25)))]))])
+                    for _ in range(10):
+                        yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_zeros(0.30)))]))])
+                finally:
+                    closed_flag["closed"] = True
+            return _gen()
+
+        svc._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=runaway_sse)))
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            frames = [f async for f in svc.run_tts("Hello", "ctx-runaway")]
+        self.assertTrue(closed_flag["closed"])
+        total_pcm = sum(len(f.audio) for f in frames)
+        self.assertLess(total_pcm, int(24000 * 0.50) * 2)
+        self.assertEqual(cache.size, 0)  # Aborted runaway must not be cached.
+
+        calls = 0
+
+        async def clean_sse(*, model, contents, config):
+            nonlocal calls
+            calls += 1
+            async def _gen():
+                yield SimpleNamespace(
+                    usage_metadata={"prompt_token_count": 2, "candidates_token_count": 8, "total_token_count": 10},
+                    candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_tone(2000, 0.30)))]))],
+                )
+            return _gen()
+
+        svc._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=clean_sse)))
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            f1 = [f async for f in svc.run_tts("Hello?", "ctx-g1")]
+            f2 = [f async for f in svc.run_tts("Hello?", "ctx-g2")]
+        self.assertEqual(calls, 1)
+        self.assertEqual(b"".join(f.audio for f in f1), b"".join(f.audio for f in f2))
+        await svc._close_client()
+
+    async def test_vertex_bidi_happy_path_pricing_interruption_and_cycle2(self):
+        import agent
+        from pipecat.frames.frames import InterruptionFrame
+        from pipecat.processors.frame_processor import FrameDirection
+
+        tone = _pcm_tone(2500, 0.20)
+        sockets: list[_FakeWebSocket] = []
+
+        async def fake_connect(url, **kwargs):
+            ws = _FakeWebSocket(
+                [
+                    json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": base64.b64encode(tone).decode()}}]}}}),
+                    json.dumps({"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 48, "totalTokenCount": 55}, "serverContent": {"turnComplete": True}}),
+                ],
+                sid=f"sid-{len(sockets) + 1}",
+            )
+            sockets.append(ws)
+            return ws
+
+        cache = GreetingBackchannelCache(max_entries=16)
+        pool = BidiTTSWarmPool(project_id="proj-1", target_pool_size=1, token_provider=_FakeTokenProvider(), connect_fn=fake_connect)
+        svc = agent.VertexBidiGeminiTTSService(project_id="proj-1", voice_id="Puck", bidi_pool=pool)
+        svc._get_greeting_cache = lambda: cache
+        svc._cascade_meter = cascade_pricing.CascadeCostLedger("sess-ok")
+        with patch.object(agent, "publish_cost", AsyncMock()):
+            frames = [f async for f in svc.run_tts("This is a complete reply.", "ctx-1")]
+        self.assertTrue(any(len(f.audio) > 0 for f in frames))
+        stage = svc._cascade_meter.snapshot()["stages"][2]
+        self.assertTrue(stage["complete"])
+        self.assertGreater(Decimal(stage["known_usd"]), Decimal(0))
+
+        # Interruption immediately closes active Bidi socket.
+        active = _FakeWebSocket([], send_setup_ok=False)
+        svc._active_bidi_ws = active
+        with patch.object(agent.CustomVertexGeminiTTSService, "_handle_interruption", AsyncMock()):
+            await svc._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.sleep(0.02)
+        self.assertTrue(active.closed)
+        self.assertIsNone(svc._active_bidi_ws)
+
+        # Cycle 2: close_all then reopen allows new warming.
+        await svc._close_client()
+        self.assertTrue(pool._closed)
+        pool.reopen()
+        self.assertFalse(pool._closed)
+        await svc._close_client()
+
+
+if __name__ == "__main__":
+    unittest.main()

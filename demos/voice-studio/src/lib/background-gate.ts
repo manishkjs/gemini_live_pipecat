@@ -1,5 +1,5 @@
 /**
- * Pure state-transition helpers for the Google Decisions (`gemini-decision-1`)
+ * Pure state-transition helpers for the Google Decisions (`gemini-decision-2`)
  * Background Speech & Side-Talk Gate in Voice Studio.
  *
  * Keeping all ref/queue transitions outside React `setMessages` updaters makes

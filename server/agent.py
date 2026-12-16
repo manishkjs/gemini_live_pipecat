@@ -106,11 +106,16 @@ VALID_TTS_MODELS = {
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts-aistudio",
     "gemini-3.8-flash-lite-tts-aistudio",
+    "gemini-3.8-flash-lite-tts-bidi",
     "gemini-3.1-flash-tts-preview",
     "gemini-2.5-flash-lite-preview-tts",
     "gemini-2.5-flash-preview-tts",
     "gemini-2.5-pro-preview-tts",
     "google-tts",
+}
+
+VERTEX_BIDI_TTS_MODELS = {
+    "gemini-3.8-flash-lite-tts-bidi",
 }
 
 AI_STUDIO_TTS_MODELS = {
@@ -1170,6 +1175,38 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
     def _create_silence_trimmer(self, sample_rate: int) -> _LeadingSilenceTrimmer:
         return _LeadingSilenceTrimmer(sample_rate)
 
+    def _create_runaway_guard(
+        self,
+        sample_rate: int,
+        text: str,
+        style: str = "",
+        *,
+        input_complete: bool = True,
+    ):
+        if not getattr(self, "_is_gemini_38", False):
+            return None
+        from processors.tts_reliability import TTSAudioRunawayGuard
+
+        return TTSAudioRunawayGuard(
+            sample_rate=sample_rate,
+            text=text,
+            style=style,
+            input_complete=input_complete,
+        )
+
+    @staticmethod
+    def _prepare_short_tts(text: str, style: str = "") -> tuple[str, str]:
+        from processors.tts_reliability import prepare_short_tts_input
+
+        return prepare_short_tts_input(text, style)
+
+    def _get_greeting_cache(self):
+        if not getattr(self, "_is_gemini_38", False):
+            return None
+        from processors.tts_reliability import get_greeting_cache
+
+        return get_greeting_cache()
+
     def _create_client(self, credentials: Optional[str] = None, credentials_path: Optional[str] = None):
         # Skip GoogleBaseTTSService's unused Cloud TTS gRPC channel creation;
         # CustomVertexGeminiTTSService replaces self._client with genai.Client in __init__.
@@ -1436,6 +1473,35 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             return
         self._pending_tags = ""
         clean_text = " ".join(segment for _, segment in spoken)
+        out_rate = self.sample_rate or 24000
+        chunk_size = max(2, (self.chunk_size or 8192) & ~1)
+        is_gemini_38 = getattr(self, "_is_gemini_38", False)
+        use_speech_style = getattr(self, "_use_speech_style", False)
+        prepare_short = getattr(self, "_prepare_short_tts", None)
+        cache_eligible = is_gemini_38 and not use_speech_style and len(spoken) == 1
+        cache_style = self._resolve_gemini_38_baseline_style() if (cache_eligible and hasattr(self, "_resolve_gemini_38_baseline_style")) else ""
+        if cache_eligible and prepare_short is not None:
+            clean_text, cache_style_str = prepare_short(clean_text, cache_style or "")
+            cache_style = cache_style_str or None
+        cache_voice = getattr(self, "_voice_key", None) or self._settings.voice
+        get_cache = getattr(self, "_get_greeting_cache", None)
+        greeting_cache = get_cache() if (cache_eligible and get_cache is not None) else None
+        if greeting_cache is not None:
+            cached_pcm = greeting_cache.lookup(
+                self._settings.model, cache_voice, clean_text, cache_style or "", sample_rate=out_rate
+            )
+            if cached_pcm:
+                await self.start_ttfb_metrics()
+                await self.stop_ttfb_metrics()
+                resp_id = getattr(self, "_current_response_id", None)
+                for i in range(0, len(cached_pcm), chunk_size):
+                    chunk_bytes = cached_pcm[i : i + chunk_size]
+                    if chunk_bytes:
+                        audio_frame = TTSAudioRawFrame(chunk_bytes, out_rate, 1)
+                        if resp_id and hasattr(audio_frame, "metadata"):
+                            audio_frame.metadata["response_id"] = resp_id
+                        yield audio_frame
+                return
 
         is_aistudio = getattr(self, "_is_aistudio", False)
         cost_provider = getattr(self, "_cost_provider", "gemini" if is_aistudio else "vertex")
@@ -1467,8 +1533,8 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
                     speech_config=speech_config,
                 )
                 directed = [(segment, self._build_speech_metadata_style(lang_code, d)) for d, segment in spoken]
-                if getattr(self, "_is_gemini_38", False) and not getattr(self, "_use_speech_style", False):
-                    constant_style = self._resolve_gemini_38_baseline_style()
+                if is_gemini_38 and not use_speech_style:
+                    constant_style = cache_style if cache_eligible else self._resolve_gemini_38_baseline_style()
                     if constant_style and hasattr(types, "SpeechMetadata"):
                         logger.debug(
                             f"{self}: TTS parts [constant style={constant_style!r}] "
@@ -1549,76 +1615,142 @@ Pace: {getattr(self, '_tts_pace_label', None) or 'Conversational'}.
             pcm_carry = bytearray()
             saw_first_audio = False
             emitted_audio = False
-            chunk_size = max(2, (self.chunk_size or 8192) & ~1)
-            out_rate = self.sample_rate or 24000
+            cache_capture = (
+                bytearray()
+                if (greeting_cache is not None and greeting_cache.is_eligible(clean_text))
+                else None
+            )
             create_trimmer = getattr(self, "_create_silence_trimmer", None)
             silence_trimmer = (
                 create_trimmer(out_rate)
                 if (create_trimmer is not None and getattr(self, "_trim_leading_silence", True))
                 else None
             )
+            guard_style = (cache_style or "") if (is_gemini_38 and not use_speech_style) else (
+                directed[0][1] if (is_gemini_38 and directed) else ""
+            )
+            create_guard = getattr(self, "_create_runaway_guard", None)
+            runaway_guard = (
+                create_guard(out_rate, clean_text, guard_style, input_complete=True)
+                if create_guard is not None
+                else None
+            )
+            aborted_by_guard = False
 
-            async for chunk in chunk_iter:
-                um = getattr(chunk, "usage_metadata", None)
-                if um and (isinstance(um, dict) or getattr(um, "prompt_token_count", None) is not None or getattr(um, "total_token_count", None) is not None):
-                    last_usage_metadata = um
-                parts_list = getattr(chunk, "parts", None)
-                if not parts_list and chunk.candidates and chunk.candidates[0].content:
-                    parts_list = chunk.candidates[0].content.parts
-                if not parts_list:
-                    continue
-                part = parts_list[0]
-                if part.inline_data and part.inline_data.data:
-                    pcm_carry.extend(part.inline_data.data)
-                    if not saw_first_audio:
-                        if len(pcm_carry) < 44 and pcm_carry.startswith(b"RIFF"[: len(pcm_carry)]):
-                            continue
-                        if len(pcm_carry) >= 44 and pcm_carry[:4] == b"RIFF" and pcm_carry[8:12] == b"WAVE":
-                            data_idx = pcm_carry.find(b"data", 12, min(len(pcm_carry), 256))
-                            header_end = (data_idx + 8) if data_idx != -1 else 44
-                            del pcm_carry[:header_end]
-                        saw_first_audio = True
-                    even_len = len(pcm_carry) & ~1
-                    if even_len == 0:
+            try:
+                async for chunk in chunk_iter:
+                    um = getattr(chunk, "usage_metadata", None)
+                    if um and (isinstance(um, dict) or getattr(um, "prompt_token_count", None) is not None or getattr(um, "total_token_count", None) is not None):
+                        last_usage_metadata = um
+                    parts_list = getattr(chunk, "parts", None)
+                    if not parts_list and chunk.candidates and chunk.candidates[0].content:
+                        parts_list = chunk.candidates[0].content.parts
+                    if not parts_list:
                         continue
-                    aligned = bytes(pcm_carry[:even_len])
-                    del pcm_carry[:even_len]
-                    if silence_trimmer is not None:
-                        aligned = silence_trimmer.process(aligned)
-                        if not aligned:
+                    part = parts_list[0]
+                    if part.inline_data and part.inline_data.data:
+                        pcm_carry.extend(part.inline_data.data)
+                        if not saw_first_audio:
+                            if len(pcm_carry) < 44 and pcm_carry.startswith(b"RIFF"[: len(pcm_carry)]):
+                                continue
+                            if len(pcm_carry) >= 44 and pcm_carry[:4] == b"RIFF" and pcm_carry[8:12] == b"WAVE":
+                                data_idx = pcm_carry.find(b"data", 12, min(len(pcm_carry), 256))
+                                header_end = (data_idx + 8) if data_idx != -1 else 44
+                                del pcm_carry[:header_end]
+                            saw_first_audio = True
+                        even_len = len(pcm_carry) & ~1
+                        if even_len == 0:
                             continue
-                    if not emitted_audio:
-                        emitted_audio = True
-                        if silence_trimmer is not None and silence_trimmer.trimmed_ms > 0:
-                            logger.debug(
-                                "{} trimmed {:.0f}ms leading TTS silence",
+                        aligned = bytes(pcm_carry[:even_len])
+                        del pcm_carry[:even_len]
+                        if silence_trimmer is not None:
+                            aligned = silence_trimmer.process(aligned)
+                            if not aligned:
+                                continue
+                        if runaway_guard is not None:
+                            aligned = runaway_guard.feed(aligned, sample_rate=out_rate)
+                            if runaway_guard.should_abort:
+                                aborted_by_guard = True
+                            if not aligned:
+                                if aborted_by_guard:
+                                    logger.warning(
+                                        "{} aborted runaway TTS silence stream (reason={})",
+                                        self,
+                                        runaway_guard.clip_reason,
+                                    )
+                                    break
+                                continue
+                        if cache_capture is not None and len(cache_capture) <= out_rate * 2 * 3:
+                            cache_capture.extend(aligned)
+                        if not emitted_audio:
+                            emitted_audio = True
+                            if silence_trimmer is not None and silence_trimmer.trimmed_ms > 0:
+                                logger.debug(
+                                    "{} trimmed {:.0f}ms leading TTS silence",
+                                    self,
+                                    silence_trimmer.trimmed_ms,
+                                )
+                            await self.stop_ttfb_metrics()
+                        resp_id = getattr(self, "_current_response_id", None)
+                        for i in range(0, len(aligned), chunk_size):
+                            chunk_bytes = aligned[i : i + chunk_size]
+                            if chunk_bytes:
+                                audio_frame = TTSAudioRawFrame(chunk_bytes, out_rate, 1)
+                                if resp_id and hasattr(audio_frame, "metadata"):
+                                    audio_frame.metadata["response_id"] = resp_id
+                                yield audio_frame
+                        if aborted_by_guard:
+                            logger.warning(
+                                "{} aborted runaway TTS silence stream (reason={})",
                                 self,
-                                silence_trimmer.trimmed_ms,
+                                runaway_guard.clip_reason if runaway_guard else None,
                             )
-                        await self.stop_ttfb_metrics()
-                    resp_id = getattr(self, "_current_response_id", None)
-                    for i in range(0, len(aligned), chunk_size):
-                        chunk_bytes = aligned[i : i + chunk_size]
-                        if chunk_bytes:
-                            audio_frame = TTSAudioRawFrame(chunk_bytes, out_rate, 1)
-                            if resp_id and hasattr(audio_frame, "metadata"):
-                                audio_frame.metadata["response_id"] = resp_id
-                            yield audio_frame
+                            break
+            finally:
+                aclose = getattr(chunk_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
-            if silence_trimmer is not None:
+            tail_pieces: list[bytes] = []
+            if silence_trimmer is not None and not aborted_by_guard:
                 flushed = silence_trimmer.flush()
                 if flushed:
-                    if not emitted_audio:
-                        emitted_audio = True
-                        await self.stop_ttfb_metrics()
-                    resp_id = getattr(self, "_current_response_id", None)
-                    for i in range(0, len(flushed), chunk_size):
-                        chunk_bytes = flushed[i : i + chunk_size]
-                        if chunk_bytes:
-                            audio_frame = TTSAudioRawFrame(chunk_bytes, out_rate, 1)
-                            if resp_id and hasattr(audio_frame, "metadata"):
-                                audio_frame.metadata["response_id"] = resp_id
-                            yield audio_frame
+                    if runaway_guard is not None:
+                        flushed = runaway_guard.feed(flushed, sample_rate=out_rate)
+                        aborted_by_guard = bool(runaway_guard.should_abort)
+                    if flushed:
+                        tail_pieces.append(flushed)
+            if runaway_guard is not None and not aborted_by_guard:
+                guard_tail = runaway_guard.finish()
+                if guard_tail:
+                    tail_pieces.append(guard_tail)
+            if tail_pieces:
+                flushed_all = b"".join(tail_pieces)
+                if cache_capture is not None and len(cache_capture) <= out_rate * 2 * 3:
+                    cache_capture.extend(flushed_all)
+                if not emitted_audio:
+                    emitted_audio = True
+                    await self.stop_ttfb_metrics()
+                resp_id = getattr(self, "_current_response_id", None)
+                for i in range(0, len(flushed_all), chunk_size):
+                    chunk_bytes = flushed_all[i : i + chunk_size]
+                    if chunk_bytes:
+                        audio_frame = TTSAudioRawFrame(chunk_bytes, out_rate, 1)
+                        if resp_id and hasattr(audio_frame, "metadata"):
+                            audio_frame.metadata["response_id"] = resp_id
+                        yield audio_frame
+            if (
+                greeting_cache is not None
+                and cache_capture
+                and not aborted_by_guard
+                and (runaway_guard is None or runaway_guard.had_real_speech)
+            ):
+                greeting_cache.put(
+                    self._settings.model, cache_voice, clean_text, cache_style or "", bytes(cache_capture), sample_rate=out_rate
+                )
 
             completed = True
         except Exception as e:
@@ -1651,6 +1783,343 @@ Pace: {getattr(self, '_tts_pace_label', None) or 'Conversational'}.
                 client.close()
             except Exception:
                 pass
+
+    async def cleanup(self):
+        await self._close_client()
+        await super().cleanup()
+
+
+class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
+    """Gemini 3.8 TTS over Vertex AI ``BidiGenerateContent`` with a 2-slot warm pool.
+
+    Enforces ``1 Session = 1 Turn`` (fresh pre-warmed socket per reply or
+    mid-reply style switch, sending ``speechMetadata.style`` on Chunk 0 only)
+    and falls back to the inherited HTTP SSE ``run_tts`` path if Bidi setup
+    fails before yielding audio (for example, when a project-bound clone key
+    cannot be used on Vertex AI).
+    """
+
+    def __init__(
+        self,
+        *,
+        project_id: str,
+        location: str = "global",
+        model: str = "gemini-3.8-flash-lite-tts-bidi",
+        pool_size: int = 2,
+        bidi_pool=None,
+        **kwargs,
+    ):
+        from processors.gemini_bidi_tts import BidiTTSWarmPool, resolve_bidi_location
+
+        base_model = (model or "gemini-3.8-flash-lite-tts-bidi").removesuffix("-bidi")
+        super().__init__(project_id=project_id, location=location, model=base_model, **kwargs)
+        self._project_id = (project_id or "").strip()
+        self._bidi_model = base_model
+        self._bidi_location = resolve_bidi_location(has_custom_voice=bool(self._voice_key))
+        self._bidi_disabled = not bool(self._project_id)
+        self._active_bidi_ws = None
+        self._strict_short_cap = _env_flag("GEMINI_BIDI_TTS_STRICT_SHORT_CAP", default=False)
+        self._bidi_pool = bidi_pool or BidiTTSWarmPool(
+            project_id=self._project_id,
+            target_pool_size=pool_size,
+        )
+        lead_sentences = _parse_nonneg_int_env("GEMINI_38_TTS_LEAD_SENTENCES", 1)
+        self._text_aggregator = tts_script.MinWordsSentenceAggregator(
+            min_words=3,
+            lead_sentences=lead_sentences,
+            aggregation_type=self._text_aggregation_mode,
+        )
+
+    def _bidi_voice_id(self) -> str:
+        return self._voice_key or self._settings.voice
+
+    def _schedule_bidi_warm(self) -> None:
+        if self._bidi_disabled or not self._project_id:
+            return
+        from processors.tts_reliability import BIDI_NORMAL_MAX_OUTPUT_TOKENS
+
+        self._bidi_pool.schedule_warm(
+            self._bidi_location,
+            self._bidi_voice_id(),
+            self._bidi_model,
+            max_output_tokens=BIDI_NORMAL_MAX_OUTPUT_TOKENS,
+        )
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        self._bidi_pool.reopen()
+        self._schedule_bidi_warm()
+
+    async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
+        ws = self._active_bidi_ws
+        self._active_bidi_ws = None
+        if ws is not None:
+            from processors.gemini_bidi_tts import bg_close_ws
+
+            bg_close_ws(ws)
+        self._my_ttfb_start = None
+        await super()._handle_interruption(frame, direction)
+
+    async def _close_client(self):
+        ws = self._active_bidi_ws
+        self._active_bidi_ws = None
+        if ws is not None:
+            from processors.gemini_bidi_tts import bg_close_ws
+
+            bg_close_ws(ws)
+        pool = getattr(self, "_bidi_pool", None)
+        if pool is not None:
+            await pool.close_all()
+        await super()._close_client()
+
+    async def run_tts(self, text: str, context_id: str):
+        from processors.gemini_bidi_tts import bg_close_ws, redact_sensitive, stream_bidi_tts_turn
+        from processors.tts_reliability import bidi_max_output_tokens_bucket
+
+        if self._bidi_disabled or not self._project_id:
+            async for frame in super().run_tts(text, context_id):
+                yield frame
+            return
+
+        prev_carried = getattr(self, "_carried_direction", None)
+        prev_pending = getattr(self, "_pending_tags", "")
+        use_tags = bool(getattr(self, "_use_vocal_tags", False))
+        pending = prev_pending if use_tags else ""
+        combined = f"{pending} {text}" if pending else text
+        spoken, next_carried = tts_script.spoken_parts(combined, prev_carried)
+        if not use_tags:
+            sanitized: list[tuple[Optional[str], str]] = []
+            for direction, segment in spoken:
+                clean_seg = tts_script.strip_vocal_tags_for_tts(segment)
+                if any(ch.isalnum() for ch in tts_script.display_text(clean_seg)):
+                    sanitized.append((direction, clean_seg))
+            spoken = sanitized
+        if not spoken:
+            self._pending_tags = tts_script.extract_vocal_tags(combined) if use_tags else ""
+            self._carried_direction = next_carried
+            return
+
+        out_rate = self.sample_rate or 24000
+        chunk_size = max(2, (self.chunk_size or 8192) & ~1)
+        use_speech_style = bool(getattr(self, "_use_speech_style", False))
+        lang_code = self._language_code
+        if lang_code and "," in lang_code:
+            langs = [l.strip() for l in lang_code.split(",")]
+            lang_code = next((l for l in langs if "hi" in l.lower()), None) or langs[0]
+
+        # Group contiguous segments sharing the same style into one Bidi session (Pattern A/B).
+        groups: list[tuple[list[str], Optional[str]]] = []
+        if not use_speech_style:
+            base_text = " ".join(seg for _, seg in spoken)
+            base_style = self._resolve_gemini_38_baseline_style()
+            base_text, base_style_str = self._prepare_short_tts(base_text, base_style or "")
+            groups.append(([base_text], base_style_str or None))
+        else:
+            for direction, seg in spoken:
+                seg_style = self._build_speech_metadata_style(lang_code, direction) or None
+                if groups and groups[-1][1] == seg_style:
+                    groups[-1][0].append(seg)
+                else:
+                    groups.append(([seg], seg_style))
+            if len(groups) == 1 and len(groups[0][0]) == 1:
+                t_clean, s_clean = self._prepare_short_tts(groups[0][0][0], groups[0][1] or "")
+                groups = [([t_clean], s_clean or None)]
+
+        cache_eligible = len(groups) == 1 and len(groups[0][0]) == 1
+        greeting_cache = self._get_greeting_cache() if cache_eligible else None
+        cache_text = groups[0][0][0] if cache_eligible else ""
+        cache_style = (groups[0][1] or "") if cache_eligible else ""
+        if greeting_cache is not None:
+            cached_pcm = greeting_cache.lookup(
+                self._bidi_model, self._bidi_voice_id(), cache_text, cache_style, sample_rate=out_rate
+            )
+            if cached_pcm:
+                self._carried_direction = next_carried
+                self._pending_tags = ""
+                await self.start_ttfb_metrics()
+                await self.stop_ttfb_metrics()
+                resp_id = getattr(self, "_current_response_id", None)
+                for i in range(0, len(cached_pcm), chunk_size):
+                    audio_frame = TTSAudioRawFrame(cached_pcm[i : i + chunk_size], out_rate, 1)
+                    if resp_id and hasattr(audio_frame, "metadata"):
+                        audio_frame.metadata["response_id"] = resp_id
+                    yield audio_frame
+                return
+
+        self._carried_direction = next_carried
+        self._pending_tags = ""
+        yielded_any = False
+        fallback_to_sse = False
+        cache_capture = (
+            bytearray()
+            if (greeting_cache is not None and greeting_cache.is_eligible(cache_text))
+            else None
+        )
+        aborted_any = False
+        saw_real_speech = False
+        all_groups_complete = True
+        meter = getattr(self, "_cascade_meter", None)
+
+        await self.start_ttfb_metrics()
+        try:
+            for seg_chunks, seg_style in groups:
+                group_text = " ".join(seg_chunks)
+                max_tok = bidi_max_output_tokens_bucket(group_text, strict_short_cap=self._strict_short_cap)
+                try:
+                    lease = await self._bidi_pool.acquire(
+                        self._bidi_location,
+                        self._bidi_voice_id(),
+                        self._bidi_model,
+                        max_output_tokens=max_tok,
+                        use_warm=True,
+                        replenish=True,
+                    )
+                except Exception as exc:
+                    if not yielded_any:
+                        logger.warning(
+                            "[BidiTTS] Acquire failed ({}); falling back to HTTP SSE for this session",
+                            redact_sensitive(str(exc)),
+                        )
+                        self._bidi_disabled = True
+                        fallback_to_sse = True
+                        break
+                    raise
+
+                self._active_bidi_ws = lease.ws
+                cost_key = (
+                    meter.begin("tts", self._bidi_model, "vertex", self._bidi_location)
+                    if meter is not None
+                    else None
+                )
+                if meter is not None:
+                    await publish_cost(self)
+                completed = False
+                group_turn_complete = False
+                group_aborted = False
+                last_usage = None
+                trimmer = (
+                    self._create_silence_trimmer(out_rate)
+                    if getattr(self, "_trim_leading_silence", True)
+                    else None
+                )
+                guard = self._create_runaway_guard(
+                    out_rate,
+                    group_text,
+                    seg_style or "",
+                    input_complete=len(seg_chunks) == 1,
+                )
+                try:
+                    async for event in stream_bidi_tts_turn(
+                        lease.ws,
+                        seg_chunks,
+                        style=seg_style,
+                        sample_rate=out_rate,
+                        guard=guard,
+                    ):
+                        if event.usage:
+                            last_usage = event.usage
+                        if event.turn_complete:
+                            group_turn_complete = True
+                        if event.aborted_by_guard:
+                            group_aborted = True
+                            aborted_any = True
+                            logger.warning(
+                                "[BidiTTS] Aborted runaway silence (reason={})",
+                                event.clip_reason,
+                            )
+                        if event.pcm:
+                            pcm = trimmer.process(event.pcm) if trimmer is not None else event.pcm
+                            if not pcm:
+                                continue
+                            if cache_capture is not None and len(cache_capture) <= out_rate * 2 * 3:
+                                cache_capture.extend(pcm)
+                            if not yielded_any:
+                                yielded_any = True
+                                await self.stop_ttfb_metrics()
+                            resp_id = getattr(self, "_current_response_id", None)
+                            for i in range(0, len(pcm), chunk_size):
+                                audio_frame = TTSAudioRawFrame(pcm[i : i + chunk_size], out_rate, 1)
+                                if resp_id and hasattr(audio_frame, "metadata"):
+                                    audio_frame.metadata["response_id"] = resp_id
+                                yield audio_frame
+                    if trimmer is not None:
+                        rem = trimmer.flush()
+                        if rem:
+                            if cache_capture is not None and len(cache_capture) <= out_rate * 2 * 3:
+                                cache_capture.extend(rem)
+                            if not yielded_any:
+                                yielded_any = True
+                                await self.stop_ttfb_metrics()
+                            resp_id = getattr(self, "_current_response_id", None)
+                            for i in range(0, len(rem), chunk_size):
+                                audio_frame = TTSAudioRawFrame(rem[i : i + chunk_size], out_rate, 1)
+                                if resp_id and hasattr(audio_frame, "metadata"):
+                                    audio_frame.metadata["response_id"] = resp_id
+                                yield audio_frame
+                    saw_real_speech = saw_real_speech or bool(guard and guard.had_real_speech)
+                    completed = group_turn_complete or group_aborted
+                    if not group_turn_complete:
+                        all_groups_complete = False
+                except asyncio.CancelledError:
+                    bg_close_ws(lease.ws)
+                    raise
+                except Exception as exc:
+                    bg_close_ws(lease.ws)
+                    if not yielded_any:
+                        logger.warning(
+                            "[BidiTTS] Stream failed before audio ({}); falling back to HTTP SSE",
+                            redact_sensitive(str(exc)),
+                        )
+                        if self._voice_key and self._is_voice_key_error(exc):
+                            self._bidi_disabled = True
+                        elif "not supported" in str(exc).lower() or "permission" in str(exc).lower() or "403" in str(exc):
+                            self._bidi_disabled = True
+                        fallback_to_sse = True
+                        break
+                    raise
+                finally:
+                    if self._active_bidi_ws is lease.ws:
+                        self._active_bidi_ws = None
+                    if meter is not None and cost_key is not None:
+                        if last_usage is not None:
+                            observe_tokens(meter, cost_key, last_usage)
+                        if fallback_to_sse and not completed:
+                            meter.records.pop(cost_key, None)
+                        else:
+                            meter.update(
+                                cost_key,
+                                complete=completed,
+                                issue=None if completed else "Bidi TTS ended before final usage was confirmed",
+                            )
+                        await publish_cost(self)
+                if fallback_to_sse:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(f"{self} error generating Bidi TTS: {redact_sensitive(str(exc))}")
+            yield ErrorFrame(error=f"Gemini Bidi TTS error: {redact_sensitive(str(exc))}")
+        finally:
+            self._my_ttfb_start = None
+
+        if fallback_to_sse:
+            self._carried_direction = prev_carried
+            self._pending_tags = prev_pending
+            if self._bidi_disabled:
+                await self._bidi_pool.close_all()
+            async for frame in super().run_tts(text, context_id):
+                yield frame
+            return
+
+        if greeting_cache is not None and cache_capture and not aborted_any and saw_real_speech and all_groups_complete:
+            greeting_cache.put(
+                self._bidi_model,
+                self._bidi_voice_id(),
+                cache_text,
+                cache_style,
+                bytes(cache_capture),
+                sample_rate=out_rate,
+            )
 
 
 class CustomGoogleTTSService(TurnOriginMixin, GoogleTTSService):
@@ -2649,12 +3118,12 @@ async def run_agent(
         if gemini_voice_key:
             effective_voice = tts_voice  # display label only; the key travels separately
 
-        tts = CustomVertexGeminiTTSService(
+        tts_kwargs = dict(
             project_id=project_id,
             location=tts_location,
             voice_id=effective_voice,
-            model=clean_tts_model, # Use the sanitized model
-            sample_rate=24000, 
+            model=clean_tts_model,  # Use the sanitized model
+            sample_rate=24000,
             voice_prompt=tts_voice_prompt,
             language_code=tts_lang,
             tts_style=tts_style,
@@ -2672,6 +3141,10 @@ async def run_agent(
                 )
             ],
         )
+        if clean_tts_model in ("gemini-3.8-flash-lite-tts-bidi",):
+            tts = VertexBidiGeminiTTSService(**tts_kwargs)
+        else:
+            tts = CustomVertexGeminiTTSService(**tts_kwargs)
     else:
         effective_voice = tts_voice
         langs = [lang.strip() for lang in (stt_language or "en-US").split(",") if lang.strip()]

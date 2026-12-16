@@ -346,9 +346,9 @@ export type SessionSettings = {
   avatarName?: string;
   /** Optional base64 data URI for Custom Portrait upload (`customized_avatar`). */
   avatarCustomImage?: string;
-  /** Whether non-blocking user vocal emotion perception (`gemini-decision-1`) is active. Defaults to true. */
+  /** Whether non-blocking user vocal emotion perception (`gemini-decision-2`) is active. Defaults to false. */
   emotionPerception?: boolean;
-  /** Whether background speech & side-talk gating (`gemini-decision-1`) is active. Defaults to false. */
+  /** Whether background speech & side-talk gating (`gemini-decision-2`) is active. Defaults to false. */
   ignoreBackground?: boolean;
   /** Audio denoising lane topology (`split` for VAD-only denoising, `inline`, or `off`). */
   noiseLane?: NoiseLaneMode;
@@ -697,10 +697,11 @@ export function getGemini38TtsRateLabel(
   isoDate: string = new Date().toISOString().slice(0, 10),
 ): string | null {
   const promo = isoDate <= GEMINI_38_TTS_PROMO_END;
-  if (model === "gemini-3.8-flash-tts") {
+  const clean = (model || "").replace(/-aistudio$/, "").replace(/-bidi$/, "");
+  if (clean === "gemini-3.8-flash-tts") {
     return promo ? "$0.50 / 1M in · $9.00 / 1M audio out" : "$1.00 / 1M in · $18.00 / 1M audio out";
   }
-  if (model === "gemini-3.8-flash-lite-tts") {
+  if (clean === "gemini-3.8-flash-lite-tts") {
     return promo ? "$0.50 / 1M in · $6.00 / 1M audio out" : "$1.00 / 1M in · $12.00 / 1M audio out";
   }
   return null;
@@ -725,6 +726,10 @@ export const CASCADE_TTS_MODEL_GROUPS: { label: string; options: [string, string
   {
     label: "Vertex AI (Gemini TTS & Cloud TTS)",
     options: [
+      [
+        "gemini-3.8-flash-lite-tts-bidi",
+        `gemini-3.8-flash-lite-tts (Vertex Bidi WS - Fast - ${_isGemini38TtsPromoToday ? "$0.50/$6.00" : "$1.00/$12.00"})`,
+      ],
       ["gemini-3.1-flash-tts-preview", "gemini-3.1-flash-tts-preview (Vertex AI)"],
       ["gemini-2.5-flash-lite-preview-tts", "gemini-2.5-flash-lite-preview-tts (Vertex AI)"],
       ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash-preview-tts (Vertex AI)"],
@@ -1066,7 +1071,9 @@ export function fallbackHeadline(kind: "avatar" | "voice", name: string, code: s
 }
 
 export function supportsGeminiClone(ttsModel: string): boolean {
-  return GEMINI_CLONE_TTS_MODELS.includes((ttsModel || "").replace(/-aistudio$/, ""));
+  return GEMINI_CLONE_TTS_MODELS.includes(
+    (ttsModel || "").replace(/-aistudio$/, "").replace(/-bidi$/, ""),
+  );
 }
 
 /**

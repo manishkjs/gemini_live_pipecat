@@ -163,7 +163,8 @@ def is_gemini_clone_voice(voice: Optional[str]) -> bool:
 
 
 def supports_gemini_clone(tts_model: Optional[str]) -> bool:
-    return (tts_model or "").replace("-aistudio", "") in GEMINI_CLONE_TTS_MODELS
+    clean = (tts_model or "").removesuffix("-aistudio").removesuffix("-bidi")
+    return clean in GEMINI_CLONE_TTS_MODELS
 
 
 def get_gemini_voice_key_file(gender: str) -> Optional[str]:
