@@ -1433,9 +1433,9 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     )}
                   </select>
                   {!isChirpTts && !supportsGeminiClone(settings.ttsModel) && (
-                    <span className="cfg-hint">
+                    <div className="cfg-help">
                       Cloned voices are disabled on Vertex AI (current voice keys are bound to AI Studio). Use a prebuilt or Voice Library voice, or switch to an AI Studio Gemini 3.8 TTS model.
-                    </span>
+                    </div>
                   )}
                 </div>
 
@@ -1812,7 +1812,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
             <div className="cfg-switch-row">
               <div>
                 <div className="cfg-switch-label" id="lbl-emotion-perception">
-                  Caller Emotion Perception (Gemini Decision 1)
+                  Caller Emotion Perception (Gemini Decision 2)
                 </div>
                 <div className="cfg-help">
                   Shows the caller&apos;s vocal tone on each turn by classifying short audio clips in the background, separately from the call.
@@ -1839,7 +1839,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
             <div className="cfg-switch-row">
               <div>
                 <div className="cfg-switch-label" id="lbl-ignore-background">
-                  Ignore Background Speech (Gemini Decision 1)
+                  Ignore Background Speech (Gemini Decision 2)
                 </div>
                 <div className="cfg-help">
                   Filters out TV, announcements, and side-talk before the assistant replies, while keeping immediate barge-in when you speak. In Gemini Live, automatically uses local Silero VAD.
