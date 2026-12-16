@@ -321,6 +321,10 @@ class CascadeCostLedger:
         self.records[key] = {**self.records.get(key, {}), **values}
         self.revision += 1
 
+    def discard(self, key):
+        if self.records.pop(key, None) is not None:
+            self.revision += 1
+
     def snapshot(self):
         stages = []
         for stage in ("stt", "llm", "tts"):
@@ -352,24 +356,29 @@ class CascadeCostLedger:
                     "currency": "USD", "basis": "public-list-price", "reviewed_at": REVIEWED_AT,
                     "known_usd": str(sum((Decimal(s["known_usd"]) for s in stages), Decimal(0))),
                     "complete": all(s["complete"] for s in stages), "stages": stages}
-        emotion_records = [r for r in self.records.values() if r.get("stage") == "emotion"]
-        if emotion_records:
-            prompt_tok = sum(int((r.get("usage") or {}).get("prompt_token_count") or 0) for r in emotion_records)
-            output_tok = sum(int((r.get("usage") or {}).get("response_token_count") or 0) for r in emotion_records)
-            audio_secs = round(sum(float((r.get("usage") or {}).get("audio_seconds") or 0.0) for r in emotion_records), 3)
-            quoted = [quote(r) for r in emotion_records]
-            emo_usd = sum((amt for amt, _, _ in quoted if amt is not None), Decimal(0))
+        auxiliary = []
+        for aux_stage in ("emotion", "decision"):
+            aux_records = [r for r in self.records.values() if r.get("stage") == aux_stage]
+            if not aux_records:
+                continue
+            prompt_tok = sum(int((r.get("usage") or {}).get("prompt_token_count") or 0) for r in aux_records)
+            output_tok = sum(int((r.get("usage") or {}).get("response_token_count") or 0) for r in aux_records)
+            audio_secs = round(sum(float((r.get("usage") or {}).get("audio_seconds") or 0.0) for r in aux_records), 3)
+            quoted = [quote(r) for r in aux_records]
+            aux_usd = sum((amt for amt, _, _ in quoted if amt is not None), Decimal(0))
             issues = sorted({err for _, err, _ in quoted if err})
-            snapshot["auxiliary_stages"] = [{
-                "stage": "emotion",
-                "model": emotion_records[-1].get("model") or "gemini-decision-2",
-                "requests": len(emotion_records),
+            auxiliary.append({
+                "stage": aux_stage,
+                "model": aux_records[-1].get("model") or "gemini-decision-2",
+                "requests": len(aux_records),
                 "prompt_tokens": prompt_tok,
                 "output_tokens": output_tok,
                 "audio_seconds": audio_secs,
-                "known_usd": str(emo_usd),
+                "known_usd": str(aux_usd),
                 "complete": all(amt is not None for amt, _, _ in quoted),
                 "issues": issues,
-            }]
+            })
+        if auxiliary:
+            snapshot["auxiliary_stages"] = auxiliary
         return snapshot
 

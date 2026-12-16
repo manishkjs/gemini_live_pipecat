@@ -19,10 +19,13 @@ if SERVER_DIR not in sys.path:
 import cascade_pricing  # noqa: E402
 from processors import background_speech_gate, emotion_perception  # noqa: E402
 from processors.gemini_bidi_tts import (  # noqa: E402
+    BidiFatalError,
     BidiTTSWarmPool,
     bidi_ws_url,
     build_bidi_chunk_frame,
     build_bidi_setup_frame,
+    clear_global_fatal_keys,
+    is_fatal_bidi_error,
     normalize_bidi_usage_metadata,
     redact_sensitive,
     resolve_bidi_location,
@@ -231,6 +234,12 @@ class TestTTSReliability(unittest.TestCase):
 
 
 class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        clear_global_fatal_keys()
+
+    def tearDown(self) -> None:
+        clear_global_fatal_keys()
+
     def test_url_setup_usage_and_redaction(self):
         self.assertIn("aiplatform.googleapis.com", bidi_ws_url("global"))
         self.assertIn("aiplatform.us.rep.googleapis.com", bidi_ws_url("us"))
@@ -455,6 +464,174 @@ class TestBidiWarmPoolAndService(unittest.IsolatedAsyncioTestCase):
         pool.reopen()
         self.assertFalse(pool._closed)
         await svc._close_client()
+
+    async def test_r1_regressions_setup_empty_cancel_bad_json_and_fatal_fast_fail(self):
+        import websockets.exceptions
+        from websockets.frames import Close
+        from processors.tts_reliability import compute_max_tts_duration_s, is_cacheable_short_greeting
+
+        # 1. Empty {"setupComplete": {}} must succeed (not falsy-dropped).
+        async def empty_sc_connect(url, **kwargs):
+            return _FakeWebSocket([json.dumps({"setupComplete": {}})], send_setup_ok=False)
+
+        pool_ok = BidiTTSWarmPool(project_id="p-empty", token_provider=_FakeTokenProvider(), connect_fn=empty_sc_connect)
+        lease = await pool_ok.acquire("global", "Puck", "gemini-3.8-flash-lite-tts", replenish=False)
+        self.assertTrue(lease.server_sid.startswith("local-"))
+        await pool_ok.close_all()
+
+        # 2. CancelledError during _open() recv closes the socket.
+        recv_started = asyncio.Event()
+        release = asyncio.Event()
+        leaked = []
+
+        class _HangingWS(_FakeWebSocket):
+            async def recv(self):
+                recv_started.set()
+                await release.wait()
+                return "{}"
+
+        async def hang_connect(url, **kwargs):
+            ws = _HangingWS([], send_setup_ok=False)
+            leaked.append(ws)
+            return ws
+
+        pool_hang = BidiTTSWarmPool(project_id="p-hang", token_provider=_FakeTokenProvider(), connect_fn=hang_connect)
+        task = asyncio.create_task(pool_hang.acquire("global", "Puck", "gemini-3.8-flash-lite-tts", replenish=False))
+        await recv_started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.02)
+        self.assertTrue(leaked[0].closed)
+        await pool_hang.close_all()
+
+        # 3. Malformed JSON, non-dict JSON, and {"setupComplete": null} close the socket.
+        for bad_payload in ("not-json", "[1, 2, 3]", json.dumps({"setupComplete": None})):
+            bad_ws = []
+
+            async def bad_connect(url, _p=bad_payload, _arr=bad_ws, **kwargs):
+                ws = _FakeWebSocket([_p], send_setup_ok=False)
+                _arr.append(ws)
+                return ws
+
+            pool_bad = BidiTTSWarmPool(project_id="p-bad", token_provider=_FakeTokenProvider(), connect_fn=bad_connect)
+            with self.assertRaises(Exception):
+                await pool_bad.acquire("global", "Puck", "gemini-3.8-flash-lite-tts", replenish=False)
+            await asyncio.sleep(0.02)
+            self.assertTrue(bad_ws[0].closed)
+
+        # 4. acquire() fails fast on fatal key without dialing again (and across a new session pool).
+        connects = {"n": 0}
+
+        async def fatal_connect(url, **kwargs):
+            connects["n"] += 1
+            return _FakeWebSocket(
+                [websockets.exceptions.ConnectionClosedError(Close(1007, "Failed to decrypt Voice Replication Key"), None)],
+                send_setup_ok=False,
+            )
+
+        pool_f1 = BidiTTSWarmPool(project_id="p-fat", target_pool_size=2, token_provider=_FakeTokenProvider(), connect_fn=fatal_connect)
+        pool_f1.schedule_warm("global", "voicekey_BAD_CROSS", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        await asyncio.sleep(0.05)
+        after_warm = connects["n"]
+        with self.assertRaises(BidiFatalError):
+            await pool_f1.acquire("global", "voicekey_BAD_CROSS", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        self.assertEqual(connects["n"], after_warm)
+        # New session pool for same fatal key makes 0 dials.
+        pool_f2 = BidiTTSWarmPool(project_id="p-fat", target_pool_size=2, token_provider=_FakeTokenProvider(), connect_fn=fatal_connect)
+        with self.assertRaises(BidiFatalError):
+            await pool_f2.acquire("global", "voicekey_BAD_CROSS", "gemini-3.8-flash-lite-tts", max_output_tokens=500)
+        self.assertEqual(connects["n"], after_warm)
+
+        # 5. speech_prompt_for strips -bidi; digit-heavy phone numbers get generous budget; CJK sentence excluded from greeting cache.
+        self.assertEqual(
+            tts_script.speech_prompt_for("gemini-3.8-flash-lite-tts-bidi"),
+            tts_script.speech_prompt_for("gemini-3.8-flash-lite-tts"),
+        )
+        self.assertGreaterEqual(compute_max_tts_duration_s("+919876543210"), 8.0)
+        self.assertFalse(is_cacheable_short_greeting("今日はとてもいい天気ですね、散歩に行きましょうか。"))
+        self.assertTrue(is_fatal_bidi_error(RuntimeError("received 1007 invalid")))
+        self.assertFalse(is_fatal_bidi_error(RuntimeError("transient on port 40312")))
+        self.assertFalse(is_fatal_bidi_error(asyncio.TimeoutError("blip")))
+
+    async def test_r1_regressions_cache_poisoning_isolation_and_ledger_discard(self):
+        import agent
+        from types import SimpleNamespace
+
+        # 1. Language & transport isolation in GreetingBackchannelCache.
+        cache = GreetingBackchannelCache(max_entries=16)
+        cache.put("m", "Puck", "Hello?", "", _pcm_tone(1200, 0.3), language="hi-IN", transport="sse")
+        self.assertIsNone(cache.lookup("m", "Puck", "Hello?", "", language="en-US", transport="sse"))
+        self.assertIsNone(cache.lookup("m", "Puck", "Hello?", "", language="hi-IN", transport="bidi"))
+        self.assertIsNotNone(cache.lookup("m", "Puck", "Hello?", "", language="hi-IN", transport="sse"))
+
+        # 2. Failed clone fallback to Puck must NOT poison clone key in cache.
+        svc = agent.CustomVertexGeminiTTSService(
+            project_id="p-pois",
+            location="global",
+            voice_id="Gemini-Clone-Male",
+            model="gemini-3.8-flash-lite-tts",
+            voice_key="voicekey_BROKEN_ONE",
+        )
+        svc._get_greeting_cache = lambda: cache
+        cache.clear()
+        calls = {"n": 0}
+
+        async def fallback_sse(*, model, contents, config):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("404 NOT_FOUND: The voice was not found")
+
+            async def _gen():
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_tone(1111, 0.3)))]))])
+            return _gen()
+
+        svc._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=fallback_sse)))
+        with patch.object(voice_profiles, "load_gemini_voice_key", return_value="voicekey_BROKEN_ONE"), \
+             patch.object(agent, "publish_cost", AsyncMock()), \
+             patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            frames = [f async for f in svc.run_tts("Okay.", "ctx-p")]
+        self.assertTrue(len(frames) >= 1)
+        self.assertEqual(cache.size, 0)
+
+        # 3. Runaway abort without usage marks complete=False with clear issue.
+        svc_r = agent.CustomVertexGeminiTTSService(project_id="p-r", location="global", voice_id="Puck", model="gemini-3.8-flash-lite-tts")
+        svc_r._get_greeting_cache = lambda: cache
+        svc_r._cascade_meter = cascade_pricing.CascadeCostLedger("sess-r")
+
+        async def runaway(*, model, contents, config):
+            async def _gen():
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_tone(2000, 0.25)))]))])
+                yield SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=_pcm_zeros(1.2)))]))])
+            return _gen()
+
+        svc_r._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=runaway)))
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            _ = [f async for f in svc_r.run_tts("Hello", "ctx-r")]
+        rec = next(iter(svc_r._cascade_meter.records.values()))
+        self.assertFalse(rec["complete"])
+        self.assertIn("runaway silence guard", rec["issue"])
+
+        # 4. Transient acquire TimeoutError must NOT permanently disable Bidi; discard() bumps revision; decision stage shown.
+        async def timeout_connect(url, **kwargs):
+            raise asyncio.TimeoutError("blip")
+
+        pool_t = BidiTTSWarmPool(project_id="p-t", token_provider=_FakeTokenProvider(), connect_fn=timeout_connect)
+        svc_t = agent.VertexBidiGeminiTTSService(project_id="p-t", voice_id="Puck", bidi_pool=pool_t)
+        svc_t._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=lambda **kw: fallback_sse(**kw))))
+        with patch.object(agent, "publish_cost", AsyncMock()), patch.object(agent, "_extend_genai_aiohttp_keepalive", AsyncMock(return_value=None)):
+            _ = [f async for f in svc_t.run_tts("Transient test reply", "ctx-t")]
+        self.assertFalse(svc_t._bidi_disabled)
+
+        ledger = cascade_pricing.CascadeCostLedger("sess-aux")
+        k_tmp = ledger.begin("tts", "gemini-3.8-flash-lite-tts", "vertex")
+        rev_before = ledger.revision
+        ledger.discard(k_tmp)
+        self.assertEqual(ledger.revision, rev_before + 1)
+        ledger.begin("decision", "gemini-decision-2", "gemini", complete=True, usage={"prompt_token_count": 1000, "response_token_count": 0, "total_token_count": 1000})
+        snap = ledger.snapshot()
+        self.assertEqual([a["stage"] for a in snap["auxiliary_stages"]], ["decision"])
+        self.assertEqual(Decimal(snap["auxiliary_stages"][0]["known_usd"]), Decimal("0.0001"))
 
 
 if __name__ == "__main__":

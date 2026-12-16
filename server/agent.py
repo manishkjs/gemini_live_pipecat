@@ -1107,7 +1107,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             voice_id = voice_id.split("-")[-1]
 
         self._is_aistudio = bool(self._voice_key) or model in AI_STUDIO_TTS_MODELS or "aistudio" in (model or "").lower()
-        clean_tts_model = (model or "gemini-3.8-flash-tts").replace("-aistudio", "")
+        clean_tts_model = (model or "gemini-3.8-flash-tts").removesuffix("-aistudio").removesuffix("-bidi")
         if tts_script.is_gemini_38_tts(clean_tts_model) and not self._voice_key:
             voice_id = voice_profiles.resolve_gemini_38_voice(voice_id, tts_accent)
         if self._is_aistudio:
@@ -1298,7 +1298,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             )
         ):
             return True
-        return ("400" in msg or "invalid_argument" in msg) and any(
+        return ("400" in msg or "1007" in msg or "invalid_argument" in msg or "failed to decrypt" in msg) and any(
             token in msg
             for token in (
                 "voice replication key",
@@ -1478,6 +1478,12 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         is_gemini_38 = getattr(self, "_is_gemini_38", False)
         use_speech_style = getattr(self, "_use_speech_style", False)
         prepare_short = getattr(self, "_prepare_short_tts", None)
+        # Ensure language_code is a single valid BCP-47 tag (e.g. "hi-IN")
+        lang_code = self._language_code
+        if lang_code and "," in lang_code:
+            langs = [l.strip() for l in lang_code.split(",")]
+            hi_lang = next((l for l in langs if "hi" in l.lower()), None)
+            lang_code = hi_lang if hi_lang else langs[0]
         cache_eligible = is_gemini_38 and not use_speech_style and len(spoken) == 1
         cache_style = self._resolve_gemini_38_baseline_style() if (cache_eligible and hasattr(self, "_resolve_gemini_38_baseline_style")) else ""
         if cache_eligible and prepare_short is not None:
@@ -1488,7 +1494,13 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         greeting_cache = get_cache() if (cache_eligible and get_cache is not None) else None
         if greeting_cache is not None:
             cached_pcm = greeting_cache.lookup(
-                self._settings.model, cache_voice, clean_text, cache_style or "", sample_rate=out_rate
+                self._settings.model,
+                cache_voice,
+                clean_text,
+                cache_style or "",
+                sample_rate=out_rate,
+                language=lang_code or "",
+                transport="sse",
             )
             if cached_pcm:
                 await self.start_ttfb_metrics()
@@ -1509,17 +1521,11 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         meter = getattr(self, "_cascade_meter", None)
         cost_key = meter.begin("tts", self._settings.model, cost_provider, self._cost_region) if meter else None
         completed = False
+        completion_issue = None
         last_usage_metadata = None
         await publish_cost(self)
         try:
             await self.start_ttfb_metrics()
-
-            # Ensure language_code is a single valid BCP-47 tag (e.g. "hi-IN")
-            lang_code = self._language_code
-            if lang_code and "," in lang_code:
-                langs = [l.strip() for l in lang_code.split(",")]
-                hi_lang = next((l for l in langs if "hi" in l.lower()), None)
-                lang_code = hi_lang if hi_lang else langs[0]
 
             voice_cfg = (
                 self._voice_config()
@@ -1533,6 +1539,10 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
                     speech_config=speech_config,
                 )
                 directed = [(segment, self._build_speech_metadata_style(lang_code, d)) for d, segment in spoken]
+                if is_gemini_38 and use_speech_style and len(directed) == 1 and prepare_short is not None:
+                    seg_t, seg_s = prepare_short(directed[0][0], directed[0][1] or "")
+                    directed = [(seg_t, seg_s)]
+                    clean_text = seg_t
                 if is_gemini_38 and not use_speech_style:
                     constant_style = cache_style if cache_eligible else self._resolve_gemini_38_baseline_style()
                     if constant_style and hasattr(types, "SpeechMetadata"):
@@ -1742,17 +1752,30 @@ Pace: {getattr(self, '_tts_pace_label', None) or 'Conversational'}.
                         if resp_id and hasattr(audio_frame, "metadata"):
                             audio_frame.metadata["response_id"] = resp_id
                         yield audio_frame
+            current_voice = getattr(self, "_voice_key", None) or self._settings.voice
             if (
                 greeting_cache is not None
                 and cache_capture
                 and not aborted_by_guard
+                and current_voice == cache_voice
                 and (runaway_guard is None or runaway_guard.had_real_speech)
             ):
                 greeting_cache.put(
-                    self._settings.model, cache_voice, clean_text, cache_style or "", bytes(cache_capture), sample_rate=out_rate
+                    self._settings.model,
+                    cache_voice,
+                    clean_text,
+                    cache_style or "",
+                    bytes(cache_capture),
+                    sample_rate=out_rate,
+                    language=lang_code or "",
+                    transport="sse",
                 )
 
-            completed = True
+            if aborted_by_guard and last_usage_metadata is None:
+                completed = False
+                completion_issue = "TTS aborted early by runaway silence guard; final usage unconfirmed"
+            else:
+                completed = True
         except Exception as e:
             logger.exception(f"{self} error generating TTS: {e}")
             yield ErrorFrame(error=f"Gemini TTS generation error: {str(e)}")
@@ -1761,8 +1784,11 @@ Pace: {getattr(self, '_tts_pace_label', None) or 'Conversational'}.
             if meter:
                 if last_usage_metadata is not None:
                     observe_tokens(meter, cost_key, last_usage_metadata)
-                meter.update(cost_key, complete=completed,
-                             issue=None if completed else "TTS ended before final usage was confirmed")
+                meter.update(
+                    cost_key,
+                    complete=completed,
+                    issue=None if completed else (completion_issue or "TTS ended before final usage was confirmed"),
+                )
                 await publish_cost(self)
 
 
@@ -1847,6 +1873,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
+        self._bidi_disabled = not bool(self._project_id)
         self._bidi_pool.reopen()
         self._schedule_bidi_warm()
 
@@ -1873,7 +1900,13 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
         await super()._close_client()
 
     async def run_tts(self, text: str, context_id: str):
-        from processors.gemini_bidi_tts import bg_close_ws, redact_sensitive, stream_bidi_tts_turn
+        from processors.gemini_bidi_tts import (
+            BidiFatalError,
+            bg_close_ws,
+            is_fatal_bidi_error,
+            redact_sensitive,
+            stream_bidi_tts_turn,
+        )
         from processors.tts_reliability import bidi_max_output_tokens_bucket
 
         if self._bidi_disabled or not self._project_id:
@@ -1927,11 +1960,18 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
 
         cache_eligible = len(groups) == 1 and len(groups[0][0]) == 1
         greeting_cache = self._get_greeting_cache() if cache_eligible else None
+        cache_voice = self._bidi_voice_id()
         cache_text = groups[0][0][0] if cache_eligible else ""
         cache_style = (groups[0][1] or "") if cache_eligible else ""
         if greeting_cache is not None:
             cached_pcm = greeting_cache.lookup(
-                self._bidi_model, self._bidi_voice_id(), cache_text, cache_style, sample_rate=out_rate
+                self._bidi_model,
+                cache_voice,
+                cache_text,
+                cache_style,
+                sample_rate=out_rate,
+                language=lang_code or "",
+                transport="bidi",
             )
             if cached_pcm:
                 self._carried_direction = next_carried
@@ -1976,11 +2016,24 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                     )
                 except Exception as exc:
                     if not yielded_any:
+                        fatal = is_fatal_bidi_error(exc) or (
+                            bool(self._voice_key) and self._is_voice_key_error(exc)
+                        )
                         logger.warning(
-                            "[BidiTTS] Acquire failed ({}); falling back to HTTP SSE for this session",
+                            "[BidiTTS] Acquire failed (fatal={}): {}; falling back to HTTP SSE",
+                            fatal,
                             redact_sensitive(str(exc)),
                         )
-                        self._bidi_disabled = True
+                        if fatal:
+                            self._bidi_disabled = True
+                            if not isinstance(exc, BidiFatalError):
+                                self._bidi_pool.mark_fatal(
+                                    self._bidi_location,
+                                    self._bidi_voice_id(),
+                                    self._bidi_model,
+                                    str(exc),
+                                    max_output_tokens=max_tok,
+                                )
                         fallback_to_sse = True
                         break
                     raise
@@ -1994,6 +2047,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                 if meter is not None:
                     await publish_cost(self)
                 completed = False
+                completion_issue = None
                 group_turn_complete = False
                 group_aborted = False
                 last_usage = None
@@ -2057,23 +2111,41 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                                     audio_frame.metadata["response_id"] = resp_id
                                 yield audio_frame
                     saw_real_speech = saw_real_speech or bool(guard and guard.had_real_speech)
-                    completed = group_turn_complete or group_aborted
+                    if group_aborted and last_usage is None:
+                        completed = False
+                        completion_issue = "TTS aborted early by runaway silence guard; final usage unconfirmed"
+                    else:
+                        completed = group_turn_complete or group_aborted
                     if not group_turn_complete:
                         all_groups_complete = False
                 except asyncio.CancelledError:
                     bg_close_ws(lease.ws)
                     raise
                 except Exception as exc:
+                    was_interrupted = self._active_bidi_ws is not lease.ws
                     bg_close_ws(lease.ws)
+                    if was_interrupted:
+                        all_groups_complete = False
+                        break
                     if not yielded_any:
+                        fatal = is_fatal_bidi_error(exc) or (
+                            bool(self._voice_key) and self._is_voice_key_error(exc)
+                        )
                         logger.warning(
-                            "[BidiTTS] Stream failed before audio ({}); falling back to HTTP SSE",
+                            "[BidiTTS] Stream failed before audio (fatal={}): {}; falling back to HTTP SSE",
+                            fatal,
                             redact_sensitive(str(exc)),
                         )
-                        if self._voice_key and self._is_voice_key_error(exc):
+                        if fatal:
                             self._bidi_disabled = True
-                        elif "not supported" in str(exc).lower() or "permission" in str(exc).lower() or "403" in str(exc):
-                            self._bidi_disabled = True
+                            if not isinstance(exc, BidiFatalError):
+                                self._bidi_pool.mark_fatal(
+                                    self._bidi_location,
+                                    self._bidi_voice_id(),
+                                    self._bidi_model,
+                                    str(exc),
+                                    max_output_tokens=max_tok,
+                                )
                         fallback_to_sse = True
                         break
                     raise
@@ -2084,12 +2156,16 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                         if last_usage is not None:
                             observe_tokens(meter, cost_key, last_usage)
                         if fallback_to_sse and not completed:
-                            meter.records.pop(cost_key, None)
+                            discard = getattr(meter, "discard", None)
+                            if callable(discard):
+                                discard(cost_key)
+                            else:
+                                meter.records.pop(cost_key, None)
                         else:
                             meter.update(
                                 cost_key,
                                 complete=completed,
-                                issue=None if completed else "Bidi TTS ended before final usage was confirmed",
+                                issue=None if completed else (completion_issue or "Bidi TTS ended before final usage was confirmed"),
                             )
                         await publish_cost(self)
                 if fallback_to_sse:
@@ -2111,14 +2187,23 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
                 yield frame
             return
 
-        if greeting_cache is not None and cache_capture and not aborted_any and saw_real_speech and all_groups_complete:
+        if (
+            greeting_cache is not None
+            and cache_capture
+            and not aborted_any
+            and saw_real_speech
+            and all_groups_complete
+            and self._bidi_voice_id() == cache_voice
+        ):
             greeting_cache.put(
                 self._bidi_model,
-                self._bidi_voice_id(),
+                cache_voice,
                 cache_text,
                 cache_style,
                 bytes(cache_capture),
                 sample_rate=out_rate,
+                language=lang_code or "",
+                transport="bidi",
             )
 
 

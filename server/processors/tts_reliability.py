@@ -36,6 +36,7 @@ BIDI_NORMAL_WORD_CEILING = 30
 
 _MARKUP_TAG_RE = re.compile(r"<[^>]+>|\[\[[^\]]*\]\]")
 _SPOKEN_TOKEN_RE = re.compile(r"[\w\u0900-\u097F]")
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 _TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)+\s*$")
 _SHORT_STRETCH_STYLE_RE = re.compile(
     r"\b(?:trailing(?:\s+off)?|unhurried|slowly|slow|lingering|drawn[- ]out"
@@ -86,12 +87,19 @@ def count_spoken_words(text: str) -> int:
     return sum(1 for word in spoken.split() if _SPOKEN_TOKEN_RE.search(word))
 
 
-def compute_max_tts_duration_s(text: str, *, hard_cap_s: float = 20.0) -> float:
-    """Estimate a generous upper bound (seconds) for synthesizing ``text``."""
+def compute_max_tts_duration_s(text: str, *, hard_cap_s: float = 120.0) -> float:
+    """Estimate a generous upper bound (seconds) for synthesizing ``text``.
+
+    Digits are weighted individually (0.55 s each) because phone numbers and
+    reference IDs are read aloud digit by digit rather than as one word.
+    """
     spoken = _MARKUP_TAG_RE.sub(" ", text or "")
     words = count_spoken_words(spoken)
-    chars = len(re.sub(r"\s+", "", spoken))
-    est = 1.8 + 0.55 * max(1, words) + 0.08 * chars
+    compact = re.sub(r"\s+", "", spoken)
+    digits = sum(1 for ch in compact if ch.isdigit())
+    non_digits = len(compact) - digits
+    cjk_chars = len(_CJK_CHAR_RE.findall(compact))
+    est = 1.8 + 0.55 * max(1, words) + 0.55 * digits + 0.08 * non_digits + 0.25 * cjk_chars
     cap = max(2.8, float(hard_cap_s))
     return float(min(cap, max(2.8, est)))
 
@@ -183,7 +191,7 @@ class TTSAudioRunawayGuard:
         max_normal_zero_tail_ms: float = 160.0,
         max_normal_tail_ms: float = 320.0,
         max_audio_s: Optional[float] = None,
-        hard_cap_s: float = 60.0,
+        hard_cap_s: float = 120.0,
     ) -> None:
         self.sample_rate = max(8000, int(sample_rate or DEFAULT_SAMPLE_RATE))
         self._explicit_zero_ms = max_exact_zero_tail_ms is not None
@@ -439,6 +447,9 @@ def is_cacheable_short_greeting(text: str) -> bool:
     clean = (text or "").strip()
     if not clean or len(clean) > 40:
         return False
+    # Space-less CJK sentences split as 1 whitespace token; cap CJK length.
+    if len(_CJK_CHAR_RE.findall(clean)) > 6:
+        return False
     return 1 <= count_spoken_words(clean) <= 2
 
 
@@ -456,17 +467,27 @@ class GreetingBackchannelCache:
         self._max_entries = max(1, int(max_entries))
         self._max_total_bytes = max(4096, int(max_total_bytes))
         self._lock = threading.Lock()
-        self._store: OrderedDict[tuple[str, str, str, str, int], bytes] = OrderedDict()
+        self._store: OrderedDict[tuple[str, str, str, str, int, str, str], bytes] = OrderedDict()
         self._total_bytes = 0
 
     @staticmethod
-    def _make_key(model: str, voice: str, text: str, style: str, sample_rate: int) -> tuple[str, str, str, str, int]:
+    def _make_key(
+        model: str,
+        voice: str,
+        text: str,
+        style: str,
+        sample_rate: int,
+        language: str = "",
+        transport: str = "",
+    ) -> tuple[str, str, str, str, int, str, str]:
         return (
             (model or "").strip().lower(),
             _hash_voice_id(voice),
             (text or "").strip().lower(),
             (style or "").strip().lower(),
             max(8000, int(sample_rate or DEFAULT_SAMPLE_RATE)),
+            (language or "").strip().lower(),
+            (transport or "").strip().lower(),
         )
 
     @staticmethod
@@ -481,10 +502,12 @@ class GreetingBackchannelCache:
         style: str = "",
         *,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
+        language: str = "",
+        transport: str = "",
     ) -> Optional[bytes]:
         if not is_cacheable_short_greeting(text):
             return None
-        key = self._make_key(model, voice, text, style, sample_rate)
+        key = self._make_key(model, voice, text, style, sample_rate, language, transport)
         with self._lock:
             pcm = self._store.get(key)
             if pcm is not None:
@@ -500,6 +523,8 @@ class GreetingBackchannelCache:
         pcm_bytes: bytes,
         *,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
+        language: str = "",
+        transport: str = "",
     ) -> bool:
         if not is_cacheable_short_greeting(text) or not pcm_bytes:
             return False
@@ -515,7 +540,7 @@ class GreetingBackchannelCache:
         dur_s = (len(clean_pcm) / 2.0) / float(rate)
         if dur_s <= 0.05 or dur_s > self.MAX_CACHED_DURATION_S or len(clean_pcm) > self._max_total_bytes:
             return False
-        key = self._make_key(model, voice, text, style, rate)
+        key = self._make_key(model, voice, text, style, rate, language, transport)
         with self._lock:
             existing = self._store.pop(key, None)
             if existing is not None:

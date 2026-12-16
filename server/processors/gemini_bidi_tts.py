@@ -16,6 +16,7 @@ import base64
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 import datetime
+import hashlib
 import inspect
 import itertools
 import json
@@ -27,6 +28,7 @@ from typing import Any, AsyncIterator, Callable, Deque, Mapping, Optional, Seque
 
 from loguru import logger
 import websockets
+import websockets.exceptions
 
 from processors.tts_reliability import (
     DEFAULT_SAMPLE_RATE,
@@ -39,15 +41,82 @@ ALLOWED_BIDI_LOCATIONS_RE = re.compile(r"^[a-z0-9-]+$")
 DEFAULT_BIDI_LOCATION = "global"
 DEFAULT_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 DEFAULT_SETUP_TIMEOUT_S = 12.0
+DEFAULT_ACQUIRE_TIMEOUT_S = 4.0
 DEFAULT_TURN_TIMEOUT_S = 35.0
 DEFAULT_IDLE_TTL_S = 45.0
 DEFAULT_MAX_AGE_S = 510.0
 DEFAULT_MAX_POOL_KEYS = 8
+GLOBAL_FATAL_KEY_TTL_S = 600.0
+MAX_GLOBAL_FATAL_KEYS = 64
 TOKEN_REFRESH_MARGIN_SECS = 300.0
 
 _BG_CLOSE_TASKS: Set[asyncio.Task[Any]] = set()
 _REDACT_VOICE_RE = re.compile(r"(?:voicekey|voice)_[A-Za-z0-9_\-=+/]+")
 _REDACT_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE)
+_FATAL_BIDI_ERROR_TOKENS = (
+    "voice replication key",
+    "failed to decrypt",
+    "not supported",
+    "permission",
+    "invalid_argument",
+)
+_FATAL_BIDI_CODE_RE = re.compile(r"\b(?:1007|403)\b")
+
+
+class BidiFatalError(RuntimeError):
+    """Raised when a Bidi TTS endpoint/voice key is known to fail permanently."""
+
+
+def is_fatal_bidi_error(exc: BaseException) -> bool:
+    """True when a Bidi TTS failure should disable Bidi rather than retry each turn."""
+    if isinstance(exc, BidiFatalError):
+        return True
+    if isinstance(exc, websockets.exceptions.ConnectionClosed):
+        code = getattr(exc.rcvd, "code", None) if exc.rcvd is not None else getattr(exc, "code", None)
+        if code == 1007:
+            return True
+    low = str(exc or "").lower()
+    return any(token in low for token in _FATAL_BIDI_ERROR_TOKENS) or bool(_FATAL_BIDI_CODE_RE.search(low))
+
+
+_global_fatal_lock = threading.Lock()
+_global_fatal_keys: OrderedDict[tuple[str, str, str, str], tuple[float, str]] = OrderedDict()
+
+
+def _fatal_sig(project_id: str, region: str, voice: str, model: str) -> tuple[str, str, str, str]:
+    voice_hash = hashlib.sha256((voice or "").encode("utf-8")).hexdigest()[:24]
+    return (project_id, region, voice_hash, model)
+
+
+def _lookup_global_fatal(project_id: str, region: str, voice: str, model: str) -> Optional[str]:
+    sig = _fatal_sig(project_id, region, voice, model)
+    now = time.monotonic()
+    with _global_fatal_lock:
+        entry = _global_fatal_keys.get(sig)
+        if entry is None:
+            return None
+        expires_at, reason = entry
+        if now >= expires_at:
+            _global_fatal_keys.pop(sig, None)
+            return None
+        _global_fatal_keys.move_to_end(sig)
+        return reason
+
+
+def _record_global_fatal(project_id: str, region: str, voice: str, model: str, reason: str) -> None:
+    sig = _fatal_sig(project_id, region, voice, model)
+    expires_at = time.monotonic() + GLOBAL_FATAL_KEY_TTL_S
+    with _global_fatal_lock:
+        _global_fatal_keys.pop(sig, None)
+        while len(_global_fatal_keys) >= MAX_GLOBAL_FATAL_KEYS:
+            _global_fatal_keys.popitem(last=False)
+        _global_fatal_keys[sig] = (expires_at, reason)
+
+
+def clear_global_fatal_keys() -> None:
+    """Clear the process-wide fatal Bidi key cache (intended for tests)."""
+    with _global_fatal_lock:
+        _global_fatal_keys.clear()
 
 
 def redact_sensitive(text: str) -> str:
@@ -276,7 +345,9 @@ class BidiTTSWarmPool:
         idle_ttl_s: float = DEFAULT_IDLE_TTL_S,
         max_age_s: float = DEFAULT_MAX_AGE_S,
         setup_timeout_s: float = DEFAULT_SETUP_TIMEOUT_S,
+        acquire_timeout_s: Optional[float] = None,
         max_keys: int = DEFAULT_MAX_POOL_KEYS,
+        use_global_fatal_cache: bool = True,
         token_provider: Optional[VertexTokenProvider] = None,
         connect_fn: Optional[Callable[..., Any]] = None,
         clock: Callable[[], float] = time.perf_counter,
@@ -285,8 +356,14 @@ class BidiTTSWarmPool:
         self.target_pool_size = max(1, min(4, int(target_pool_size)))
         self.idle_ttl_s = max(5.0, float(idle_ttl_s))
         self.max_age_s = max(self.idle_ttl_s, float(max_age_s))
-        self.setup_timeout_s = max(1.0, float(setup_timeout_s))
+        self.setup_timeout_s = max(0.1, float(setup_timeout_s))
+        self.acquire_timeout_s = (
+            max(0.1, float(acquire_timeout_s))
+            if acquire_timeout_s is not None
+            else min(self.setup_timeout_s, DEFAULT_ACQUIRE_TIMEOUT_S)
+        )
         self.max_keys = max(1, int(max_keys))
+        self._use_global_fatal_cache = bool(use_global_fatal_cache)
         self._token_provider = token_provider or get_shared_token_provider()
         self._connect_fn = connect_fn or websockets.connect
         self._clock = clock
@@ -294,12 +371,48 @@ class BidiTTSWarmPool:
         self._inflight: dict[_PoolKey, Set[asyncio.Task[Any]]] = {}
         self._counter = itertools.count(1)
         self._closed = False
-        self._fatal_keys: Set[_PoolKey] = set()
+        self._fatal_keys: dict[_PoolKey, str] = {}
 
     def reopen(self) -> None:
         """Allow warming again when a TTS service instance is restarted."""
         self._closed = False
         self._fatal_keys.clear()
+
+    def _fatal_reason(self, key: _PoolKey) -> Optional[str]:
+        reason = self._fatal_keys.get(key)
+        if reason is not None:
+            return reason
+        if self._use_global_fatal_cache:
+            region, voice, model, _ = key
+            return _lookup_global_fatal(self.project_id, region, voice, model)
+        return None
+
+    def mark_fatal(
+        self,
+        region: str,
+        voice: str,
+        model: str,
+        reason: str,
+        *,
+        max_output_tokens: Optional[int] = None,
+    ) -> None:
+        """Record a permanent failure for a voice/model key (local + process-wide TTL)."""
+        self._mark_fatal((region, voice, model, max_output_tokens), redact_sensitive(str(reason)))
+
+    def _mark_fatal(self, key: _PoolKey, reason: str) -> None:
+        if len(self._fatal_keys) > self.max_keys * 2:
+            self._fatal_keys.clear()
+        self._fatal_keys[key] = reason
+        if self._use_global_fatal_cache:
+            region, voice, model, _ = key
+            _record_global_fatal(self.project_id, region, voice, model, reason)
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        for task in list(self._inflight.get(key, ())):
+            if task is not current and not task.done():
+                task.cancel()
 
     async def _open(
         self,
@@ -307,10 +420,21 @@ class BidiTTSWarmPool:
         voice: str,
         model: str,
         max_output_tokens: Optional[int],
+        *,
+        timeout_s: Optional[float] = None,
     ) -> dict[str, Any]:
         if not self.project_id:
-            raise RuntimeError("Vertex Bidi TTS requires a non-empty GCP project_id")
-        token = await self._token_provider.get_token()
+            raise BidiFatalError("Vertex Bidi TTS requires a non-empty GCP project_id")
+        total_timeout = self.setup_timeout_s if timeout_s is None else max(0.1, float(timeout_s))
+        deadline = time.monotonic() + total_timeout
+
+        def _remaining() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise asyncio.TimeoutError("Bidi TTS setup timed out")
+            return rem
+
+        token = await asyncio.wait_for(self._token_provider.get_token(), timeout=_remaining())
         headers = {
             "Authorization": f"Bearer {token}",
             "x-goog-user-project": self.project_id,
@@ -323,25 +447,29 @@ class BidiTTSWarmPool:
                 max_size=DEFAULT_MAX_WS_MESSAGE_BYTES,
                 **_ws_headers_kwarg(self._connect_fn, headers),
             ),
-            timeout=self.setup_timeout_s,
+            timeout=_remaining(),
         )
         t1 = self._clock()
         try:
             setup_frame = build_bidi_setup_frame(
                 self.project_id, region, voice, model, max_output_tokens=max_output_tokens
             )
-            await ws.send(json.dumps(setup_frame))
-            raw = await asyncio.wait_for(ws.recv(), timeout=self.setup_timeout_s)
-        except Exception:
+            await asyncio.wait_for(ws.send(json.dumps(setup_frame)), timeout=_remaining())
+            raw = await asyncio.wait_for(ws.recv(), timeout=_remaining())
+            t2 = self._clock()
+            parsed = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+            if not isinstance(parsed, Mapping):
+                raise RuntimeError(f"Unexpected Bidi TTS setup payload type: {type(parsed).__name__}")
+            if "setupComplete" in parsed and parsed["setupComplete"] is not None:
+                sc = parsed["setupComplete"]
+            elif "setup_complete" in parsed and parsed["setup_complete"] is not None:
+                sc = parsed["setup_complete"]
+            else:
+                raise RuntimeError(f"Unexpected Bidi TTS setup response: {redact_sensitive(str(parsed)[:200])}")
+        except BaseException:
             bg_close_ws(ws)
             raise
-        t2 = self._clock()
-        parsed = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
-        sc = parsed.get("setupComplete") or parsed.get("setup_complete")
-        if sc is None:
-            bg_close_ws(ws)
-            raise RuntimeError(f"Unexpected Bidi TTS setup response: {redact_sensitive(str(parsed)[:200])}")
-        srv_sid = sc.get("sessionId") if isinstance(sc, dict) else None
+        srv_sid = sc.get("sessionId") if isinstance(sc, Mapping) else None
         local_id = next(self._counter)
         return {
             "ws": ws,
@@ -396,7 +524,7 @@ class BidiTTSWarmPool:
         except RuntimeError:
             return
         key: _PoolKey = (region, voice, model, max_output_tokens)
-        if key in self._fatal_keys:
+        if self._fatal_reason(key) is not None:
             return
         queue = self._prune(key)
         inflight = self._inflight.setdefault(key, set())
@@ -421,11 +549,8 @@ class BidiTTSWarmPool:
             raise
         except Exception as exc:
             msg = redact_sensitive(str(exc))
-            low = msg.lower()
-            if any(tok in low for tok in ("1007", "voice replication key", "not supported", "permission", "403")):
-                self._fatal_keys.add(key)
-                if len(self._fatal_keys) > self.max_keys * 2:
-                    self._fatal_keys.clear()
+            if is_fatal_bidi_error(exc):
+                self._mark_fatal(key, msg)
                 logger.warning("[BidiTTS] Disabling background warm after permanent error ({}): {}", region, msg)
             else:
                 logger.debug("[BidiTTS] Background warm failed ({}): {}", region, msg)
@@ -451,6 +576,9 @@ class BidiTTSWarmPool:
     ) -> BidiWarmLease:
         """Acquire a ready socket (warm if available, otherwise opened on demand)."""
         key: _PoolKey = (region, voice, model, max_output_tokens)
+        fatal_reason = self._fatal_reason(key)
+        if fatal_reason is not None:
+            raise BidiFatalError(f"Bidi TTS previously failed permanently: {fatal_reason}")
         if use_warm and not self._closed:
             queue = self._prune(key)
             if queue:
@@ -464,7 +592,14 @@ class BidiTTSWarmPool:
                     was_warm=True,
                     server_sid=entry["server_sid"],
                 )
-        entry = await self._open(region, voice, model, max_output_tokens)
+        try:
+            entry = await self._open(
+                region, voice, model, max_output_tokens, timeout_s=self.acquire_timeout_s
+            )
+        except Exception as exc:
+            if is_fatal_bidi_error(exc):
+                self._mark_fatal(key, redact_sensitive(str(exc)))
+            raise
         if self._closed:
             bg_close_ws(entry["ws"])
             raise RuntimeError("BidiTTSWarmPool is closed")
@@ -526,7 +661,7 @@ async def stream_bidi_tts_turn(
     style: Optional[str] = None,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     guard: Optional[TTSAudioRunawayGuard] = None,
-    turn_timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
+    turn_timeout_s: Optional[float] = None,
 ) -> AsyncIterator[BidiAudioEvent]:
     """Send ``chunks`` (with ``style`` on Chunk 0 only) and yield PCM/usage events.
 
@@ -540,7 +675,12 @@ async def stream_bidi_tts_turn(
     full_text = " ".join(c.strip() for c in non_empty)
     single_chunk = len(non_empty) == 1
     out_rate = max(8000, int(sample_rate or DEFAULT_SAMPLE_RATE))
-    deadline = time.monotonic() + max(1.0, float(turn_timeout_s))
+    eff_timeout = (
+        max(1.0, float(turn_timeout_s))
+        if turn_timeout_s is not None
+        else max(DEFAULT_TURN_TIMEOUT_S, (guard.max_audio_s + 15.0) if guard is not None else DEFAULT_TURN_TIMEOUT_S)
+    )
+    deadline = time.monotonic() + eff_timeout
     got_turn_complete = False
     last_usage: Optional[dict[str, Any]] = None
 

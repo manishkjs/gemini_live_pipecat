@@ -114,7 +114,7 @@ def speech_prompt_for(
     expressive: bool | None = None,
 ) -> str:
     """The TTS footer for the LLM: what the voice can perform, then how this persona sounds."""
-    model = (tts_model or "").replace("-aistudio", "")
+    model = (tts_model or "").removesuffix("-aistudio").removesuffix("-bidi")
     if model in GEMINI_38_TTS_MODELS:
         from persona_prompt_cards.voice_notes import voice_notes_for  # local: avoids a cycle at import
 
