@@ -77,6 +77,7 @@ interface TranscriptEntry {
   finalText: string;
   interimText: string;
   emittedAny: boolean;
+  lastEmittedText: string;
 }
 
 function asNonNegInt(value: unknown): number {
@@ -304,16 +305,21 @@ export async function createDuplexWebRtcSession(
   const emitUsage = (rawUsage: unknown, nowMs = performance.now()) => {
     const parsed = parseDuplexUsagePayload(rawUsage);
     if (!parsed) return;
-    lastAuthoritativeUsage = parsed;
     if (parsed.audioSeconds > 0 || parsed.audioVideoSeconds > 0) {
+      lastAuthoritativeUsage = parsed;
       hasAuthoritativeDuration = true;
       emitUsageSnapshot(parsed, true);
       return;
     }
-    // Terminal or status payload with tokens only (0 seconds reported): keep the local
-    // elapsed duration estimate (if any) rather than wiping billed seconds to 0.
+    // Terminal or status payload with tokens only (0 seconds reported): preserve previously
+    // reported authoritative duration or the local elapsed estimate instead of wiping to 0.
+    const prevAudio = lastAuthoritativeUsage?.audioSeconds ?? 0;
+    const prevAv = lastAuthoritativeUsage?.audioVideoSeconds ?? 0;
     const elapsedSec = connectedAtMs !== null ? Math.max(0, Math.floor((nowMs - connectedAtMs) / 1000)) : 0;
-    if (!hasAuthoritativeDuration && elapsedSec > 0) {
+    lastAuthoritativeUsage = { ...parsed, audioSeconds: prevAudio, audioVideoSeconds: prevAv };
+    if (hasAuthoritativeDuration && (prevAudio > 0 || prevAv > 0)) {
+      emitUsageSnapshot(lastAuthoritativeUsage, true);
+    } else if (elapsedSec > 0) {
       emitUsageSnapshot({ ...parsed, audioSeconds: elapsedSec }, false);
     } else {
       emitUsageSnapshot(parsed, true);
@@ -478,12 +484,26 @@ export async function createDuplexWebRtcSession(
       return;
     }
 
+    const commitUserTranscript = (entry: TranscriptEntry) => {
+      const combined = `${entry.finalText}${entry.interimText}`.trim();
+      if (!combined || combined === entry.lastEmittedText) return;
+      events.onPartialUser("");
+      events.onMessage("user", combined, entry.emittedAny, { responseId: `duplex-u:${entry.id}` });
+      entry.emittedAny = true;
+      entry.lastEmittedText = combined;
+    };
+
     if (etype === "output.transcript.start") {
       const tid = String(ev.transcript_id ?? "");
       if (!tid) return;
       const role: "user" | "assistant" = ev.source === "user" ? "user" : "assistant";
-      transcripts.set(tid, { id: tid, role, finalText: "", interimText: "", emittedAny: false });
+      transcripts.set(tid, { id: tid, role, finalText: "", interimText: "", emittedAny: false, lastEmittedText: "" });
       if (role === "assistant") {
+        // Commit any open user transcript before the assistant bubble opens so full-duplex
+        // replies that arrive before output.transcript.stop never render above the user's line.
+        for (const open of transcripts.values()) {
+          if (open.role === "user") commitUserTranscript(open);
+        }
         modelSpeaking = true;
       }
       syncPhase();
@@ -497,7 +517,7 @@ export async function createDuplexWebRtcSession(
       let entry = transcripts.get(tid);
       if (!entry) {
         const role: "user" | "assistant" = ev.source === "user" ? "user" : "assistant";
-        entry = { id: tid, role, finalText: "", interimText: "", emittedAny: false };
+        entry = { id: tid, role, finalText: "", interimText: "", emittedAny: false, lastEmittedText: "" };
         transcripts.set(tid, entry);
       }
       const isInterim = ev.transcription_type === "interim";
@@ -508,12 +528,19 @@ export async function createDuplexWebRtcSession(
           entry.finalText += text;
           entry.interimText = "";
         }
-        const combined = `${entry.finalText}${entry.interimText}`.trim();
-        if (combined) events.onPartialUser(combined);
+        // Emit immediately with a stable duplex-u:<id> so the user's bubble anchors at its
+        // true chronological position and updates in place even after the assistant starts replying.
+        commitUserTranscript(entry);
       } else if (!isInterim) {
+        if (!entry.emittedAny) {
+          for (const open of transcripts.values()) {
+            if (open.role === "user") commitUserTranscript(open);
+          }
+        }
         entry.finalText += text;
         events.onMessage("assistant", text, entry.emittedAny, { responseId: `duplex-t:${tid}` });
         entry.emittedAny = true;
+        entry.lastEmittedText = entry.finalText;
       }
       return;
     }
@@ -526,8 +553,8 @@ export async function createDuplexWebRtcSession(
       const finalCombined = `${entry.finalText}${entry.interimText}`.trim();
       if (entry.role === "user") {
         events.onPartialUser("");
-        if (finalCombined) {
-          events.onMessage("user", finalCombined, false);
+        if (finalCombined && finalCombined !== entry.lastEmittedText) {
+          events.onMessage("user", finalCombined, entry.emittedAny, { responseId: `duplex-u:${tid}` });
         }
       } else {
         if (!audioStreamActive) {

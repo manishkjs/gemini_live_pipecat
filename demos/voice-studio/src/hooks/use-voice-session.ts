@@ -871,6 +871,18 @@ export function useVoiceSession() {
                 openedAt: now,
               };
             }
+            const userResponseId = metrics?.responseId;
+            if (userResponseId) {
+              setMessages((items) => {
+                const idx = items.findIndex((m) => m.role === "user" && m.metrics?.responseId === userResponseId);
+                if (idx === -1) return [...items, entry];
+                const prev = items[idx];
+                const copy = [...items];
+                copy[idx] = { ...prev, text: entry.text, metrics: { ...prev.metrics, ...entry.metrics } };
+                return copy;
+              });
+              return;
+            }
             setMessages((items) => [...items, entry]);
             return;
           } else {
