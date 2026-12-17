@@ -372,7 +372,10 @@ class SQLiteSharedStore:
             if row["expires_wall"] <= now:
                 conn.execute("DELETE FROM live_interactions WHERE interaction_id = ?", (interaction_id,))
                 return None
-            return json.loads(row["payload_json"])
+            payload = json.loads(row["payload_json"])
+            if isinstance(payload, dict):
+                payload["expires_wall"] = float(row["expires_wall"])
+            return payload
 
     def delete_live_interaction(self, interaction_id: str) -> None:
         with self._lock, contextlib.closing(self._connect()) as conn:
@@ -1045,16 +1048,25 @@ class FirestoreSharedStore:
         now_wall: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         now = time.time() if now_wall is None else now_wall
-        doc = self._get_doc(self._interaction_doc(interaction_id))
+        doc_path = self._interaction_doc(interaction_id)
+        doc = self._get_doc(doc_path)
         if doc is None:
             return None
         data = self._decode_fields(doc)
-        if (data.get("expires_wall") or 0) <= now:
+        expires_wall = float(data.get("expires_wall") or 0)
+        if expires_wall <= now:
+            try:
+                self._commit([{"delete": doc_path}])
+            except Exception:
+                pass
             return None
         raw = data.get("payload_json")
         if not isinstance(raw, str):
             return None
-        return json.loads(raw)
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            payload["expires_wall"] = expires_wall
+        return payload
 
     def delete_live_interaction(self, interaction_id: str) -> None:
         self._commit([{"delete": self._interaction_doc(interaction_id)}])

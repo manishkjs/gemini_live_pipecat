@@ -54,7 +54,8 @@ interface TranscriptEntry {
 
 function asNonNegInt(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return 0;
-  return Math.floor(value);
+  const floored = Math.floor(value);
+  return Number.isSafeInteger(floored) ? floored : 0;
 }
 
 function asNonNegSeconds(value: unknown): number {
@@ -180,6 +181,7 @@ export async function createDuplexWebRtcSession(
   let micEnabled = true;
   let soundEnabled = true;
   let disconnected = false;
+  let teardownPromise: Promise<void> | null = null;
   let usageRevision = 0;
   let lastUsageSignature = "";
   let modelSpeaking = false;
@@ -495,49 +497,52 @@ export async function createDuplexWebRtcSession(
     }
   };
 
-  const teardown = async (sendComplete: boolean) => {
-    if (disconnected) return;
+  const teardown = (sendComplete: boolean): Promise<void> => {
+    if (teardownPromise) return teardownPromise;
     disconnected = true;
-    const savedId = interactionId;
-    if (sendComplete && sendDcJson({ event_type: "interaction.complete" })) {
-      await new Promise((r) => setTimeout(r, COMPLETE_FLUSH_DELAY_MS));
-    }
-    connectAbort?.abort();
-    connectAbort = null;
-    if (cancelDcOpen) {
-      const rejectPending = cancelDcOpen;
-      cancelDcOpen = null;
-      rejectPending(new Error("WebRTC session disconnected before opening."));
-    }
-    stopLevelMeter();
-    try {
-      dataChannel?.close();
-    } catch {
-      // Ignore close errors during teardown.
-    }
-    dataChannel = null;
-    try {
-      pc?.close();
-    } catch {
-      // Ignore close errors during teardown.
-    }
-    pc = null;
-    stopStreamTracks(localStream);
-    localStream = null;
-    if (audioEl) {
-      try {
-        audioEl.pause();
-        audioEl.srcObject = null;
-      } catch {
-        // Ignore audio element teardown errors.
+    teardownPromise = (async () => {
+      const savedId = interactionId;
+      if (sendComplete && sendDcJson({ event_type: "interaction.complete" })) {
+        await new Promise((r) => setTimeout(r, COMPLETE_FLUSH_DELAY_MS));
       }
-      audioEl = null;
-    }
-    transcripts.clear();
-    events.onTrack(null);
-    events.onLevel(0);
-    fireRevoke(savedId);
-    events.onDisconnected();
+      connectAbort?.abort();
+      connectAbort = null;
+      if (cancelDcOpen) {
+        const rejectPending = cancelDcOpen;
+        cancelDcOpen = null;
+        rejectPending(new Error("WebRTC session disconnected before opening."));
+      }
+      stopLevelMeter();
+      try {
+        dataChannel?.close();
+      } catch {
+        // Ignore close errors during teardown.
+      }
+      dataChannel = null;
+      try {
+        pc?.close();
+      } catch {
+        // Ignore close errors during teardown.
+      }
+      pc = null;
+      stopStreamTracks(localStream);
+      localStream = null;
+      if (audioEl) {
+        try {
+          audioEl.pause();
+          audioEl.srcObject = null;
+        } catch {
+          // Ignore audio element teardown errors.
+        }
+        audioEl = null;
+      }
+      transcripts.clear();
+      events.onTrack(null);
+      events.onLevel(0);
+      fireRevoke(savedId);
+      events.onDisconnected();
+    })();
+    return teardownPromise;
   };
 
   return {

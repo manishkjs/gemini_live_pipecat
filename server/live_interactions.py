@@ -27,7 +27,7 @@ DUPLEX_MODEL = "gemini-live-duplex-1"
 VALID_DUPLEX_THINKING_LEVELS = ("low", "medium", "high")
 DEFAULT_DUPLEX_THINKING_LEVEL = "medium"
 DEFAULT_TOKEN_TTL_SECS = 1800
-SESSION_TTL_SECS = 3600
+SESSION_TTL_SECS = DEFAULT_TOKEN_TTL_SECS
 MAX_ACTIVE_SESSIONS = 200
 MAX_SESSIONS_PER_OWNER = 10
 MAX_SYSTEM_INSTRUCTION_CHARS = 120_000
@@ -159,8 +159,17 @@ class LiveInteractionRecord:
     voice: str
     auth_token_suffix: str
     handlers: dict[str, ToolHandler] = field(default_factory=dict)
+    stateful_tools: bool = False
+    hydrated_cross_instance: bool = False
     created_at: float = field(default_factory=time.monotonic)
     expires_at: float = field(default_factory=lambda: time.monotonic() + SESSION_TTL_SECS)
+
+
+def is_stateful_persona_arch(arch: Any) -> bool:
+    """Return True if ``arch`` keeps per-session state in memory across tool calls."""
+    from persona_registry import MonolithicArchitecture
+
+    return not isinstance(arch, MonolithicArchitecture)
 
 
 def build_interaction_handlers(persona_id: str, *, arch: Any = None) -> dict[str, ToolHandler]:
@@ -209,17 +218,18 @@ class LiveInteractionStore:
         self._shared_store_initialized = shared_store is not None
 
     def _get_shared_store(self) -> Any:
-        if not self._shared_store_initialized:
-            self._shared_store_initialized = True
-            if self._use_default_shared_store:
-                try:
-                    from shared_session_store import build_default_shared_store
+        with self._lock:
+            if not self._shared_store_initialized:
+                self._shared_store_initialized = True
+                if self._use_default_shared_store:
+                    try:
+                        from shared_session_store import build_default_shared_store
 
-                    self._shared_store = build_default_shared_store()
-                except Exception as exc:
-                    logger.warning("[LiveInteractions] Shared store unavailable; using local RAM: {}", exc)
-                    self._shared_store = None
-        return self._shared_store
+                        self._shared_store = build_default_shared_store()
+                    except Exception as exc:
+                        logger.warning("[LiveInteractions] Shared store unavailable; using local RAM: {}", exc)
+                        self._shared_store = None
+            return self._shared_store
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [k for k, rec in self._records.items() if rec.expires_at <= now]
@@ -229,13 +239,55 @@ class LiveInteractionStore:
     def put(self, record: LiveInteractionRecord) -> list[LiveInteractionRecord]:
         """Store ``record`` and return any same-owner records evicted for the per-owner cap.
 
-        Raises ``LiveInteractionError(429, ...)`` if the global cap is full of other
-        callers' active sessions so one user can never evict another user's live call.
+        Persists the new record to ``shared_store`` *before* mutating local RAM or
+        deleting evicted records so a transient shared-store failure leaves existing
+        live calls untouched. Raises ``LiveInteractionError(429, ...)`` if the global
+        cap is full of other callers' active sessions.
         """
+        shared = self._get_shared_store()
         now = time.monotonic()
-        evicted: list[LiveInteractionRecord] = []
         with self._lock:
             self._purge_expired_locked(now)
+            same_owner_keys = [
+                k
+                for k, rec in self._records.items()
+                if rec.owner == record.owner and k != record.interaction_id
+            ]
+            if (
+                record.interaction_id not in self._records
+                and len(same_owner_keys) < self._max_per_owner
+                and len(self._records) >= self._max_sessions
+                and not same_owner_keys
+            ):
+                raise LiveInteractionError(
+                    429,
+                    "Server Duplex WebRTC capacity reached. Please retry in a moment.",
+                )
+
+        if shared is not None:
+            ttl = max(1.0, record.expires_at - now)
+            try:
+                shared.put_live_interaction(
+                    record.interaction_id,
+                    {
+                        "owner": record.owner,
+                        "model": record.model,
+                        "persona_id": record.persona_id,
+                        "voice": record.voice,
+                        "auth_token_suffix": record.auth_token_suffix,
+                        "stateful_tools": bool(record.stateful_tools),
+                    },
+                    ttl_seconds=ttl,
+                )
+            except Exception as exc:
+                logger.warning("[LiveInteractions] Shared store persist failed: {}", type(exc).__name__)
+                raise LiveInteractionError(503, "Session store unavailable; please retry.") from exc
+
+        evicted: list[LiveInteractionRecord] = []
+        capacity_exceeded = False
+        now_commit = time.monotonic()
+        with self._lock:
+            self._purge_expired_locked(now_commit)
             same_owner_keys = [
                 k
                 for k, rec in self._records.items()
@@ -254,40 +306,32 @@ class LiveInteractionStore:
                     if old_rec is not None:
                         evicted.append(old_rec)
                 else:
-                    raise LiveInteractionError(
-                        429,
-                        "Server Duplex WebRTC capacity reached. Please retry in a moment.",
-                    )
-            self._records[record.interaction_id] = record
+                    capacity_exceeded = True
+            if not capacity_exceeded:
+                self._records[record.interaction_id] = record
 
-        shared = self._get_shared_store()
+        if capacity_exceeded:
+            if shared is not None:
+                try:
+                    shared.delete_live_interaction(record.interaction_id)
+                except Exception:
+                    pass
+            raise LiveInteractionError(
+                429,
+                "Server Duplex WebRTC capacity reached. Please retry in a moment.",
+            )
+
         if shared is not None:
             for old_rec in evicted:
                 try:
                     shared.delete_live_interaction(old_rec.interaction_id)
                 except Exception as exc:
                     logger.debug("[LiveInteractions] Shared delete on evict note: {}", type(exc).__name__)
-            ttl = max(1.0, record.expires_at - now)
-            try:
-                shared.put_live_interaction(
-                    record.interaction_id,
-                    {
-                        "owner": record.owner,
-                        "model": record.model,
-                        "persona_id": record.persona_id,
-                        "voice": record.voice,
-                        "auth_token_suffix": record.auth_token_suffix,
-                    },
-                    ttl_seconds=ttl,
-                )
-            except Exception as exc:
-                with self._lock:
-                    self._records.pop(record.interaction_id, None)
-                logger.warning("[LiveInteractions] Shared store persist failed: {}", type(exc).__name__)
-                raise LiveInteractionError(503, "Session store unavailable; please retry.") from exc
         return evicted
 
-    def _hydrate_from_shared(self, interaction_id: str) -> Optional[LiveInteractionRecord]:
+    def _read_shared(
+        self, interaction_id: str, *, raise_on_error: bool = False
+    ) -> Optional[dict[str, Any]]:
         shared = self._get_shared_store()
         if shared is None:
             return None
@@ -295,10 +339,23 @@ class LiveInteractionStore:
             data = shared.get_live_interaction(interaction_id)
         except Exception as exc:
             logger.warning("[LiveInteractions] Shared store read failed: {}", type(exc).__name__)
+            if raise_on_error:
+                raise LiveInteractionError(
+                    503, "Session store temporarily unavailable; please retry."
+                ) from exc
             return None
         if not isinstance(data, dict) or not data.get("owner"):
             return None
-        now = time.monotonic()
+        return data
+
+    def _record_from_shared_data(self, interaction_id: str, data: dict[str, Any]) -> LiveInteractionRecord:
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        expires_wall = data.get("expires_wall")
+        if isinstance(expires_wall, (int, float)) and not isinstance(expires_wall, bool):
+            remaining = max(0.0, float(expires_wall) - now_wall)
+        else:
+            remaining = float(SESSION_TTL_SECS)
         persona_id = str(data.get("persona_id") or "custom")
         return LiveInteractionRecord(
             interaction_id=interaction_id,
@@ -308,31 +365,51 @@ class LiveInteractionStore:
             voice=str(data.get("voice") or "Fola"),
             auth_token_suffix=str(data.get("auth_token_suffix") or ""),
             handlers=build_interaction_handlers(persona_id),
-            created_at=now,
-            expires_at=now + SESSION_TTL_SECS,
+            stateful_tools=bool(data.get("stateful_tools", False)),
+            hydrated_cross_instance=True,
+            created_at=now_mono,
+            expires_at=now_mono + remaining,
         )
 
     def get_owned(self, interaction_id: str, owner: str) -> LiveInteractionRecord:
         now = time.monotonic()
-        with self._lock:
-            rec = self._records.get(interaction_id)
-            if rec is not None and rec.expires_at <= now:
-                self._records.pop(interaction_id, None)
-                rec = None
-        if rec is None:
-            rec = self._hydrate_from_shared(interaction_id)
-            if rec is None:
+        shared = self._get_shared_store()
+        if shared is not None:
+            shared_data = self._read_shared(interaction_id, raise_on_error=True)
+            if shared_data is None:
+                with self._lock:
+                    self._records.pop(interaction_id, None)
+                raise KeyError("Interaction session not found or expired.")
+            if str(shared_data["owner"]) != owner:
+                raise PermissionError("Interaction session belongs to another caller.")
+            with self._lock:
+                local_rec = self._records.get(interaction_id)
+                if local_rec is not None and local_rec.expires_at > now and local_rec.owner == owner:
+                    return local_rec
+            hydrated = self._record_from_shared_data(interaction_id, shared_data)
+            if hydrated.expires_at <= time.monotonic():
                 raise KeyError("Interaction session not found or expired.")
             with self._lock:
-                self._purge_expired_locked(now)
+                self._purge_expired_locked(time.monotonic())
+                existing = self._records.get(interaction_id)
+                if existing is not None and existing.expires_at > time.monotonic() and existing.owner == owner:
+                    return existing
                 if len(self._records) < self._max_sessions:
-                    self._records[interaction_id] = rec
-        if rec.owner != owner:
-            raise PermissionError("Interaction session belongs to another caller.")
-        return rec
+                    self._records[interaction_id] = hydrated
+                return hydrated
+
+        with self._lock:
+            rec = self._records.get(interaction_id)
+            if rec is None or rec.expires_at <= now:
+                self._records.pop(interaction_id, None)
+                raise KeyError("Interaction session not found or expired.")
+            if rec.owner != owner:
+                raise PermissionError("Interaction session belongs to another caller.")
+            return rec
 
     def pop_owned(self, interaction_id: str, owner: str) -> Optional[LiveInteractionRecord]:
         now = time.monotonic()
+        shared = self._get_shared_store()
         with self._lock:
             rec = self._records.get(interaction_id)
             if rec is not None and rec.expires_at <= now:
@@ -342,14 +419,13 @@ class LiveInteractionStore:
                 if rec.owner != owner:
                     raise PermissionError("Interaction session belongs to another caller.")
                 self._records.pop(interaction_id, None)
-        if rec is None:
-            shared_rec = self._hydrate_from_shared(interaction_id)
-            if shared_rec is None:
+        if rec is None and shared is not None:
+            shared_data = self._read_shared(interaction_id)
+            if shared_data is None:
                 return None
-            if shared_rec.owner != owner:
+            if str(shared_data["owner"]) != owner:
                 raise PermissionError("Interaction session belongs to another caller.")
-            rec = shared_rec
-        shared = self._get_shared_store()
+            rec = self._record_from_shared_data(interaction_id, shared_data)
         if shared is not None:
             try:
                 shared.delete_live_interaction(interaction_id)
@@ -441,7 +517,7 @@ def build_interaction_context(
     raw_instruction: Optional[str],
     voice_style: Optional[str],
     include_google_search: bool = False,
-) -> tuple[str, list[dict[str, Any]], dict[str, ToolHandler], str]:
+) -> tuple[str, list[dict[str, Any]], dict[str, ToolHandler], str, bool]:
     """Build system instruction, Live Interactions tool schemas, and executable handlers."""
     from persona_prompt_cards import get_session_preset
     from persona_registry import get_persona_architecture
@@ -496,7 +572,7 @@ def build_interaction_context(
         tools.append({"type": "google_search"})
 
     gender = "male" if clean_persona in ("storyteller", "car-negotiator", "kabir", "abhay") else "female"
-    return composed, tools, handlers, gender
+    return composed, tools, handlers, gender, is_stateful_persona_arch(arch)
 
 
 def _extract_token_suffix(auth_token: str) -> str:
@@ -598,7 +674,7 @@ async def create_duplex_session(
 
     resolved_lang = normalize_duplex_language(language)
     resolved_thinking = normalize_duplex_thinking_level(thinking_level)
-    composed, tools, handlers, default_gender = build_interaction_context(
+    composed, tools, handlers, default_gender, stateful_tools = build_interaction_context(
         persona_id=persona_id,
         tone=tone,
         language=resolved_lang,
@@ -670,6 +746,7 @@ async def create_duplex_session(
                     voice=resolved_voice,
                     auth_token_suffix=_extract_token_suffix(auth_token),
                     handlers=handlers,
+                    stateful_tools=stateful_tools,
                     created_at=now,
                     expires_at=now + SESSION_TTL_SECS,
                 ),
@@ -727,6 +804,12 @@ async def execute_duplex_tool(
 
     target_store = store or _DEFAULT_STORE
     record = await asyncio.to_thread(target_store.get_owned, clean_id, owner)
+    if record.stateful_tools and record.hydrated_cross_instance:
+        raise LiveInteractionError(
+            409,
+            "Stateful Duplex persona tool state is bound to its originating server instance; "
+            "reconnect with session affinity instead of executing against a reset state.",
+        )
     handler = record.handlers.get(clean_name)
     if handler is None:
         raise ValueError(f"Tool {clean_name!r} is not registered for this session.")

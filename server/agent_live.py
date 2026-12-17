@@ -1402,11 +1402,12 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             # 1. Effective context tokens reached or exceeded the configured threshold
             # 2. OR prompt tokens dropped significantly (>150 tokens) while turn count > 1 (signature of FIFO eviction compaction)
             compression_detected = False
+            compaction_floor = max(1000, int(threshold * 0.8))
             if effective_context_tot >= threshold and not getattr(self, '_context_compression_triggered', False):
                 compression_detected = True
             elif (
                 current_prompt > 0
-                and last_prompt >= threshold
+                and last_prompt >= compaction_floor
                 and current_prompt < (last_prompt - 150)
             ):
                 compression_detected = True

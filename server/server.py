@@ -1345,7 +1345,7 @@ async def create_live_interaction_session(request: Request):
 async def run_live_interaction_tool(request: Request):
     """Execute a declared persona tool for an owner-verified Live Interactions WebRTC session."""
     import json
-    from live_interactions import execute_duplex_tool
+    from live_interactions import LiveInteractionError, execute_duplex_tool
 
     _verify_optional_browser_origin(request)
     owner = _rate_limit_key(request)
@@ -1368,6 +1368,8 @@ async def run_live_interaction_tool(request: Request):
         raise HTTPException(status_code=404, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    except LiveInteractionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})

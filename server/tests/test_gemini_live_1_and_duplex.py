@@ -179,6 +179,44 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
         self.assertFalse(host._context_compression_triggered)
         self.assertEqual(len(host.pushed), 1)  # Only usage frame, no compression toast.
 
+    def test_context_compression_still_triggers_on_real_near_threshold_drop(self) -> None:
+        host = _UsageHost()
+        host._context_compression_enabled = True
+        host._context_compression_trigger_tokens = 5000
+        host._context_compression_triggered = False
+
+        def _turn(prompt: int, total: int):
+            return SimpleNamespace(
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=prompt,
+                    response_token_count=200,
+                    total_token_count=total,
+                    cached_content_token_count=None,
+                    thoughts_token_count=0,
+                    tool_use_prompt_token_count=None,
+                    prompt_tokens_details=[SimpleNamespace(modality="TEXT", token_count=prompt)],
+                    response_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=200)],
+                    cache_tokens_details=[],
+                    tool_use_prompt_tokens_details=[],
+                )
+            )
+
+        async def _run() -> None:
+            for prompt in (3000, 3900, 4700):
+                await host._handle_msg_usage_metadata(_turn(prompt, prompt + 200))
+            self.assertFalse(host._context_compression_triggered)
+            # Compaction triggered between 4700 and 5000, dropping next turn to 4050.
+            await host._handle_msg_usage_metadata(_turn(4050, 4250))
+
+        asyncio.run(_run())
+        self.assertTrue(host._context_compression_triggered)
+        self.assertTrue(
+            any(
+                getattr(f, "message", {}).get("data", {}).get("type") == "context_compression"
+                for f in host.pushed
+            )
+        )
+
     def test_store_bounds_and_owner_isolation(self) -> None:
         # Per-owner cap evicts ONLY the same owner's oldest record, returning it for revocation.
         store = live_interactions.LiveInteractionStore(max_sessions=3, max_per_owner=2)
@@ -234,6 +272,127 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
             self.assertIsNotNone(popped)
             self.assertEqual(popped.auth_token_suffix, "hexsuffix9999")
             self.assertIsNone(shared_a.get_live_interaction("shared_int_12345678"))
+            # Instance A must evict its stale RAM entry immediately once Instance B revoked it.
+            with self.assertRaises(KeyError):
+                store_a.get_owned("shared_int_12345678", "alice@example.com")
+
+    def test_shared_store_failure_rollback_ttl_preservation_and_owner_cache_isolation(self) -> None:
+        import tempfile
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "shared2.db")
+            shared_a = SQLiteSharedStore(db_path)
+            shared_b = SQLiteSharedStore(db_path)
+            store_a = live_interactions.LiveInteractionStore(max_sessions=4, max_per_owner=1, shared_store=shared_a)
+            store_b = live_interactions.LiveInteractionStore(max_sessions=4, max_per_owner=1, shared_store=shared_b)
+
+            now = time.monotonic()
+            store_a.put(
+                live_interactions.LiveInteractionRecord(
+                    "alice_live_12345678",
+                    "alice@example.com",
+                    "gemini-live-duplex-1",
+                    "custom",
+                    "Fola",
+                    "live_suf",
+                    created_at=now,
+                    expires_at=now + 2.0,
+                )
+            )
+            # A failing shared-store write on the next put MUST leave alice_live_12345678 intact in RAM and DB.
+            with patch.object(shared_a, "put_live_interaction", side_effect=RuntimeError("db down")):
+                with self.assertRaises(live_interactions.LiveInteractionError) as ctx:
+                    store_a.put(
+                        live_interactions.LiveInteractionRecord(
+                            "alice_next_12345678",
+                            "alice@example.com",
+                            "gemini-live-duplex-1",
+                            "custom",
+                            "Fola",
+                            "next_suf",
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 503)
+            self.assertEqual(store_a.get_owned("alice_live_12345678", "alice@example.com").auth_token_suffix, "live_suf")
+            self.assertIsNotNone(shared_a.get_live_interaction("alice_live_12345678"))
+
+            # Transient shared-store read error returns 503 without destroying local RAM state.
+            with patch.object(shared_a, "get_live_interaction", side_effect=RuntimeError("transient")):
+                with self.assertRaises(live_interactions.LiveInteractionError) as ctx_rd:
+                    store_a.get_owned("alice_live_12345678", "alice@example.com")
+                self.assertEqual(ctx_rd.exception.status_code, 503)
+            self.assertEqual(store_a.get_owned("alice_live_12345678", "alice@example.com").auth_token_suffix, "live_suf")
+
+            # Unauthorized probe on Instance B MUST NOT cache the victim record in Instance B RAM.
+            with self.assertRaises(PermissionError):
+                store_b.get_owned("alice_live_12345678", "mallory@example.com")
+            self.assertNotIn("alice_live_12345678", store_b._records)
+
+            # Hydrating on Instance B preserves remaining short TTL (<= 2.5s, NOT reset to 1800s).
+            hydrated = store_b.get_owned("alice_live_12345678", "alice@example.com")
+            self.assertTrue(hydrated.hydrated_cross_instance)
+            self.assertLessEqual(hydrated.expires_at - time.monotonic(), 2.5)
+
+            # Concurrent cold-start _get_shared_store() calls all see the initialized store, never None.
+            created_stores: list[object] = []
+            sentinel = object()
+
+            def _slow_factory():
+                time.sleep(0.02)
+                return sentinel
+
+            lazy_store = live_interactions.LiveInteractionStore(use_default_shared_store=True)
+            with patch("shared_session_store.build_default_shared_store", side_effect=_slow_factory):
+                threads = [
+                    threading.Thread(target=lambda: created_stores.append(lazy_store._get_shared_store()))
+                    for _ in range(6)
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual(len(created_stores), 6)
+            self.assertTrue(all(s is sentinel for s in created_stores))
+
+    def test_cross_instance_stateful_persona_tool_rejected_with_409(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "stateful.db")
+            shared_a = SQLiteSharedStore(db_path)
+            shared_b = SQLiteSharedStore(db_path)
+            store_a = live_interactions.LiveInteractionStore(shared_store=shared_a)
+            store_b = live_interactions.LiveInteractionStore(shared_store=shared_b)
+            handlers = live_interactions.build_interaction_handlers("travel-concierge")
+            store_a.put(
+                live_interactions.LiveInteractionRecord(
+                    "travel_int_12345678",
+                    "alice@example.com",
+                    "gemini-live-duplex-1",
+                    "travel-concierge",
+                    "Fola",
+                    "trv_suf",
+                    handlers=handlers,
+                    stateful_tools=True,
+                )
+            )
+            # Same-instance execution has hydrated_cross_instance=False (allowed).
+            self.assertFalse(store_a.get_owned("travel_int_12345678", "alice@example.com").hydrated_cross_instance)
+            # Cross-instance execution raises HTTP 409 instead of running against blank reset state.
+            with self.assertRaises(live_interactions.LiveInteractionError) as ctx:
+                asyncio.run(
+                    live_interactions.execute_duplex_tool(
+                        interaction_id="travel_int_12345678",
+                        owner="alice@example.com",
+                        name="get_current_time",
+                        call_id="c_trv",
+                        arguments={},
+                        store=store_b,
+                    )
+                )
+            self.assertEqual(ctx.exception.status_code, 409)
 
     def test_create_execute_and_revoke_lifecycle(self) -> None:
         seen_requests: list[tuple[str, str, dict | None]] = []
@@ -257,7 +416,7 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
         async def _run() -> None:
             transport = httpx.MockTransport(handler)
             async with httpx.AsyncClient(transport=transport) as client:
-                with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyFAKEKEYFORUNITTEST12345"}):
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake-gemini-key-0001"}):
                     created = await live_interactions.create_duplex_session(
                         owner="alice@example.com",
                         persona_id="custom",
@@ -270,7 +429,7 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
                 self.assertEqual(created["interaction_id"], "v1_test_interaction_12345678")
                 self.assertEqual(created["thinking_level"], "medium")
                 self.assertEqual(created["auth_token"], "auth_tokens/deadbeef12345678")
-                self.assertNotIn("AIzaSyFAKEKEYFORUNITTEST12345", json.dumps(created))
+                self.assertNotIn("test-fake-gemini-key-0001", json.dumps(created))
 
                 create_body = seen_requests[0][2]
                 self.assertIsNotNone(create_body)
@@ -336,7 +495,7 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
                     )
 
                 # Owner revokes and strips auth_tokens/ prefix in DELETE path.
-                with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyFAKEKEYFORUNITTEST12345"}):
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake-gemini-key-0001"}):
                     rev = await live_interactions.revoke_duplex_token(
                         interaction_id=created["interaction_id"],
                         owner="alice@example.com",
@@ -426,6 +585,18 @@ class LiveInteractionsRouteTests(unittest.TestCase):
                 json={"interaction_id": "nonexistent_12345678", "name": "get_current_time", "call_id": "c1", "arguments": {}},
             )
             self.assertEqual(r_rl.status_code, 429)
+
+        with patch.object(
+            live_interactions,
+            "execute_duplex_tool",
+            side_effect=live_interactions.LiveInteractionError(409, "stateful cross-instance"),
+        ):
+            r_409 = self.client.post(
+                "/api/live-interactions/tool",
+                json={"interaction_id": "travel_int_12345678", "name": "get_current_time", "call_id": "c1", "arguments": {}},
+            )
+            self.assertEqual(r_409.status_code, 409)
+            self.assertIn("stateful", r_409.json()["detail"])
 
 
 if __name__ == "__main__":

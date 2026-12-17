@@ -252,8 +252,8 @@ export function computeLiveCostBreakdown(card: LiveRateCard, split: TokenSplit):
     cVideo = Math.min(split.videoIn, rawCVideo);
     cacheSplitEstimated = Boolean(split.cacheSplitEstimated);
     // If a caller constructed a TokenSplit manually with scalar cachedIn and no per-modality fields,
-    // waterfall the unattributed remainder while marking the split estimated on mixed-modality input.
-    let rem = Math.max(0, split.cachedIn - (cText + cAudio + cVideo));
+    // waterfall only the non-unattributed remainder so residual-only turns never steal later turns' textIn.
+    let rem = Math.max(0, split.cachedIn - (cText + cAudio + cVideo) - (split.cachedUnattributedIn ?? 0));
     if (rem > 0) {
       const remText = Math.max(0, split.textIn - cText);
       const remAudio = Math.max(0, split.audioIn - cAudio);
@@ -487,6 +487,8 @@ export interface TokenSplit {
   cachedTextIn?: number;
   cachedAudioIn?: number;
   cachedVideoIn?: number;
+  /** Cached tokens on turns whose prompt had unattributed residual input (never reallocated onto other turns). */
+  cachedUnattributedIn?: number;
   /** True when at least one turn lacked complete `cache_details` on mixed-modality input. */
   cacheSplitEstimated?: boolean;
   /** Cumulative billed session seconds for duration-billed models (`gemini-live-duplex-1`). */
@@ -580,8 +582,10 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
     remCached -= addAudio;
     const addVideo = Math.min(remVideo, remCached);
     cachedVideoIn += addVideo;
+    remCached -= addVideo;
     turnCacheEstimated = mixed;
   }
+  const cachedUnattributedIn = remCached;
   const duplexAudioSeconds = num(usage.duplex_audio_seconds);
   const duplexAudioVideoSeconds = num(usage.duplex_audio_video_seconds);
 
@@ -601,11 +605,13 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   const nextCText = (acc.cachedTextIn ?? 0) + cachedTextIn;
   const nextCAudio = (acc.cachedAudioIn ?? 0) + cachedAudioIn;
   const nextCVideo = (acc.cachedVideoIn ?? 0) + cachedVideoIn;
+  const nextCUnattr = (acc.cachedUnattributedIn ?? 0) + cachedUnattributedIn;
   const nextDurAudio = (acc.duplexAudioSeconds ?? 0) + duplexAudioSeconds;
   const nextDurAv = (acc.duplexAudioVideoSeconds ?? 0) + duplexAudioVideoSeconds;
   if (nextCText > 0 || acc.cachedTextIn !== undefined) next.cachedTextIn = nextCText;
   if (nextCAudio > 0 || acc.cachedAudioIn !== undefined) next.cachedAudioIn = nextCAudio;
   if (nextCVideo > 0 || acc.cachedVideoIn !== undefined) next.cachedVideoIn = nextCVideo;
+  if (nextCUnattr > 0 || acc.cachedUnattributedIn !== undefined) next.cachedUnattributedIn = nextCUnattr;
   if (turnCacheEstimated || acc.cacheSplitEstimated) next.cacheSplitEstimated = true;
   if (nextDurAudio > 0 || acc.duplexAudioSeconds !== undefined) next.duplexAudioSeconds = nextDurAudio;
   if (nextDurAv > 0 || acc.duplexAudioVideoSeconds !== undefined) next.duplexAudioVideoSeconds = nextDurAv;

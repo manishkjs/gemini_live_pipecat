@@ -106,6 +106,39 @@ test('gemini-live-1 and gemini-live-duplex-1 rate cards and 95% implicit cache p
     const l = calculateTurnCost(legacy, turns[1]);
     assert.ok(l && l.cachedInUSD === 0);
   }
+
+  // Residual-input + cached Turn 1 followed by normal Turn 2 must keep header and drawer 100% aligned.
+  const mixedTurns = [
+    {
+      prompt_token_count: 1000,
+      response_token_count: 100,
+      cached_content_token_count: 800,
+      prompt_details: {},
+      response_details: { audio: 100 },
+      cache_details: {},
+    },
+    {
+      prompt_token_count: 2000,
+      response_token_count: 50,
+      cached_content_token_count: 0,
+      prompt_details: { text: 2000 },
+      response_details: { audio: 50 },
+      cache_details: {},
+    },
+  ];
+  let mixedHeader = 0;
+  let mixedSplit = EMPTY_TOKEN_SPLIT;
+  for (const u of mixedTurns) {
+    const tc = calculateTurnCost('gemini-live-1', u);
+    assert.ok(tc);
+    mixedHeader += tc.totalUSD;
+    mixedSplit = accumulateSplit(mixedSplit, u);
+  }
+  const mixedDrawer = computeLiveCostBreakdown(c1, mixedSplit);
+  assert.equal(mixedSplit.cachedUnattributedIn, 800);
+  assert.ok(
+    Math.abs(mixedHeader - (mixedDrawer.knownUSD + mixedDrawer.residualUSD + mixedDrawer.residualOutUSD)) < 1e-12,
+  );
 });
 
 test('gemini-live-duplex-1 duration + thinking billing and UsageLedger revision replacement', () => {
@@ -186,6 +219,18 @@ test('parseDuplexUsagePayload handles valid, empty, and malformed inputs', () =>
     outputTokens: 0,
     thoughtTokens: 0,
   });
+  // Huge unsafe duration string clamps to 0 instead of tainting UsageLedger.ingest.
+  assert.deepEqual(
+    parseDuplexUsagePayload({ total_audio_seconds: '99999999999999999999s', total_input_tokens: 42 }),
+    {
+      audioSeconds: 0,
+      audioVideoSeconds: 0,
+      inputTokens: 42,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+    },
+  );
 });
 
 test('voice-session and call-console helpers handle Live 1 and Duplex 1 accurately', () => {
@@ -474,6 +519,28 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     await s5.disconnect();
     assert.equal(audioCtxCreated, 2);
     assert.equal(audioCtxClosed, 2);
+
+    // 6. Concurrent disconnect() during 120ms close flush waits for full teardown before resolving.
+    let disconnectedCount = 0;
+    const track6 = { kind: 'audio', enabled: true, stopped: false, stop() { this.stopped = true; } };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaDevices: { getUserMedia: async () => new FakeMediaStream([track6]) } },
+    });
+    const ev6 = { ...mkEvents(), onDisconnected: () => { disconnectedCount += 1; } };
+    const s6 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, ev6);
+    const p6 = s6.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    lastDc.readyState = 'open';
+    lastDc.onopen();
+    await p6;
+    const d1 = s6.disconnect();
+    const d2 = s6.disconnect();
+    await d2;
+    assert.equal(track6.stopped, true);
+    assert.equal(disconnectedCount, 1);
+    await d1;
+    assert.equal(disconnectedCount, 1);
 
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(unhandled, []);
