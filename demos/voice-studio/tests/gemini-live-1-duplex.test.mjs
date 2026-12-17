@@ -636,11 +636,26 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     assert.equal(finalEv.duplex_duration_estimated, false);
     assert.equal(revokeBodies[0].session_token, 'sess_tok_proxy_ok');
 
-    // 7. Tokens-only terminal usage (0 seconds) preserves elapsed duration as estimated instead of wiping to 0.
+    // 7. Overlapping full-duplex transcript: user delta arrives before assistant delta, user stop arrives AFTER assistant delta.
+    // User bubble must stay ABOVE assistant bubble and update in place with stable duplex-u:<id>.
+    // Also verify mid-call authoritative seconds are preserved when terminal usage is tokens-only.
     const u7 = [];
+    const ordered7 = [];
     const s7 = await createDuplexWebRtcSession(
       { ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' },
-      { ...mkEvents(), onMetricUpdate: (t, v) => { if (t === 'usage') u7.push(v); } },
+      {
+        ...mkEvents(),
+        onMessage: (role, text, _append, metrics) => {
+          const rid = metrics?.responseId;
+          const idx = rid ? ordered7.findIndex((m) => m.role === role && m.rid === rid) : -1;
+          if (idx >= 0) {
+            ordered7[idx].text = role === 'user' ? text : ordered7[idx].text + text;
+          } else {
+            ordered7.push({ role, text, rid });
+          }
+        },
+        onMetricUpdate: (t, v) => { if (t === 'usage') u7.push(v); },
+      },
     );
     const p7 = s7.connect();
     await new Promise((r) => setTimeout(r, 15));
@@ -654,10 +669,25 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     };
     lastDc.onopen();
     await p7;
-    await new Promise((r) => setTimeout(r, 1100));
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.start', transcript_id: 'u7', source: 'user' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.delta', transcript_id: 'u7', text: 'Tell a horror', transcription_type: 'final' }) });
+    // Assistant starts replying BEFORE user output.transcript.stop arrives!
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.start', transcript_id: 'm7', source: 'model' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.delta', transcript_id: 'm7', text: 'Sure, listen!', transcription_type: 'final' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.delta', transcript_id: 'u7', text: ' story', transcription_type: 'final' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.stop', transcript_id: 'u7' }) });
+    assert.deepEqual(
+      ordered7.map(({ role, text }) => ({ role, text })),
+      [
+        { role: 'user', text: 'Tell a horror story' },
+        { role: 'assistant', text: 'Sure, listen!' },
+      ],
+    );
+    // Mid-call authoritative seconds followed by tokens-only terminal payload preserves 60s exact.
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'interaction.status_update', status: 'in_progress', usage: { total_audio_seconds: 60 } }) });
     await s7.disconnect();
     const last7 = u7[u7.length - 1];
-    assert.ok(last7 && last7.duplex_audio_seconds >= 1 && last7.prompt_token_count === 500 && last7.duplex_duration_estimated === true);
+    assert.ok(last7 && last7.duplex_audio_seconds === 60 && last7.prompt_token_count === 500 && last7.duplex_duration_estimated === false);
 
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(unhandled, []);
