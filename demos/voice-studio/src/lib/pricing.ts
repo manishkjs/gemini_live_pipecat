@@ -126,7 +126,12 @@ export const LIVE_RATE_CARDS: Record<LivePricingTier, LiveRateCard> = {
  */
 export function getLiveRateCard(model: string): LiveRateCard | null {
   if (!model) return null;
-  const clean = model.toLowerCase().replace(/-aistudio$/, "");
+  const clean = model
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, "")
+    .replace(/^google\//, "")
+    .replace(/-aistudio$/, "");
 
   // No verified 3.5 Live rate card is configured here.
   if (clean.includes("3.5")) {
@@ -242,20 +247,27 @@ export function computeLiveCostBreakdown(card: LiveRateCard, split: TokenSplit):
     const rawCText = split.cachedTextIn ?? 0;
     const rawCAudio = split.cachedAudioIn ?? 0;
     const rawCVideo = split.cachedVideoIn ?? 0;
-    const detailedSum = rawCText + rawCAudio + rawCVideo;
-    if (detailedSum > 0) {
-      cText = Math.min(split.textIn, rawCText);
-      cAudio = Math.min(split.audioIn, rawCAudio);
-      cVideo = Math.min(split.videoIn, rawCVideo);
-    } else {
-      let rem = split.cachedIn;
-      const mixed = (split.textIn > 0 ? 1 : 0) + (split.audioIn > 0 ? 1 : 0) + (split.videoIn > 0 ? 1 : 0) > 1;
-      cText = Math.min(split.textIn, rem);
-      rem -= cText;
-      cAudio = Math.min(split.audioIn, rem);
-      rem -= cAudio;
-      cVideo = Math.min(split.videoIn, rem);
-      cacheSplitEstimated = mixed;
+    cText = Math.min(split.textIn, rawCText);
+    cAudio = Math.min(split.audioIn, rawCAudio);
+    cVideo = Math.min(split.videoIn, rawCVideo);
+    cacheSplitEstimated = Boolean(split.cacheSplitEstimated);
+    // If a caller constructed a TokenSplit manually with scalar cachedIn and no per-modality fields,
+    // waterfall the unattributed remainder while marking the split estimated on mixed-modality input.
+    let rem = Math.max(0, split.cachedIn - (cText + cAudio + cVideo));
+    if (rem > 0) {
+      const remText = Math.max(0, split.textIn - cText);
+      const remAudio = Math.max(0, split.audioIn - cAudio);
+      const remVideo = Math.max(0, split.videoIn - cVideo);
+      const mixed = (remText > 0 ? 1 : 0) + (remAudio > 0 ? 1 : 0) + (remVideo > 0 ? 1 : 0) > 1;
+      const addText = Math.min(remText, rem);
+      cText += addText;
+      rem -= addText;
+      const addAudio = Math.min(remAudio, rem);
+      cAudio += addAudio;
+      rem -= addAudio;
+      const addVideo = Math.min(remVideo, rem);
+      cVideo += addVideo;
+      if (mixed) cacheSplitEstimated = true;
     }
   }
 
@@ -471,10 +483,12 @@ export interface TokenSplit {
   audioIn: number;
   /** Cached prompt tokens (`cached_content_token_count`), subset of `totalIn`. */
   cachedIn: number;
-  /** Per-modality cached prompt tokens when reported via `cache_tokens_details`. */
+  /** Per-modality cached prompt tokens (includes per-turn fallback allocation for exact header/drawer parity). */
   cachedTextIn?: number;
   cachedAudioIn?: number;
   cachedVideoIn?: number;
+  /** True when at least one turn lacked complete `cache_details` on mixed-modality input. */
+  cacheSplitEstimated?: boolean;
   /** Cumulative billed session seconds for duration-billed models (`gemini-live-duplex-1`). */
   duplexAudioSeconds?: number;
   duplexAudioVideoSeconds?: number;
@@ -541,14 +555,33 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
 
   const promptTotal = num(usage.prompt_token_count);
   const responseTotal = num(usage.response_token_count);
-  const cachedTextIn = Math.min(textIn, modality(cd, "text"));
-  const cachedAudioIn = Math.min(audioIn, modality(cd, "audio"));
-  const cachedVideoIn = Math.min(videoIn, modality(cd, "video") + modality(cd, "image"));
+  let cachedTextIn = Math.min(textIn, modality(cd, "text"));
+  let cachedAudioIn = Math.min(audioIn, modality(cd, "audio"));
+  let cachedVideoIn = Math.min(videoIn, modality(cd, "video") + modality(cd, "image"));
   const cachedFromDetails = cachedTextIn + cachedAudioIn + cachedVideoIn;
-  const cachedIn = Math.min(
-    promptTotal || Number.MAX_SAFE_INTEGER,
-    Math.max(num(usage.cached_content_token_count), cachedFromDetails),
-  );
+  const promptCap = usage.prompt_token_count != null ? promptTotal : textIn + audioIn + videoIn;
+  const cachedIn = promptCap > 0
+    ? Math.min(promptCap, Math.max(num(usage.cached_content_token_count), cachedFromDetails))
+    : 0;
+  // Allocate any scalar cachedIn remainder on this turn so summing per-turn costs always equals
+  // computeLiveCostBreakdown(accumulatedSplit) even when some turns omit cache_tokens_details.
+  let turnCacheEstimated = false;
+  let remCached = Math.max(0, cachedIn - cachedFromDetails);
+  if (remCached > 0) {
+    const remText = Math.max(0, textIn - cachedTextIn);
+    const remAudio = Math.max(0, audioIn - cachedAudioIn);
+    const remVideo = Math.max(0, videoIn - cachedVideoIn);
+    const mixed = (remText > 0 ? 1 : 0) + (remAudio > 0 ? 1 : 0) + (remVideo > 0 ? 1 : 0) > 1;
+    const addText = Math.min(remText, remCached);
+    cachedTextIn += addText;
+    remCached -= addText;
+    const addAudio = Math.min(remAudio, remCached);
+    cachedAudioIn += addAudio;
+    remCached -= addAudio;
+    const addVideo = Math.min(remVideo, remCached);
+    cachedVideoIn += addVideo;
+    turnCacheEstimated = mixed;
+  }
   const duplexAudioSeconds = num(usage.duplex_audio_seconds);
   const duplexAudioVideoSeconds = num(usage.duplex_audio_video_seconds);
 
@@ -573,6 +606,7 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   if (nextCText > 0 || acc.cachedTextIn !== undefined) next.cachedTextIn = nextCText;
   if (nextCAudio > 0 || acc.cachedAudioIn !== undefined) next.cachedAudioIn = nextCAudio;
   if (nextCVideo > 0 || acc.cachedVideoIn !== undefined) next.cachedVideoIn = nextCVideo;
+  if (turnCacheEstimated || acc.cacheSplitEstimated) next.cacheSplitEstimated = true;
   if (nextDurAudio > 0 || acc.duplexAudioSeconds !== undefined) next.duplexAudioSeconds = nextDurAudio;
   if (nextDurAv > 0 || acc.duplexAudioVideoSeconds !== undefined) next.duplexAudioVideoSeconds = nextDurAv;
   return next;

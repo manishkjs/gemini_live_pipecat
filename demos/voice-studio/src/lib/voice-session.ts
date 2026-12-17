@@ -1447,6 +1447,7 @@ const VALID_TOOL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.\-:]{0,63}$/;
 
 export function arePersonaToolsEditable(settings: SessionSettings): boolean {
   if (settings.engine !== "live") return true;
+  if (isGeminiLiveDuplexModel(settings.model)) return false;
   const personaId = String(settings.personaId || "");
   if (personaId !== "travel-concierge" && personaId !== "tara") return true;
   const aiStudioNativeClone =

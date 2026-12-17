@@ -18,18 +18,8 @@ if SERVER_DIR not in sys.path:
 
 import agent_live
 import live_interactions
+from shared_session_store import SQLiteSharedStore
 from tool_catalog import uses_per_card_live_tool_swap
-
-
-class _DummyLoggerHost(agent_live.GeminiSessionLoggerMixin):
-    def __init__(self) -> None:
-        self.pushed = []
-        self._last_turn_usage = None
-        self._context_compression_enabled = False
-        self._last_prompt_tokens = 0
-
-    async def push_frame(self, frame, *_args, **_kwargs) -> None:
-        self.pushed.append(frame)
 
 
 class _FakeBaseLive:
@@ -50,12 +40,10 @@ class _UsageHost(agent_live.GeminiSessionLoggerMixin, _FakeBaseLive):
 
 class GeminiLive1RoutingAndCompatTests(unittest.TestCase):
     def test_resolve_live_model_gateway_includes_live_1_and_duplex(self) -> None:
-        self.assertEqual(agent_live.resolve_live_model_gateway("gemini-live-1"), (True, "gemini-live-1"))
-        self.assertEqual(agent_live.resolve_live_model_gateway("gemini-live-1-aistudio"), (True, "gemini-live-1"))
-        self.assertEqual(
-            agent_live.resolve_live_model_gateway("gemini-live-duplex-1"),
-            (True, "gemini-live-duplex-1"),
-        )
+        for raw in ("gemini-live-1", "gemini-live-1-aistudio", "models/gemini-live-1", " google/Gemini-Live-1 "):
+            self.assertEqual(agent_live.resolve_live_model_gateway(raw), (True, "gemini-live-1"), raw)
+        for raw in ("gemini-live-duplex-1", "models/gemini-live-duplex-1", "google/GEMINI-LIVE-DUPLEX-1", " gemini-live-duplex-1 "):
+            self.assertEqual(agent_live.resolve_live_model_gateway(raw), (True, "gemini-live-duplex-1"), raw)
         self.assertEqual(agent_live.resolve_live_model_gateway("gemini-3.8-live"), (False, "gemini-3.8-live"))
 
     def _make_svc(self, model: str, thinking_level: str | None = None):
@@ -167,25 +155,85 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
         self.assertNotIn("voicekey_", redacted)
         self.assertIn("[REDACTED]", redacted)
 
+    def test_context_compression_does_not_false_trigger_below_threshold_on_barge_in(self) -> None:
+        host = _UsageHost()
+        host._context_compression_enabled = True
+        host._context_compression_trigger_tokens = 5000
+        host._context_compression_triggered = False
+        host._last_prompt_tokens = 1025
+        msg = SimpleNamespace(
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=584,
+                response_token_count=255,
+                total_token_count=1050,
+                cached_content_token_count=None,
+                thoughts_token_count=211,
+                tool_use_prompt_token_count=None,
+                prompt_tokens_details=[SimpleNamespace(modality="TEXT", token_count=514), SimpleNamespace(modality="AUDIO", token_count=70)],
+                response_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=255)],
+                cache_tokens_details=[],
+                tool_use_prompt_tokens_details=[],
+            )
+        )
+        asyncio.run(host._handle_msg_usage_metadata(msg))
+        self.assertFalse(host._context_compression_triggered)
+        self.assertEqual(len(host.pushed), 1)  # Only usage frame, no compression toast.
+
     def test_store_bounds_and_owner_isolation(self) -> None:
-        store = live_interactions.LiveInteractionStore(max_sessions=2)
-        for i in range(3):
-            store.put(
+        # Per-owner cap evicts ONLY the same owner's oldest record, returning it for revocation.
+        store = live_interactions.LiveInteractionStore(max_sessions=3, max_per_owner=2)
+        store.put(live_interactions.LiveInteractionRecord("victim_session_1234", "victim@example.com", "gemini-live-duplex-1", "custom", "Fola", "vsuf"))
+        e1 = store.put(live_interactions.LiveInteractionRecord("alice_session_0_1234", "alice@example.com", "gemini-live-duplex-1", "custom", "Fola", "a0"))
+        self.assertEqual(e1, [])
+        e2 = store.put(live_interactions.LiveInteractionRecord("alice_session_1_1234", "alice@example.com", "gemini-live-duplex-1", "custom", "Fola", "a1"))
+        self.assertEqual(e2, [])
+        e3 = store.put(live_interactions.LiveInteractionRecord("alice_session_2_1234", "alice@example.com", "gemini-live-duplex-1", "custom", "Fola", "a2"))
+        self.assertEqual([r.interaction_id for r in e3], ["alice_session_0_1234"])
+        # Victim's session is still intact.
+        self.assertEqual(store.get_owned("victim_session_1234", "victim@example.com").auth_token_suffix, "vsuf")
+        # A brand-new user when global cap is full of other users' sessions gets HTTP 429 instead of evicting anyone.
+        with self.assertRaises(live_interactions.LiveInteractionError) as ctx:
+            store.put(live_interactions.LiveInteractionRecord("carol_session_0_1234", "carol@example.com", "gemini-live-duplex-1", "custom", "Fola", "c0"))
+        self.assertEqual(ctx.exception.status_code, 429)
+        with self.assertRaises(PermissionError):
+            store.get_owned("alice_session_2_1234", "bob@example.com")
+
+    def test_cross_instance_shared_store_tool_and_revoke(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "shared.db")
+            shared_a = SQLiteSharedStore(db_path)
+            shared_b = SQLiteSharedStore(db_path)
+            store_a = live_interactions.LiveInteractionStore(shared_store=shared_a)
+            store_b = live_interactions.LiveInteractionStore(shared_store=shared_b)
+            store_a.put(
                 live_interactions.LiveInteractionRecord(
-                    interaction_id=f"interaction_{i}_12345678",
-                    owner="alice@example.com",
-                    model="gemini-live-duplex-1",
-                    persona_id="custom",
-                    voice="Fola",
-                    auth_token_suffix=f"suf{i}",
+                    "shared_int_12345678",
+                    "alice@example.com",
+                    "gemini-live-duplex-1",
+                    "custom",
+                    "Fola",
+                    "hexsuffix9999",
                 )
             )
-        with self.assertRaises(KeyError):
-            store.get_owned("interaction_0_12345678", "alice@example.com")
-        rec = store.get_owned("interaction_2_12345678", "alice@example.com")
-        self.assertEqual(rec.auth_token_suffix, "suf2")
-        with self.assertRaises(PermissionError):
-            store.get_owned("interaction_2_12345678", "bob@example.com")
+            # Instance B (empty RAM) hydrates record, rebuilds handlers, runs tool, and revokes.
+            res = asyncio.run(
+                live_interactions.execute_duplex_tool(
+                    interaction_id="shared_int_12345678",
+                    owner="alice@example.com",
+                    name="get_current_time",
+                    call_id="cx",
+                    arguments={"is_explicit_request": True},
+                    store=store_b,
+                )
+            )
+            self.assertFalse(res["is_error"])
+            self.assertIn("time", res["result"])
+            popped = store_b.pop_owned("shared_int_12345678", "alice@example.com")
+            self.assertIsNotNone(popped)
+            self.assertEqual(popped.auth_token_suffix, "hexsuffix9999")
+            self.assertIsNone(shared_a.get_live_interaction("shared_int_12345678"))
 
     def test_create_execute_and_revoke_lifecycle(self) -> None:
         seen_requests: list[tuple[str, str, dict | None]] = []
@@ -204,7 +252,7 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
                 return httpx.Response(200, json={})
             return httpx.Response(404, json={"error": "not found"})
 
-        store = live_interactions.LiveInteractionStore()
+        store = live_interactions.LiveInteractionStore(max_sessions=4, max_per_owner=2)
 
         async def _run() -> None:
             transport = httpx.MockTransport(handler)
@@ -312,28 +360,37 @@ class LiveInteractionsRouteTests(unittest.TestCase):
         cls.client = TestClient(server.app)
 
     def test_connect_and_vobiz_reject_incompatible_live_models(self) -> None:
-        r_duplex = self.client.post("/connect?bot_type=gemini-live&model=gemini-live-duplex-1", json={})
-        self.assertEqual(r_duplex.status_code, 400)
-        self.assertIn("Live Interactions", r_duplex.json()["detail"])
+        for variant in ("gemini-live-duplex-1", "models/gemini-live-duplex-1", "google/GEMINI-LIVE-DUPLEX-1", " gemini-live-duplex-1 "):
+            r_duplex = self.client.post(f"/connect?bot_type=gemini-live&model={variant.replace(' ', '%20')}", json={})
+            self.assertEqual(r_duplex.status_code, 400, variant)
+            self.assertIn("Live Interactions", r_duplex.json()["detail"])
 
-        r_avatar = self.client.post(
-            "/connect?bot_type=gemini-live&model=gemini-live-1&avatar_enabled=true",
-            json={},
-        )
-        self.assertEqual(r_avatar.status_code, 400)
-        self.assertIn("Live Avatar", r_avatar.json()["detail"])
+        for variant in ("gemini-live-1", "models/gemini-live-1", "Gemini-Live-1"):
+            r_avatar = self.client.post(
+                f"/connect?bot_type=gemini-live&model={variant}&avatar_enabled=true",
+                json={},
+            )
+            self.assertEqual(r_avatar.status_code, 400, variant)
+            self.assertIn("Live Avatar", r_avatar.json()["detail"])
 
-        r_wav = self.client.post(
-            "/connect?bot_type=gemini-live&model=gemini-live-1&voice=Custom-Live-Voice",
-            json={},
-        )
-        self.assertEqual(r_wav.status_code, 400)
+            r_wav = self.client.post(
+                f"/connect?bot_type=gemini-live&model={variant}&voice=Custom-Live-Voice",
+                json={},
+            )
+            self.assertEqual(r_wav.status_code, 400, variant)
 
-        r_vobiz = self.client.post(
+        for variant in ("gemini-live-duplex-1", "models/gemini-live-duplex-1", "google/GEMINI-LIVE-DUPLEX-1"):
+            r_vobiz = self.client.post(
+                "/api/telephony/vobiz/call",
+                json={"to": "+919876543210", "engine": "live", "model": variant},
+            )
+            self.assertEqual(r_vobiz.status_code, 400, variant)
+
+        r_vobiz_wav = self.client.post(
             "/api/telephony/vobiz/call",
-            json={"to": "+919876543210", "engine": "live", "model": "gemini-live-duplex-1"},
+            json={"to": "+919876543210", "engine": "live", "model": "models/gemini-live-1", "voice": "Custom-Live-Voice"},
         )
-        self.assertEqual(r_vobiz.status_code, 400)
+        self.assertEqual(r_vobiz_wav.status_code, 400)
 
     def test_live_interactions_session_route_validation_and_origin(self) -> None:
         r_clone = self.client.post(
@@ -348,6 +405,27 @@ class LiveInteractionsRouteTests(unittest.TestCase):
             json={"model": "gemini-live-duplex-1", "voice": "Fola"},
         )
         self.assertEqual(r_origin.status_code, 403)
+
+    def test_tool_and_revoke_routes_and_rate_limit(self) -> None:
+        r_missing = self.client.post(
+            "/api/live-interactions/tool",
+            json={"interaction_id": "nonexistent_12345678", "name": "get_current_time", "call_id": "c1", "arguments": {}},
+        )
+        self.assertEqual(r_missing.status_code, 404)
+
+        r_rev_missing = self.client.post(
+            "/api/live-interactions/revoke",
+            json={"interaction_id": "nonexistent_12345678"},
+        )
+        self.assertEqual(r_rev_missing.status_code, 200)
+        self.assertFalse(r_rev_missing.json()["revoked"])
+
+        with patch.object(self.server._LIVE_TOOL_LIMITER, "allow", return_value=False):
+            r_rl = self.client.post(
+                "/api/live-interactions/tool",
+                json={"interaction_id": "nonexistent_12345678", "name": "get_current_time", "call_id": "c1", "arguments": {}},
+            )
+            self.assertEqual(r_rl.status_code, 429)
 
 
 if __name__ == "__main__":

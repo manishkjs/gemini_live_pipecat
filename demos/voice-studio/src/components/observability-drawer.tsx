@@ -440,6 +440,7 @@ export default function ObservabilityDrawer({
       const rows = [
         { label: "Audio in", value: sessionTokenSplit.audioIn, ratio: sessionTokenSplit.audioIn / denom },
         { label: "Text in", value: sessionTokenSplit.textIn, ratio: sessionTokenSplit.textIn / denom },
+        { label: "Video / image in", value: sessionTokenSplit.videoIn, ratio: sessionTokenSplit.videoIn / denom },
         { label: "Audio out", value: sessionTokenSplit.audioOut, ratio: sessionTokenSplit.audioOut / denom },
         { label: "Text out", value: sessionTokenSplit.textOut, ratio: sessionTokenSplit.textOut / denom },
       ].filter((r) => r.value > 0 || r.label === "Audio in" || r.label === "Audio out");
@@ -500,10 +501,18 @@ export default function ObservabilityDrawer({
             value: formatCents(textInTotalUsd),
             ratio: textInTotalUsd / denom,
           },
+          ...(b.videoInUSD > 0
+            ? [{
+                key: "video-in",
+                label: "Video / image in",
+                value: formatCents(b.videoInUSD),
+                ratio: b.videoInUSD / denom,
+              }]
+            : []),
           ...(b.cachedInUSD > 0
             ? [{
                 key: "cached-in",
-                label: `Cached in (95% off · saved ${formatCents(b.cacheSavingsUSD)})`,
+                label: `Cached in (95% off${b.cacheSplitEstimated ? ", est." : ""} · saved ${formatCents(b.cacheSavingsUSD)})`,
                 value: formatCents(b.cachedInUSD),
                 ratio: b.cachedInUSD / denom,
               }]

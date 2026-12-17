@@ -241,6 +241,8 @@ class _SlidingWindowLimiter:
 
 _CONNECT_LIMITER = _SlidingWindowLimiter()
 _VOICES_LIMITER = _SlidingWindowLimiter()
+_LIVE_TOOL_LIMITER = _SlidingWindowLimiter()
+_LIVE_REVOKE_LIMITER = _SlidingWindowLimiter()
 _ACTIVITY_LOCK = threading.Lock()
 _ACTIVITY_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _ACTIVITY_SLOTS = threading.BoundedSemaphore(32)
@@ -1082,7 +1084,7 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
                     raise ValueError(
                         "Live Avatar is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
                     )
-                if (params_dict.get("voice") == "Custom-Live-Voice") or (
+                if (str(params_dict.get("voice") or "").strip() == "Custom-Live-Voice") or (
                     custom_voice_audio and custom_voice_audio.strip()
                 ):
                     raise ValueError(
@@ -1347,6 +1349,9 @@ async def run_live_interaction_tool(request: Request):
 
     _verify_optional_browser_origin(request)
     owner = _rate_limit_key(request)
+    tool_limit = _int_env("LIVE_TOOL_RATE_LIMIT_PER_MIN", 120)
+    if not _LIVE_TOOL_LIMITER.allow(owner, limit=tool_limit, window_secs=60.0):
+        raise HTTPException(status_code=429, detail="Too many tool requests. Try again shortly.")
     raw_body = await _read_bounded_body(request, max_bytes=_MAX_LIVE_INTERACTION_BODY_BYTES)
     try:
         body = json.loads(raw_body) if raw_body else {}
@@ -1376,6 +1381,9 @@ async def revoke_live_interaction_token(request: Request):
 
     _verify_optional_browser_origin(request)
     owner = _rate_limit_key(request)
+    revoke_limit = _int_env("LIVE_REVOKE_RATE_LIMIT_PER_MIN", 60)
+    if not _LIVE_REVOKE_LIMITER.allow(owner, limit=revoke_limit, window_secs=60.0):
+        raise HTTPException(status_code=429, detail="Too many revoke requests. Try again shortly.")
     raw_body = await _read_bounded_body(request, max_bytes=16 * 1024)
     try:
         body = json.loads(raw_body) if raw_body else {}
@@ -1587,14 +1595,20 @@ async def create_vobiz_outbound_call(request: Request):
         if tone not in ("professional", "signature"):
             tone = "professional"
         model = (body.get("model") or "").strip()[:128] or None
+        voice = (body.get("voice") or "").strip()[:128] or None
         if model and engine == "live":
-            clean_vobiz_model = model.lower().removeprefix("models/").removesuffix("-aistudio")
+            from agent_live import resolve_live_model_gateway
+
+            _, clean_vobiz_model = resolve_live_model_gateway(model)
             if clean_vobiz_model == "gemini-live-duplex-1":
                 raise ValueError(
                     "gemini-live-duplex-1 uses direct browser WebRTC and is not supported over Vobiz telephony. "
                     "Use gemini-live-1, gemini-4-live, or gemini-3.8-live."
                 )
-        voice = (body.get("voice") or "").strip()[:128] or None
+            if clean_vobiz_model == "gemini-live-1" and voice == "Custom-Live-Voice":
+                raise ValueError(
+                    "Custom-Live-Voice (24 kHz WAV) is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
+                )
         stt_model = (body.get("stt_model") or "").strip()[:128] or None
         tts_model = (body.get("tts_model") or "").strip()[:128] or None
         raw_ambient = body.get("ambient_sound")

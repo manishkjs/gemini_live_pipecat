@@ -10,10 +10,11 @@ import {
   supportsLiveCacheDiscount,
 } from '../src/lib/pricing.ts';
 import { UsageLedger } from '../src/lib/usage-ledger.ts';
-import { parseDuplexUsagePayload } from '../src/lib/live-interactions-webrtc.ts';
+import { createDuplexWebRtcSession, parseDuplexUsagePayload } from '../src/lib/live-interactions-webrtc.ts';
 import { buildPostCallSummary, getPipelineNodes } from '../src/lib/call-console.ts';
 import {
   DEFAULT_SETTINGS,
+  arePersonaToolsEditable,
   buildConnectUrl,
   isAvatarActive,
   isGeminiLive1Model,
@@ -233,4 +234,256 @@ test('voice-session and call-console helpers handle Live 1 and Duplex 1 accurate
     gateStats: { count: 0, ignoredCount: 0 },
   });
   assert.equal(summary.tokensDetail, '10,000 in · 500 out · 30% cache');
+  assert.equal(arePersonaToolsEditable({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1' }), false);
+  assert.ok(getLiveRateCard('models/gemini-live-1'));
+  assert.ok(getLiveRateCard(' google/GEMINI-LIVE-DUPLEX-1 '));
+});
+
+test('header/drawer parity holds when only some turns include cache_details and prompt=0 clamps cachedIn', () => {
+  const card = getLiveRateCard('gemini-live-1');
+  assert.ok(card);
+  const t1 = {
+    prompt_token_count: 10000,
+    response_token_count: 100,
+    cached_content_token_count: 6000,
+    prompt_details: { text: 6000, audio: 4000 },
+    response_details: { audio: 100 },
+    cache_details: { text: 4000, audio: 2000 },
+  };
+  const t2 = {
+    prompt_token_count: 10000,
+    response_token_count: 100,
+    cached_content_token_count: 6000,
+    prompt_details: { text: 6000, audio: 4000 },
+    response_details: { audio: 100 },
+  };
+  const c1 = calculateTurnCost('gemini-live-1', t1);
+  const c2 = calculateTurnCost('gemini-live-1', t2);
+  assert.ok(c1 && c2);
+  const split = accumulateSplit(accumulateSplit(EMPTY_TOKEN_SPLIT, t1), t2);
+  const drawer = computeLiveCostBreakdown(card, split);
+  assert.ok(Math.abs((c1.totalUSD + c2.totalUSD) - (drawer.knownUSD + drawer.residualUSD + drawer.residualOutUSD)) < 1e-12);
+  assert.equal(drawer.cacheSplitEstimated, true);
+
+  // prompt=0 must clamp cachedIn to 0 in both accumulateSplit and parseDuplexUsagePayload.
+  const zeroPrompt = accumulateSplit(EMPTY_TOKEN_SPLIT, { prompt_token_count: 0, cached_content_token_count: 500 });
+  assert.equal(zeroPrompt.cachedIn, 0);
+  const parsedStr = parseDuplexUsagePayload({ total_audio_seconds: '120s', total_input_tokens: 0, total_cached_input_tokens: 500 });
+  assert.deepEqual(parsedStr, {
+    audioSeconds: 120,
+    audioVideoSeconds: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    thoughtTokens: 0,
+  });
+});
+
+test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.onclose, and repeated ontrack', async () => {
+  const origWindow = globalThis.window;
+  const origNav = globalThis.navigator;
+  const origDoc = globalThis.document;
+  const origPC = globalThis.RTCPeerConnection;
+  const origFetch = globalThis.fetch;
+  const origMS = globalThis.MediaStream;
+
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+
+  const mkEvents = () => {
+    const errors = [];
+    let disconnectedCount = 0;
+    return {
+      errors,
+      get disconnectedCount() { return disconnectedCount; },
+      onPhase() {},
+      onMessage() {},
+      onPartialUser() {},
+      onTrack() {},
+      onLevel() {},
+      onLatency() {},
+      onError(t) { errors.push(t); },
+      onDisconnected() { disconnectedCount += 1; },
+    };
+  };
+
+  let revokeCalls = [];
+  let audioCtxCreated = 0;
+  let audioCtxClosed = 0;
+  let lastDc = null;
+  let lastPc = null;
+
+  class FakeAudioContext {
+    constructor() { audioCtxCreated += 1; }
+    createMediaStreamSource() { return { connect() {} }; }
+    createAnalyser() { return { fftSize: 4, getByteTimeDomainData(a) { a.fill(128); } }; }
+    close() { audioCtxClosed += 1; return Promise.resolve(); }
+  }
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = tracks; }
+    getTracks() { return this._tracks; }
+    getAudioTracks() { return this._tracks; }
+  }
+  class FakePC {
+    constructor() {
+      this.iceGatheringState = 'complete';
+      this.connectionState = 'new';
+      this.localDescription = null;
+      this.closed = false;
+      this._listeners = new Map();
+      lastPc = this;
+    }
+    addEventListener(k, fn) { this._listeners.set(k, fn); }
+    removeEventListener(k) { this._listeners.delete(k); }
+    addTrack() {}
+    createDataChannel() {
+      const dc = {
+        readyState: 'connecting',
+        send() {},
+        close() { this.readyState = 'closed'; if (this.onclose) this.onclose(); },
+      };
+      lastDc = dc;
+      return dc;
+    }
+    async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {}
+    close() { this.closed = true; this.connectionState = 'closed'; }
+  }
+
+  try {
+    globalThis.window = { AudioContext: FakeAudioContext };
+    globalThis.MediaStream = FakeMediaStream;
+    globalThis.document = { createElement: () => ({ setAttribute() {}, play: () => Promise.resolve(), pause() {} }) };
+    globalThis.RTCPeerConnection = FakePC;
+
+    // 1. Disconnect while getUserMedia is pending -> mic track stopped + revoke called.
+    revokeCalls = [];
+    let resolveGum;
+    const track = { kind: 'audio', enabled: true, stopped: false, stop() { this.stopped = true; } };
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/revoke')) { revokeCalls.push(url); return { ok: true, status: 200, json: async () => ({}) }; }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          interaction_id: 'int_gum_12345678',
+          auth_token: 'auth_tokens/abc123',
+          expires_at: '2026-12-17T04:00:00Z',
+          model: 'gemini-live-duplex-1',
+          voice: 'Fola',
+          language: 'en-US',
+          thinking_level: 'medium',
+          webrtc_url: 'https://generativelanguage.googleapis.com/v1beta/interactions/int_gum_12345678:webrtc',
+        }),
+      };
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaDevices: { getUserMedia: () => new Promise((r) => { resolveGum = r; }) } },
+    });
+    const ev1 = mkEvents();
+    const s1 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, ev1);
+    const p1 = s1.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    await s1.disconnect();
+    resolveGum(new FakeMediaStream([track]));
+    await p1;
+    assert.equal(track.stopped, true);
+    assert.equal(revokeCalls.length, 1);
+
+    // 2. Disconnect while sessionResp.json() is pending -> minted interaction revoked once.
+    revokeCalls = [];
+    let resolveJson;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/revoke')) { revokeCalls.push(url); return { ok: true, status: 200, json: async () => ({}) }; }
+      return { ok: true, status: 200, json: () => new Promise((r) => { resolveJson = r; }) };
+    };
+    const s2 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, mkEvents());
+    const p2 = s2.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    await s2.disconnect();
+    resolveJson({
+      interaction_id: 'int_json_12345678',
+      auth_token: 'auth_tokens/xyz123',
+      webrtc_url: 'https://generativelanguage.googleapis.com/v1beta/interactions/int_json_12345678:webrtc',
+    });
+    await p2;
+    assert.equal(revokeCalls.length, 1);
+
+    // 3. SDP HTTP 500 + dc.onerror -> connect rejects cleanly with zero unhandled rejections.
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/revoke')) return { ok: true, status: 200, json: async () => ({}) };
+      if (String(url).includes(':webrtc')) {
+        if (lastDc?.onerror) lastDc.onerror(new Error('dc boom'));
+        return { ok: false, status: 500, json: async () => ({ error: { message: 'SDP failed' } }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          interaction_id: 'int_sdp_12345678',
+          auth_token: 'auth_tokens/sdp123',
+          webrtc_url: 'https://generativelanguage.googleapis.com/v1beta/interactions/int_sdp_12345678:webrtc',
+        }),
+      };
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaDevices: { getUserMedia: async () => new FakeMediaStream([{ kind: 'audio', enabled: true, stop() {} }]) } },
+    });
+    const s3 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, mkEvents());
+    await assert.rejects(() => s3.connect(), /SDP failed/);
+
+    // 4. Early dc.onclose before dc.onopen -> connect rejects and reports error (never hangs).
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/revoke')) return { ok: true, status: 200, json: async () => ({}) };
+      if (String(url).includes(':webrtc')) {
+        return { ok: true, status: 200, json: async () => ({ answer_sdp: 'v=0' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          interaction_id: 'int_dc_12345678',
+          auth_token: 'auth_tokens/dc123',
+          webrtc_url: 'https://generativelanguage.googleapis.com/v1beta/interactions/int_dc_12345678:webrtc',
+        }),
+      };
+    };
+    const ev4 = mkEvents();
+    const s4 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, ev4);
+    const p4 = s4.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    lastDc.close();
+    await assert.rejects(() => p4, /closed before opening/);
+    assert.ok(ev4.errors.some((e) => /closed before opening/.test(e)));
+
+    // 5. Repeated ontrack closes previous AudioContext.
+    audioCtxCreated = 0;
+    audioCtxClosed = 0;
+    const s5 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, mkEvents());
+    const p5 = s5.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    lastDc.readyState = 'open';
+    lastDc.onopen();
+    await p5;
+    lastPc.ontrack({ track: { kind: 'audio' }, streams: [new FakeMediaStream()] });
+    lastPc.ontrack({ track: { kind: 'audio' }, streams: [new FakeMediaStream()] });
+    await s5.disconnect();
+    assert.equal(audioCtxCreated, 2);
+    assert.equal(audioCtxClosed, 2);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    globalThis.window = origWindow;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    globalThis.document = origDoc;
+    globalThis.RTCPeerConnection = origPC;
+    globalThis.fetch = origFetch;
+    globalThis.MediaStream = origMS;
+  }
 });

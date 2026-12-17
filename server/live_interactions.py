@@ -24,15 +24,14 @@ from loguru import logger
 
 LIVE_INTERACTIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DUPLEX_MODEL = "gemini-live-duplex-1"
-ALLOWED_INTERACTION_MODELS = frozenset({DUPLEX_MODEL, "gemini-live-1"})
 VALID_DUPLEX_THINKING_LEVELS = ("low", "medium", "high")
 DEFAULT_DUPLEX_THINKING_LEVEL = "medium"
 DEFAULT_TOKEN_TTL_SECS = 1800
 SESSION_TTL_SECS = 3600
 MAX_ACTIVE_SESSIONS = 200
+MAX_SESSIONS_PER_OWNER = 10
 MAX_SYSTEM_INSTRUCTION_CHARS = 120_000
 MAX_VOICE_STYLE_CHARS = 400
-MAX_TOOL_EVENTS = 16
 HTTP_TIMEOUT_SECS = 20.0
 REVOKE_TIMEOUT_SECS = 10.0
 TOOL_TIMEOUT_SECS = 15.0
@@ -164,54 +163,202 @@ class LiveInteractionRecord:
     expires_at: float = field(default_factory=lambda: time.monotonic() + SESSION_TTL_SECS)
 
 
-class LiveInteractionStore:
-    """Thread-safe, TTL-bounded registry of active Live Interactions sessions."""
+def build_interaction_handlers(persona_id: str, *, arch: Any = None) -> dict[str, ToolHandler]:
+    """Build executable tool handlers for a persona without a Pipecat LLM instance."""
+    from persona_registry import get_persona_architecture
+    from tool_catalog import get_current_time_handler
 
-    def __init__(self, *, max_sessions: int = MAX_ACTIVE_SESSIONS) -> None:
+    clean_persona = (persona_id or "custom").strip()[:128] or "custom"
+    resolved_arch = arch if arch is not None else get_persona_architecture(clean_persona)
+    registry = _ToolRegistryAdapter()
+    if not resolved_arch.has_exclusive_tools("live"):
+        registry.register_function("get_current_time", get_current_time_handler)
+
+    async def _noop_broadcast(_payload: dict[str, Any]) -> None:
+        return None
+
+    try:
+        resolved_arch.register_handlers(registry, broadcast=_noop_broadcast, engine="live")
+    except Exception as exc:
+        logger.warning("Failed registering persona tool handlers for {}: {}", clean_persona, exc)
+    return registry.handlers
+
+
+class LiveInteractionStore:
+    """Thread-safe, per-owner and TTL-bounded registry with optional shared-store persistence.
+
+    When backed by ``shared_session_store`` (Firestore on Cloud Run or SQLite via
+    ``SESSION_STORE_PATH``), ``/tool`` and ``/revoke`` calls routed to a different
+    instance hydrate the owner-bound metadata and rebuild the persona's tool handlers.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = MAX_ACTIVE_SESSIONS,
+        max_per_owner: int = MAX_SESSIONS_PER_OWNER,
+        shared_store: Any = None,
+        use_default_shared_store: bool = False,
+    ) -> None:
         self._max_sessions = max(1, int(max_sessions))
+        self._max_per_owner = max(1, int(max_per_owner))
         self._lock = threading.Lock()
         self._records: dict[str, LiveInteractionRecord] = {}
+        self._shared_store = shared_store
+        self._use_default_shared_store = use_default_shared_store
+        self._shared_store_initialized = shared_store is not None
 
-    def _evict_locked(self, now: float) -> None:
+    def _get_shared_store(self) -> Any:
+        if not self._shared_store_initialized:
+            self._shared_store_initialized = True
+            if self._use_default_shared_store:
+                try:
+                    from shared_session_store import build_default_shared_store
+
+                    self._shared_store = build_default_shared_store()
+                except Exception as exc:
+                    logger.warning("[LiveInteractions] Shared store unavailable; using local RAM: {}", exc)
+                    self._shared_store = None
+        return self._shared_store
+
+    def _purge_expired_locked(self, now: float) -> None:
         expired = [k for k, rec in self._records.items() if rec.expires_at <= now]
         for key in expired:
             self._records.pop(key, None)
-        while len(self._records) >= self._max_sessions:
-            oldest_key = min(self._records, key=lambda k: self._records[k].created_at)
-            self._records.pop(oldest_key, None)
 
-    def put(self, record: LiveInteractionRecord) -> None:
+    def put(self, record: LiveInteractionRecord) -> list[LiveInteractionRecord]:
+        """Store ``record`` and return any same-owner records evicted for the per-owner cap.
+
+        Raises ``LiveInteractionError(429, ...)`` if the global cap is full of other
+        callers' active sessions so one user can never evict another user's live call.
+        """
         now = time.monotonic()
+        evicted: list[LiveInteractionRecord] = []
         with self._lock:
-            self._evict_locked(now)
+            self._purge_expired_locked(now)
+            same_owner_keys = [
+                k
+                for k, rec in self._records.items()
+                if rec.owner == record.owner and k != record.interaction_id
+            ]
+            while len(same_owner_keys) >= self._max_per_owner:
+                oldest_key = min(same_owner_keys, key=lambda k: self._records[k].created_at)
+                same_owner_keys.remove(oldest_key)
+                old_rec = self._records.pop(oldest_key, None)
+                if old_rec is not None:
+                    evicted.append(old_rec)
+            if record.interaction_id not in self._records and len(self._records) >= self._max_sessions:
+                if same_owner_keys:
+                    oldest_key = min(same_owner_keys, key=lambda k: self._records[k].created_at)
+                    old_rec = self._records.pop(oldest_key, None)
+                    if old_rec is not None:
+                        evicted.append(old_rec)
+                else:
+                    raise LiveInteractionError(
+                        429,
+                        "Server Duplex WebRTC capacity reached. Please retry in a moment.",
+                    )
             self._records[record.interaction_id] = record
+
+        shared = self._get_shared_store()
+        if shared is not None:
+            for old_rec in evicted:
+                try:
+                    shared.delete_live_interaction(old_rec.interaction_id)
+                except Exception as exc:
+                    logger.debug("[LiveInteractions] Shared delete on evict note: {}", type(exc).__name__)
+            ttl = max(1.0, record.expires_at - now)
+            try:
+                shared.put_live_interaction(
+                    record.interaction_id,
+                    {
+                        "owner": record.owner,
+                        "model": record.model,
+                        "persona_id": record.persona_id,
+                        "voice": record.voice,
+                        "auth_token_suffix": record.auth_token_suffix,
+                    },
+                    ttl_seconds=ttl,
+                )
+            except Exception as exc:
+                with self._lock:
+                    self._records.pop(record.interaction_id, None)
+                logger.warning("[LiveInteractions] Shared store persist failed: {}", type(exc).__name__)
+                raise LiveInteractionError(503, "Session store unavailable; please retry.") from exc
+        return evicted
+
+    def _hydrate_from_shared(self, interaction_id: str) -> Optional[LiveInteractionRecord]:
+        shared = self._get_shared_store()
+        if shared is None:
+            return None
+        try:
+            data = shared.get_live_interaction(interaction_id)
+        except Exception as exc:
+            logger.warning("[LiveInteractions] Shared store read failed: {}", type(exc).__name__)
+            return None
+        if not isinstance(data, dict) or not data.get("owner"):
+            return None
+        now = time.monotonic()
+        persona_id = str(data.get("persona_id") or "custom")
+        return LiveInteractionRecord(
+            interaction_id=interaction_id,
+            owner=str(data["owner"]),
+            model=str(data.get("model") or DUPLEX_MODEL),
+            persona_id=persona_id,
+            voice=str(data.get("voice") or "Fola"),
+            auth_token_suffix=str(data.get("auth_token_suffix") or ""),
+            handlers=build_interaction_handlers(persona_id),
+            created_at=now,
+            expires_at=now + SESSION_TTL_SECS,
+        )
 
     def get_owned(self, interaction_id: str, owner: str) -> LiveInteractionRecord:
         now = time.monotonic()
         with self._lock:
             rec = self._records.get(interaction_id)
-            if rec is None or rec.expires_at <= now:
+            if rec is not None and rec.expires_at <= now:
                 self._records.pop(interaction_id, None)
+                rec = None
+        if rec is None:
+            rec = self._hydrate_from_shared(interaction_id)
+            if rec is None:
                 raise KeyError("Interaction session not found or expired.")
-            if rec.owner != owner:
-                raise PermissionError("Interaction session belongs to another caller.")
-            return rec
+            with self._lock:
+                self._purge_expired_locked(now)
+                if len(self._records) < self._max_sessions:
+                    self._records[interaction_id] = rec
+        if rec.owner != owner:
+            raise PermissionError("Interaction session belongs to another caller.")
+        return rec
 
     def pop_owned(self, interaction_id: str, owner: str) -> Optional[LiveInteractionRecord]:
         now = time.monotonic()
         with self._lock:
             rec = self._records.get(interaction_id)
-            if rec is None:
-                return None
-            if rec.expires_at <= now:
+            if rec is not None and rec.expires_at <= now:
                 self._records.pop(interaction_id, None)
+                rec = None
+            if rec is not None:
+                if rec.owner != owner:
+                    raise PermissionError("Interaction session belongs to another caller.")
+                self._records.pop(interaction_id, None)
+        if rec is None:
+            shared_rec = self._hydrate_from_shared(interaction_id)
+            if shared_rec is None:
                 return None
-            if rec.owner != owner:
+            if shared_rec.owner != owner:
                 raise PermissionError("Interaction session belongs to another caller.")
-            return self._records.pop(interaction_id, None)
+            rec = shared_rec
+        shared = self._get_shared_store()
+        if shared is not None:
+            try:
+                shared.delete_live_interaction(interaction_id)
+            except Exception as exc:
+                logger.debug("[LiveInteractions] Shared store delete note: {}", type(exc).__name__)
+        return rec
 
 
-_DEFAULT_STORE = LiveInteractionStore()
+_DEFAULT_STORE = LiveInteractionStore(use_default_shared_store=True)
 
 
 def get_live_interaction_store() -> LiveInteractionStore:
@@ -298,7 +445,7 @@ def build_interaction_context(
     """Build system instruction, Live Interactions tool schemas, and executable handlers."""
     from persona_prompt_cards import get_session_preset
     from persona_registry import get_persona_architecture
-    from tool_catalog import get_current_time_handler, get_current_time_schema
+    from tool_catalog import get_current_time_schema
 
     clean_persona = (persona_id or "custom").strip()[:128] or "custom"
     clean_tone = (tone or "professional").strip().lower()
@@ -323,24 +470,16 @@ def build_interaction_context(
         composed = f"{composed}\n\nVocal delivery style: {clean_style}".strip()
     composed = f"{composed}{_DUPLEX_GREET_NOTE}".strip()[:MAX_SYSTEM_INSTRUCTION_CHARS]
 
-    registry = _ToolRegistryAdapter()
     raw_schemas: list[Any] = []
     if not arch.has_exclusive_tools("live"):
         raw_schemas.append(get_current_time_schema())
-        registry.register_function("get_current_time", get_current_time_handler)
 
     try:
         raw_schemas.extend(arch.get_tool_schemas("live") or [])
     except Exception as exc:
         logger.warning("Failed loading persona tool schemas for {}: {}", clean_persona, exc)
 
-    async def _noop_broadcast(_payload: dict[str, Any]) -> None:
-        return None
-
-    try:
-        arch.register_handlers(registry, broadcast=_noop_broadcast, engine="live")
-    except Exception as exc:
-        logger.warning("Failed registering persona tool handlers for {}: {}", clean_persona, exc)
+    handlers = build_interaction_handlers(clean_persona, arch=arch)
 
     tools: list[dict[str, Any]] = []
     seen_names: set[str] = set()
@@ -357,7 +496,7 @@ def build_interaction_context(
         tools.append({"type": "google_search"})
 
     gender = "male" if clean_persona in ("storyteller", "car-negotiator", "kabir", "abhay") else "female"
-    return composed, tools, registry.handlers, gender
+    return composed, tools, handlers, gender
 
 
 def _extract_token_suffix(auth_token: str) -> str:
@@ -402,6 +541,29 @@ async def _post_json(
     if not isinstance(data, dict):
         raise LiveInteractionError(502, "Upstream returned unexpected response shape.")
     return data
+
+
+async def _delete_auth_token(
+    client: httpx.AsyncClient,
+    api_key: str,
+    interaction_id: str,
+    token_suffix: str,
+) -> tuple[bool, Optional[int]]:
+    if not token_suffix:
+        return False, None
+    encoded_id = quote(interaction_id, safe="")
+    encoded_suffix = quote(token_suffix, safe="")
+    url = f"{LIVE_INTERACTIONS_BASE_URL}/interactions/{encoded_id}/auth_tokens/{encoded_suffix}"
+    try:
+        resp = await client.delete(
+            url,
+            headers={"x-goog-api-key": api_key},
+            timeout=REVOKE_TIMEOUT_SECS,
+        )
+        return resp.status_code < 400, resp.status_code
+    except httpx.HTTPError as exc:
+        logger.debug("[LiveInteractions] Revoke skipped on {}: {}", type(exc).__name__, exc)
+        return False, None
 
 
 async def create_duplex_session(
@@ -474,35 +636,52 @@ async def create_duplex_session(
         )
         interaction_id = validate_interaction_id(created.get("id"))
         encoded_id = quote(interaction_id, safe="")
-        token_resp = await _post_json(
-            client,
-            f"{LIVE_INTERACTIONS_BASE_URL}/interactions/{encoded_id}/auth_tokens",
-            api_key,
-            token_payload,
-        )
+        try:
+            token_resp = await _post_json(
+                client,
+                f"{LIVE_INTERACTIONS_BASE_URL}/interactions/{encoded_id}/auth_tokens",
+                api_key,
+                token_payload,
+            )
+        except LiveInteractionError:
+            # Upstream Live Interactions does not support REST /cancel on live sessions
+            # (returns HTTP 400); unconnected sessions bill $0 and expire after 60s idle.
+            logger.warning(
+                "[LiveInteractions] Token mint failed after interaction creation (id_len={}); "
+                "unconnected interaction will auto-expire after 60s at $0.",
+                len(interaction_id),
+            )
+            raise
         auth_token = str(token_resp.get("auth_token") or "").strip()
         if not auth_token:
             raise LiveInteractionError(502, "Upstream did not return an ephemeral auth_token.")
         expires_at_iso = str(token_resp.get("expires_at") or token_payload["expire_time"])
+
+        target_store = store or _DEFAULT_STORE
+        now = time.monotonic()
+        try:
+            evicted = await asyncio.to_thread(
+                target_store.put,
+                LiveInteractionRecord(
+                    interaction_id=interaction_id,
+                    owner=owner,
+                    model=DUPLEX_MODEL,
+                    persona_id=persona_id,
+                    voice=resolved_voice,
+                    auth_token_suffix=_extract_token_suffix(auth_token),
+                    handlers=handlers,
+                    created_at=now,
+                    expires_at=now + SESSION_TTL_SECS,
+                ),
+            )
+        except LiveInteractionError:
+            await _delete_auth_token(client, api_key, interaction_id, _extract_token_suffix(auth_token))
+            raise
+        for old_rec in evicted:
+            await _delete_auth_token(client, api_key, old_rec.interaction_id, old_rec.auth_token_suffix)
     finally:
         if owns_client:
             await client.aclose()
-
-    target_store = store or _DEFAULT_STORE
-    now = time.monotonic()
-    target_store.put(
-        LiveInteractionRecord(
-            interaction_id=interaction_id,
-            owner=owner,
-            model=DUPLEX_MODEL,
-            persona_id=persona_id,
-            voice=resolved_voice,
-            auth_token_suffix=_extract_token_suffix(auth_token),
-            handlers=handlers,
-            created_at=now,
-            expires_at=now + SESSION_TTL_SECS,
-        )
-    )
     logger.info(
         "[LiveInteractions] Created {} session (id_len={}, voice={}, lang={}, thinking={}, tools={})",
         DUPLEX_MODEL,
@@ -547,7 +726,7 @@ async def execute_duplex_tool(
         raise ValueError("Tool arguments must be a JSON object.")
 
     target_store = store or _DEFAULT_STORE
-    record = target_store.get_owned(clean_id, owner)
+    record = await asyncio.to_thread(target_store.get_owned, clean_id, owner)
     handler = record.handlers.get(clean_name)
     if handler is None:
         raise ValueError(f"Tool {clean_name!r} is not registered for this session.")
@@ -601,7 +780,7 @@ async def revoke_duplex_token(
     """Remove the session record and best-effort revoke its ephemeral auth token."""
     clean_id = validate_interaction_id(interaction_id)
     target_store = store or _DEFAULT_STORE
-    record = target_store.pop_owned(clean_id, owner)
+    record = await asyncio.to_thread(target_store.pop_owned, clean_id, owner)
     if record is None or not record.auth_token_suffix:
         return {"revoked": False}
 
@@ -610,21 +789,13 @@ async def revoke_duplex_token(
     except LiveInteractionError:
         return {"revoked": False}
 
-    encoded_id = quote(clean_id, safe="")
-    encoded_suffix = quote(record.auth_token_suffix, safe="")
-    url = f"{LIVE_INTERACTIONS_BASE_URL}/interactions/{encoded_id}/auth_tokens/{encoded_suffix}"
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient()
     try:
-        resp = await client.delete(
-            url,
-            headers={"x-goog-api-key": api_key},
-            timeout=REVOKE_TIMEOUT_SECS,
+        revoked, status_code = await _delete_auth_token(
+            client, api_key, clean_id, record.auth_token_suffix
         )
-        return {"revoked": resp.status_code < 400, "status_code": resp.status_code}
-    except httpx.HTTPError as exc:
-        logger.debug("[LiveInteractions] Revoke skipped on {}: {}", type(exc).__name__, exc)
-        return {"revoked": False}
+        return {"revoked": revoked} if status_code is None else {"revoked": revoked, "status_code": status_code}
     finally:
         if owns_client:
             await client.aclose()

@@ -1404,7 +1404,11 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             compression_detected = False
             if effective_context_tot >= threshold and not getattr(self, '_context_compression_triggered', False):
                 compression_detected = True
-            elif current_prompt > 0 and last_prompt > 1000 and current_prompt < (last_prompt - 150):
+            elif (
+                current_prompt > 0
+                and last_prompt >= threshold
+                and current_prompt < (last_prompt - 150)
+            ):
                 compression_detected = True
                 logger.info(f"🗜️ [Context Compression] Compaction detected! Prompt tokens contracted from {last_prompt} to {current_prompt}")
 
@@ -2043,8 +2047,11 @@ def resolve_live_model_gateway(model: str) -> tuple[bool, str]:
       to `gemini-3.8-live` on Vertex AI.
     - On AI Studio, `gemini-3.8-live-aistudio` strips `-aistudio` and sends `gemini-3.8-live`.
     """
-    clean_model = model[:-9] if model.endswith("-aistudio") else model
-    if model.endswith("-aistudio") or clean_model in AI_STUDIO_LIVE_MODELS or clean_model in LIVE_INTERACTIONS_ONLY_MODELS:
+    raw = (model or "").strip().lower()
+    has_aistudio_suffix = raw.endswith("-aistudio")
+    stripped = raw[:-9] if has_aistudio_suffix else raw
+    clean_model = stripped.removeprefix("models/").removeprefix("google/")
+    if has_aistudio_suffix or clean_model in AI_STUDIO_LIVE_MODELS or clean_model in LIVE_INTERACTIONS_ONLY_MODELS:
         clean_model = AI_STUDIO_RENAME_MAP.get(clean_model, clean_model)
         return True, clean_model
     clean_model = VERTEX_RENAME_MAP.get(clean_model, clean_model)
@@ -2991,6 +2998,15 @@ async def _run_agent_live_session(
         raise ValueError(
             f"{clean_model} requires the Live Interactions API (WebRTC/WebSocket) and is not supported on BidiGenerateContent."
         )
+    if clean_model == "gemini-live-1":
+        if avatar_enabled:
+            raise ValueError(
+                "Live Avatar is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
+            )
+        if str(voice or "").strip() == "Custom-Live-Voice" or (custom_voice_audio and str(custom_voice_audio).strip()):
+            raise ValueError(
+                "Custom uploaded 24 kHz WAV cloning is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
+            )
     resolved_avatar_name = resolve_prebuilt_avatar_name(avatar_name, persona_id, voice, gender)
     is_custom_voice = voice_profiles.is_custom_clone_voice(voice)
     replicated_voice_key: Optional[str] = None

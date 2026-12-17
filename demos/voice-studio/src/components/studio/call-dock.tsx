@@ -358,7 +358,9 @@ export default function CallDock({
                 title={
                   liveCachedTok > 0
                     ? `${liveCachedTok.toLocaleString()} cached input tokens out of ${liveInTok.toLocaleString()} (${liveCachePct}%, 95% discount)`
-                    : "Implicit context caching (95% discount when repeated prefix warms up)"
+                    : liveInTok > 0
+                      ? `0 cached tokens so far (${liveInTok.toLocaleString()} cumulative input). Implicit caching triggers automatically once a repeated per-turn session prefix is large enough (~4k+ tokens).`
+                      : "Implicit context caching (95% discount when repeated session prefix warms up)"
                 }
               >
                 <span className="k">Cache</span>

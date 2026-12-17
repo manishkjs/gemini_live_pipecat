@@ -2135,7 +2135,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     {effectiveToolCount} {effectiveToolCount === 1 ? "tool" : "tools"} ·{" "}
                     {effectiveToolsTokens.toLocaleString()} tok
                   </span>
-                  {!toolsEditable && <span className="mono-pill">Managed per-card</span>}
+                  {!toolsEditable && (
+                    <span className="mono-pill">
+                      {isGeminiLiveDuplex ? "Server-managed (Duplex 1)" : "Managed per-card"}
+                    </span>
+                  )}
                 </span>
                 {toolsEditable && (Boolean(settings.toolsJson) || toolsDraft !== null) && (
                   <button

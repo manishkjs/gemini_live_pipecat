@@ -57,6 +57,17 @@ function asNonNegInt(value: unknown): number {
   return Math.floor(value);
 }
 
+function asNonNegSeconds(value: unknown): number {
+  if (typeof value === "number") return asNonNegInt(value);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?s?$/.test(trimmed)) {
+      return asNonNegInt(Number.parseFloat(trimmed));
+    }
+  }
+  return 0;
+}
+
 /**
  * Parse cumulative usage from a Live Interactions `interaction.status_update` or
  * terminal `interaction.completed` / `interaction.cancelled` event.
@@ -73,13 +84,13 @@ export function parseDuplexUsagePayload(
 } | null {
   if (!raw || typeof raw !== "object") return null;
   const u = raw as Record<string, unknown>;
-  const audioSeconds = asNonNegInt(u.total_audio_seconds ?? u.audio_seconds);
-  const audioVideoSeconds = asNonNegInt(u.total_audio_video_seconds ?? u.audio_video_seconds);
+  const audioSeconds = asNonNegSeconds(u.total_audio_seconds ?? u.audio_seconds);
+  const audioVideoSeconds = asNonNegSeconds(u.total_audio_video_seconds ?? u.audio_video_seconds);
   const inputTokens = asNonNegInt(u.total_input_tokens ?? u.input_tokens ?? u.prompt_token_count);
-  const cachedInputTokens = Math.min(
-    inputTokens || Number.MAX_SAFE_INTEGER,
-    asNonNegInt(u.total_cached_input_tokens ?? u.total_cached_tokens ?? u.cached_tokens ?? u.cached_content_token_count),
+  const rawCached = asNonNegInt(
+    u.total_cached_input_tokens ?? u.total_cached_tokens ?? u.cached_tokens ?? u.cached_content_token_count,
   );
+  const cachedInputTokens = inputTokens > 0 ? Math.min(inputTokens, rawCached) : 0;
   const thoughtTokens = asNonNegInt(u.total_thought_tokens ?? u.thought_tokens ?? u.thoughts_token_count);
   const outputTokens = asNonNegInt(u.total_output_tokens ?? u.output_tokens ?? u.response_token_count);
   if (
@@ -163,25 +174,56 @@ export async function createDuplexWebRtcSession(
   let audioCtx: AudioContext | null = null;
   let levelTimer: ReturnType<typeof setInterval> | null = null;
   let connectAbort: AbortController | null = null;
+  let cancelDcOpen: ((err: Error) => void) | null = null;
   let interactionId = "";
+  const revokedIds = new Set<string>();
   let micEnabled = true;
   let soundEnabled = true;
   let disconnected = false;
   let usageRevision = 0;
   let lastUsageSignature = "";
   let modelSpeaking = false;
-  let userSpeaking = false;
+  let audioStreamActive = false;
   const transcripts = new Map<string, TranscriptEntry>();
+
+  const fireRevoke = (id: string) => {
+    if (!id || revokedIds.has(id)) return;
+    revokedIds.add(id);
+    void fetch(backendEndpoint(settings, "/api/live-interactions/revoke"), {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ interaction_id: id }),
+      keepalive: true,
+    }).catch(() => undefined);
+  };
+
+  const stopStreamTracks = (stream: MediaStream | null) => {
+    if (!stream) return;
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Ignore track stop errors.
+      }
+    }
+  };
+
+  const stopLevelMeter = () => {
+    if (levelTimer !== null) {
+      clearInterval(levelTimer);
+      levelTimer = null;
+    }
+    if (audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      void ctx.close().catch(() => undefined);
+    }
+  };
 
   const syncPhase = () => {
     if (disconnected) return;
-    if (modelSpeaking) {
-      events.onPhase("speaking");
-    } else if (userSpeaking) {
-      events.onPhase("listening");
-    } else {
-      events.onPhase("listening");
-    }
+    events.onPhase(modelSpeaking || audioStreamActive ? "speaking" : "listening");
   };
 
   const emitUsage = (rawUsage: unknown) => {
@@ -225,7 +267,20 @@ export async function createDuplexWebRtcSession(
   const handleFunctionCall = async (ev: Record<string, unknown>) => {
     const callId = String(ev.call_id ?? "");
     const name = String(ev.name ?? "");
-    const args = ev.arguments && typeof ev.arguments === "object" ? ev.arguments : {};
+    const rawArgs = ev.arguments;
+    let args: Record<string, unknown> = {};
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      args = rawArgs as Record<string, unknown>;
+    } else if (typeof rawArgs === "string" && rawArgs.trim()) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          args = parsed as Record<string, unknown>;
+        }
+      } catch {
+        args = {};
+      }
+    }
     if (!name || !interactionId) return;
     events.onPhase("thinking");
     try {
@@ -295,11 +350,13 @@ export async function createDuplexWebRtcSession(
     }
 
     if (etype === "output.audio.start") {
+      audioStreamActive = true;
       modelSpeaking = true;
       events.onPhase("speaking");
       return;
     }
     if (etype === "output.audio.stop") {
+      audioStreamActive = false;
       modelSpeaking = false;
       syncPhase();
       return;
@@ -310,9 +367,7 @@ export async function createDuplexWebRtcSession(
       if (!tid) return;
       const role: "user" | "assistant" = ev.source === "user" ? "user" : "assistant";
       transcripts.set(tid, { id: tid, role, finalText: "", interimText: "", emittedAny: false });
-      if (role === "user") {
-        userSpeaking = true;
-      } else {
+      if (role === "assistant") {
         modelSpeaking = true;
       }
       syncPhase();
@@ -354,13 +409,14 @@ export async function createDuplexWebRtcSession(
       transcripts.delete(tid);
       const finalCombined = `${entry.finalText}${entry.interimText}`.trim();
       if (entry.role === "user") {
-        userSpeaking = false;
         events.onPartialUser("");
         if (finalCombined) {
           events.onMessage("user", finalCombined, false);
         }
       } else {
-        modelSpeaking = false;
+        if (!audioStreamActive) {
+          modelSpeaking = false;
+        }
         if (!entry.emittedAny && finalCombined) {
           events.onMessage("assistant", finalCombined, false, { responseId: `duplex-t:${tid}` });
         }
@@ -375,6 +431,7 @@ export async function createDuplexWebRtcSession(
       if (status === "in_progress") {
         if (!modelSpeaking) events.onPhase("listening");
       } else if (status === "idle") {
+        audioStreamActive = false;
         modelSpeaking = false;
         syncPhase();
       } else if (status === "failed") {
@@ -411,6 +468,7 @@ export async function createDuplexWebRtcSession(
   };
 
   const startRemoteLevelMeter = (stream: MediaStream) => {
+    stopLevelMeter();
     try {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctx) return;
@@ -446,10 +504,12 @@ export async function createDuplexWebRtcSession(
     }
     connectAbort?.abort();
     connectAbort = null;
-    if (levelTimer !== null) {
-      clearInterval(levelTimer);
-      levelTimer = null;
+    if (cancelDcOpen) {
+      const rejectPending = cancelDcOpen;
+      cancelDcOpen = null;
+      rejectPending(new Error("WebRTC session disconnected before opening."));
     }
+    stopLevelMeter();
     try {
       dataChannel?.close();
     } catch {
@@ -462,16 +522,8 @@ export async function createDuplexWebRtcSession(
       // Ignore close errors during teardown.
     }
     pc = null;
-    if (localStream) {
-      for (const track of localStream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // Ignore track stop errors.
-        }
-      }
-      localStream = null;
-    }
+    stopStreamTracks(localStream);
+    localStream = null;
     if (audioEl) {
       try {
         audioEl.pause();
@@ -481,23 +533,10 @@ export async function createDuplexWebRtcSession(
       }
       audioEl = null;
     }
-    if (audioCtx) {
-      const ctx = audioCtx;
-      audioCtx = null;
-      void ctx.close().catch(() => undefined);
-    }
     transcripts.clear();
     events.onTrack(null);
     events.onLevel(0);
-    if (savedId) {
-      void fetch(backendEndpoint(settings, "/api/live-interactions/revoke"), {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ interaction_id: savedId }),
-        keepalive: true,
-      }).catch(() => undefined);
-    }
+    fireRevoke(savedId);
     events.onDisconnected();
   };
 
@@ -538,18 +577,25 @@ export async function createDuplexWebRtcSession(
         if (!sessionResp.ok || !brokerData.interaction_id || !brokerData.auth_token || !brokerData.webrtc_url) {
           throw new Error(brokerData.detail || `Failed to create Duplex session (HTTP ${sessionResp.status})`);
         }
-        if (disconnected) return;
         interactionId = brokerData.interaction_id;
+        if (disconnected) {
+          fireRevoke(interactionId);
+          return;
+        }
 
         // 2. Acquire microphone with native browser AEC for clean full-duplex barge-in.
-        localStream = await navigator.mediaDevices.getUserMedia({
+        const acquiredStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
           },
         });
-        if (disconnected) return;
+        if (disconnected) {
+          stopStreamTracks(acquiredStream);
+          return;
+        }
+        localStream = acquiredStream;
         for (const track of localStream.getAudioTracks()) {
           track.enabled = micEnabled;
         }
@@ -591,23 +637,40 @@ export async function createDuplexWebRtcSession(
 
         const dc = peer.createDataChannel("events", { ordered: true });
         dataChannel = dc;
+        let dcSettled = false;
+        let dcOpenTimer: ReturnType<typeof setTimeout> | null = null;
         const dcOpenPromise = new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("WebRTC events DataChannel timed out.")), CONNECT_TIMEOUT_MS);
-          dc.onopen = () => {
-            clearTimeout(timer);
-            resolve();
+          const finish = (err?: Error) => {
+            if (dcSettled) return;
+            dcSettled = true;
+            if (dcOpenTimer !== null) {
+              clearTimeout(dcOpenTimer);
+              dcOpenTimer = null;
+            }
+            cancelDcOpen = null;
+            if (err) reject(err);
+            else resolve();
           };
-          dc.onerror = () => {
-            clearTimeout(timer);
-            reject(new Error("WebRTC events DataChannel failed."));
-          };
+          cancelDcOpen = (err) => finish(err);
+          dcOpenTimer = setTimeout(
+            () => finish(new Error("WebRTC events DataChannel timed out.")),
+            CONNECT_TIMEOUT_MS,
+          );
+          dc.onopen = () => finish();
+          dc.onerror = () => finish(new Error("WebRTC events DataChannel failed."));
           dc.onclose = () => {
-            clearTimeout(timer);
-            if (!disconnected) {
+            if (!dcSettled) {
+              const closeErr = new Error("WebRTC events DataChannel closed before opening.");
+              events.onError(closeErr.message);
+              finish(closeErr);
+              void teardown(false);
+            } else if (!disconnected) {
               void teardown(false);
             }
           };
         });
+        // Prevent unhandledRejection if dcOpenPromise rejects while SDP exchange is still in flight.
+        void dcOpenPromise.catch(() => undefined);
         dc.onmessage = (ev) => {
           if (typeof ev.data === "string") {
             handleServerEvent(ev.data);
