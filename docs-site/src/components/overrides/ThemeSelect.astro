@@ -1,0 +1,88 @@
+---
+/**
+ * Compact 34x34 (40x40 mobile) monochrome Light/Dark icon toggle button.
+ * Replaces Starlight's 116px <select> dropdown and guarantees light-first visits stay light.
+ */
+---
+
+<button
+  type="button"
+  class="gl-theme-toggle"
+  data-gl-theme-toggle
+  aria-label="Switch to dark theme"
+  title="Switch to dark theme"
+  aria-pressed="false"
+>
+  <svg class="gl-ico-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+  </svg>
+  <svg class="gl-ico-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+  </svg>
+</button>
+
+<script>
+  interface StarlightThemeApi {
+    getTheme: () => string;
+    setTheme: (theme: string) => void;
+    updatePickers: (theme: string) => void;
+  }
+
+  declare global {
+    interface Window {
+      StarlightThemeProvider?: StarlightThemeApi;
+    }
+  }
+
+  const provider = window.StarlightThemeProvider;
+
+  if (provider) {
+    provider.updatePickers(provider.getTheme());
+    document.querySelectorAll<HTMLButtonElement>('[data-gl-theme-toggle]').forEach((btn) => {
+      if (btn.dataset.glBound === '1') return;
+      btn.dataset.glBound = '1';
+      btn.addEventListener('click', () => {
+        const next = provider.getTheme() === 'dark' ? 'light' : 'dark';
+        provider.setTheme(next);
+      });
+    });
+  }
+</script>
+
+<style>
+  .gl-theme-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--gl-text-secondary);
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  @media (max-width: 640px) {
+    .gl-theme-toggle {
+      width: 40px;
+      height: 40px;
+    }
+  }
+
+  .gl-theme-toggle:hover {
+    background: var(--gl-surface-soft);
+    color: var(--gl-text-primary);
+  }
+
+  :global(:root[data-theme='light']) .gl-ico-sun {
+    display: none;
+  }
+
+  :global(:root[data-theme='dark']) .gl-ico-moon {
+    display: none;
+  }
+</style>

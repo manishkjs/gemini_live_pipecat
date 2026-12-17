@@ -1,0 +1,367 @@
+---
+/**
+ * EvalGradersAndMatrix:
+ *   part="graders" -> 2 equal-height grader cards (Code-based vs LLM judge)
+ *   part="matrix"  -> Clean horizontal-hairline 3-attempt Task Completion Matrix
+ *                     with seamless continuous Attempt 3 tint and zero mobile clipping
+ */
+interface Props {
+  part?: 'graders' | 'matrix';
+}
+const { part = 'graders' } = Astro.props;
+---
+
+{part === 'graders' && (
+  <div class="egm-graders not-content" role="region" aria-label="Code-based evaluation vs LLM as a judge">
+    <div class="egm-grader-col">
+      <div class="egm-g-head">
+        <span class="egm-ico egm-ico--mint" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" />
+          </svg>
+        </span>
+        <span class="egm-g-title">Code-based evaluation</span>
+      </div>
+      <div class="egm-g-q">Was the order saved and was the token budget held?</div>
+      <div class="egm-g-box">
+        <div class="egm-kv">
+          <span class="egm-k">order_count</span>
+          <span class="egm-ok">1 &#10003;</span>
+        </div>
+        <div class="egm-kv">
+          <span class="egm-k">order_status</span>
+          <span class="egm-ok">"confirmed" &#10003;</span>
+        </div>
+        <div class="egm-kv">
+          <span class="egm-k">turn1_text_tokens</span>
+          <span class="egm-ok">&lt; 1,500 &#10003;</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="egm-grader-col">
+      <div class="egm-g-head">
+        <span class="egm-ico egm-ico--blue" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+        </span>
+        <span class="egm-g-title">LLM as a judge</span>
+      </div>
+      <div class="egm-g-q">Was the spoken confirmation accurate and natural?</div>
+      <div class="egm-g-box">
+        <p class="egm-quote">
+          &ldquo;You&rsquo;re all set. It&rsquo;ll arrive between 7 and 7:15 p.m. Thank you for ordering with us.&rdquo;
+        </p>
+        <div class="egm-rubric">
+          <span><b class="egm-check">&#10003;</b> <strong>Helpful</strong> Gives the verified window</span>
+          <span><b class="egm-check">&#10003;</b> <strong>Tone</strong> Concise and polite</span>
+        </div>
+      </div>
+    </div>
+  </div>
+)}
+
+{part === 'matrix' && (
+  <div class="egm-matrix-wrap not-content" role="region" aria-label="Illustrative 3-attempt task completion matrix">
+    <div class="egm-matrix">
+      <div class="egm-m-row egm-m-head">
+        <div>Example required checks</div>
+        <div class="egm-c"><span class="egm-full">Attempt 1</span><span class="egm-short">1</span></div>
+        <div class="egm-c"><span class="egm-full">Attempt 2</span><span class="egm-short">2</span></div>
+        <div class="egm-c egm-fail-col"><span class="egm-full">Attempt 3</span><span class="egm-short">3</span></div>
+      </div>
+
+      <div class="egm-m-row egm-m-group-row">
+        <div class="egm-m-group-lbl">Code-based grader</div>
+        <div></div>
+        <div></div>
+        <div class="egm-fail-col"></div>
+      </div>
+      <div class="egm-m-row">
+        <div>One confirmed order was saved</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-fail-col egm-x" aria-label="Fail">&#10005;</div>
+      </div>
+      <div class="egm-m-row">
+        <div>No unauthorized tools were called</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-fail-col egm-check" aria-label="Pass">&#10003;</div>
+      </div>
+      <div class="egm-m-row">
+        <div>Carried audio tokens stayed bounded</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-fail-col egm-check" aria-label="Pass">&#10003;</div>
+      </div>
+
+      <div class="egm-m-row egm-m-group-row">
+        <div class="egm-m-group-lbl">LLM judge</div>
+        <div></div>
+        <div></div>
+        <div class="egm-fail-col"></div>
+      </div>
+      <div class="egm-m-row">
+        <div>Caller&rsquo;s approval recognized without re-asking</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-check" aria-label="Pass">&#10003;</div>
+        <div class="egm-c egm-fail-col egm-x" aria-label="Fail">&#10005;</div>
+      </div>
+
+      <div class="egm-m-row egm-m-total">
+        <div class="egm-tot-cell">
+          <strong class="egm-pct">67%</strong>
+          <span class="egm-pct-sub">2 of 3 completed</span>
+        </div>
+        <div class="egm-c"><span class="egm-pill-ok">Pass</span></div>
+        <div class="egm-c"><span class="egm-pill-ok">Pass</span></div>
+        <div class="egm-c egm-fail-col"><span class="egm-pill-bad">Fail</span></div>
+      </div>
+    </div>
+  </div>
+)}
+
+<style>
+  .egm-graders {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.25rem;
+    margin: 1.4rem 0 2rem;
+    align-items: stretch;
+  }
+
+  .egm-grader-col {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .egm-g-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.45rem;
+  }
+
+  .egm-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .egm-ico--mint {
+    background: var(--gl-green-bg);
+    color: var(--gl-green-text);
+  }
+
+  .egm-ico--blue {
+    background: var(--gl-blue-bg);
+    color: var(--gl-blue-text);
+  }
+
+  .egm-g-title {
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .egm-g-q {
+    font-size: 0.85rem;
+    color: var(--gl-text-secondary);
+    margin-bottom: 0.7rem;
+  }
+
+  .egm-g-box {
+    flex: 1 1 auto;
+    background: var(--gl-surface-soft);
+    border: 1px solid var(--gl-card-border);
+    border-radius: 12px;
+    padding: 0.95rem 1.05rem;
+    min-height: 132px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.48rem;
+  }
+
+  .egm-kv {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--sl-font-mono);
+    font-size: 0.79rem;
+  }
+
+  .egm-k {
+    color: var(--gl-text-secondary);
+  }
+
+  .egm-ok {
+    color: var(--gl-green-text);
+    font-weight: 600;
+  }
+
+  .egm-quote {
+    margin: 0 0 0.35rem;
+    font-size: 0.85rem;
+    line-height: 1.48;
+    color: var(--gl-text-primary);
+  }
+
+  .egm-rubric {
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+    font-size: 0.78rem;
+    color: var(--gl-text-muted);
+  }
+
+  .egm-rubric strong {
+    color: var(--gl-text-primary);
+  }
+
+  .egm-check {
+    color: var(--gl-green-text);
+    font-weight: 700;
+  }
+
+  .egm-x {
+    color: var(--gl-red-text);
+    font-weight: 700;
+  }
+
+  .egm-matrix-wrap {
+    margin: 1.4rem 0 2rem;
+  }
+
+  .egm-matrix {
+    width: 100%;
+    font-size: 0.85rem;
+  }
+
+  .egm-m-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 88px 88px 88px;
+    align-items: stretch;
+    border-bottom: 1px solid var(--sl-color-hairline);
+  }
+
+  .egm-m-row > div {
+    padding: 0.62rem 0.45rem;
+    display: flex;
+    align-items: center;
+  }
+
+  .egm-m-row > div:first-child {
+    padding-left: 0;
+  }
+
+  .egm-m-head {
+    font-weight: 600;
+    color: var(--gl-text-primary);
+    border-bottom: 1px solid var(--gl-track-border);
+  }
+
+  .egm-m-group-row {
+    border-bottom: none;
+  }
+
+  .egm-m-group-row > div {
+    padding-top: 0.8rem;
+    padding-bottom: 0.25rem;
+  }
+
+  .egm-m-group-lbl {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .egm-c {
+    justify-content: center;
+    text-align: center;
+  }
+
+  .egm-fail-col {
+    background: var(--gl-red-bg);
+  }
+
+  .egm-m-total {
+    border-bottom: none;
+  }
+
+  .egm-m-total > div {
+    padding-top: 0.72rem;
+    padding-bottom: 0.72rem;
+  }
+
+  .egm-tot-cell {
+    flex-wrap: wrap;
+    gap: 0.25rem 0.55rem;
+  }
+
+  .egm-pct {
+    font-size: 1.15rem;
+    font-weight: 650;
+    color: var(--gl-text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .egm-pct-sub {
+    font-size: 0.8rem;
+    color: var(--gl-text-muted);
+  }
+
+  .egm-pill-ok,
+  .egm-pill-bad {
+    display: inline-block;
+    font-size: 0.73rem;
+    font-weight: 600;
+    padding: 0.14rem 0.48rem;
+    border-radius: 6px;
+  }
+
+  .egm-pill-ok {
+    background: var(--gl-green-bg);
+    color: var(--gl-green-text);
+  }
+
+  .egm-pill-bad {
+    background: var(--gl-card-bg-elevated);
+    color: var(--gl-red-text);
+    border: 1px solid var(--gl-red-border);
+  }
+
+  .egm-short {
+    display: none;
+  }
+
+  @media (max-width: 680px) {
+    .egm-graders {
+      grid-template-columns: 1fr;
+    }
+    .egm-m-row {
+      grid-template-columns: minmax(0, 1fr) 44px 44px 44px;
+    }
+    .egm-m-row > div {
+      padding: 0.58rem 0.2rem;
+      font-size: 0.8rem;
+    }
+    .egm-full {
+      display: none;
+    }
+    .egm-short {
+      display: inline;
+    }
+    .egm-pill-ok,
+    .egm-pill-bad {
+      font-size: 0.68rem;
+      padding: 0.12rem 0.3rem;
+    }
+  }
+</style>

@@ -1,0 +1,343 @@
+---
+/**
+ * BlogBootConveyor: Interactive animated kitchen-prep conveyor comparing lazy Call #1
+ * unpacking (6,702 ms) against background boot warmup (9.6 s off-clock -> 1.65 ms Call #1).
+ * Locked stage min-height guarantees 0px layout shift on mode toggle.
+ */
+---
+
+<div class="bbc-card not-content" data-bbc>
+  <div class="bbc-bar">
+    <span class="bbc-title">When Does the Kitchen Unpack?</span>
+    <div class="bbc-controls">
+      <div class="bbc-toggle" role="tablist" aria-label="Warmup timing mode">
+        <button type="button" role="tab" aria-selected="true" tabindex="0" class="bbc-btn is-active" data-bbc-mode="before">
+          Before (6.7 s on Call #1)
+        </button>
+        <button type="button" role="tab" aria-selected="false" tabindex="-1" class="bbc-btn" data-bbc-mode="after">
+          After (1.65 ms on Call #1)
+        </button>
+      </div>
+      <button type="button" class="bbc-play" data-bbc-run>Play boot</button>
+    </div>
+  </div>
+
+  <div class="bbc-body" data-bbc-state="before">
+    <p class="bbc-caption" data-bbc-caption aria-live="polite">
+      Delaying heavy imports kept boot fast, but dumped 4,784 ms of Python imports, 1.9 s of cold model/file loads, and a cold denoiser frame that tripped its 20 ms breaker for 5 seconds directly onto Call #1.
+    </p>
+
+    <div class="bbc-stage">
+      <!-- BEFORE -->
+      <div class="bbc-view bbc-view--before">
+        <div class="bbc-lane-box bbc-lane-box--bad">
+          <div class="bbc-lane-kicker">Caller #1 sits down &rarr; kitchen starts unpacking on the guest&apos;s clock</div>
+          <div class="bbc-belt">
+            <span class="bbc-step is-bad" data-bbc-step style="--d: 0ms;">1. Import 12 modules (4.78 s)</span>
+            <span class="bbc-arr" aria-hidden="true">&rarr;</span>
+            <span class="bbc-step is-bad" data-bbc-step style="--d: 260ms;">2. Cold frame trips 20 ms breaker</span>
+            <span class="bbc-arr" aria-hidden="true">&rarr;</span>
+            <span class="bbc-step is-bad" data-bbc-step style="--d: 520ms;">3. Auth, WAV &amp; models (1.9 s)</span>
+            <span class="bbc-arr" aria-hidden="true">&rarr;</span>
+            <span class="bbc-step is-warn" data-bbc-step style="--d: 780ms;">Call #1 finally starts (6.7 s)</span>
+          </div>
+        </div>
+        <div class="bbc-note is-bad">
+          The guest stares at dead silence for 6.7 seconds before Gemini Live even receives frame #1.
+        </div>
+      </div>
+
+      <!-- AFTER -->
+      <div class="bbc-view bbc-view--after">
+        <div class="bbc-lane-box bbc-lane-box--bg">
+          <div class="bbc-lane-kicker">Background on container boot (off the caller&apos;s clock &middot; 9.6 s on 4 vCPU)</div>
+          <div class="bbc-belt">
+            <span class="bbc-step is-blue" data-bbc-step style="--d: 0ms;">1. Health port live (&lt;2 s)</span>
+            <span class="bbc-arr" aria-hidden="true">&rarr;</span>
+            <span class="bbc-step is-blue" data-bbc-step style="--d: 220ms;">2. Import 12 modules</span>
+            <span class="bbc-arr" aria-hidden="true">&rarr;</span>
+            <span class="bbc-step is-blue" data-bbc-step style="--d: 440ms;">3. Run 1 dummy ONNX frame each</span>
+            <span class="bbc-arr" aria-hidden="true">&rarr;</span>
+            <span class="bbc-step is-blue" data-bbc-step style="--d: 660ms;">4. Pre-load auth, WAVs &amp; TLS</span>
+          </div>
+        </div>
+
+        <div class="bbc-lane-box bbc-lane-box--hot">
+          <div class="bbc-hot-row">
+            <span class="bbc-pulse-dot" aria-hidden="true"></span>
+            <strong>Caller #1 arrives:</strong>
+            <span>pipeline lookup 0.00 ms &middot; total setup <strong>1.65 ms (Live)</strong> / <strong>2.07 ms (Cascade)</strong></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-bbc]').forEach((root) => {
+    const body = root.querySelector<HTMLElement>('[data-bbc-state]');
+    const caption = root.querySelector<HTMLElement>('[data-bbc-caption]');
+    const btns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-bbc-mode]'));
+    const playBtn = root.querySelector<HTMLButtonElement>('[data-bbc-run]');
+
+    const COPY: Record<string, string> = {
+      before:
+        'Delaying heavy imports kept boot fast, but dumped 4,784 ms of Python imports, 1.9 s of cold model/file loads, and a cold denoiser frame that tripped its 20 ms breaker for 5 seconds directly onto Call #1.',
+      after:
+        'The server passes health checks in under 2 seconds, then quietly warms all 12 modules, runs 1 dummy inference per ONNX model, caches auth/TLS, and loads audio into RAM in the background (9.6 s on 4-vCPU Cloud Run, 3.0 s locally).',
+    };
+
+    function replaySteps() {
+      const steps = root.querySelectorAll<HTMLElement>('[data-bbc-step]');
+      for (const el of steps) {
+        el.classList.remove('is-pop');
+        void el.offsetWidth;
+        el.classList.add('is-pop');
+      }
+    }
+
+    function setMode(mode: string) {
+      if (body) body.dataset.bbcState = mode;
+      if (caption) caption.textContent = COPY[mode] ?? COPY.before;
+      for (const b of btns) {
+        const active = b.dataset.bbcMode === mode;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+        b.setAttribute('tabindex', active ? '0' : '-1');
+      }
+      replaySteps();
+    }
+
+    btns.forEach((btn, idx) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.bbcMode;
+        if (mode) setMode(mode);
+      });
+      btn.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const target = btns[(idx + 1) % btns.length];
+        if (target?.dataset.bbcMode) {
+          target.focus();
+          setMode(target.dataset.bbcMode);
+        }
+      });
+    });
+
+    playBtn?.addEventListener('click', replaySteps);
+    replaySteps();
+  });
+</script>
+
+<style>
+  .bbc-card {
+    margin: 1.4rem 0 1.4rem;
+    border-radius: 16px;
+    border: 1px solid var(--gl-card-border);
+    background: var(--gl-card-bg-elevated);
+    overflow: hidden;
+  }
+
+  .bbc-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.72rem 1rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+    background: var(--gl-surface-soft);
+  }
+
+  .bbc-title {
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .bbc-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .bbc-toggle {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.24rem;
+  }
+
+  .bbc-btn {
+    min-height: 36px;
+    padding: 0.3rem 0.62rem;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--gl-text-muted);
+    font-size: 0.77rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .bbc-btn.is-active {
+    background: var(--gl-card-bg-elevated);
+    border-color: var(--gl-card-border);
+    color: var(--gl-text-primary);
+    font-weight: 600;
+  }
+
+  .bbc-play {
+    min-height: 36px;
+    padding: 0.3rem 0.68rem;
+    border-radius: 7px;
+    border: none;
+    background: var(--gl-btn-dark-bg);
+    color: var(--gl-btn-dark-fg);
+    font-size: 0.76rem;
+    font-weight: 550;
+    cursor: pointer;
+  }
+
+  .bbc-body {
+    padding: 1.1rem 1.2rem 1.2rem;
+    min-height: 360px;
+  }
+
+  .bbc-caption {
+    margin: 0 0 0.95rem;
+    font-size: 0.87rem;
+    line-height: 1.56;
+    color: var(--gl-text-secondary);
+    min-height: 4.3rem;
+  }
+
+  .bbc-stage {
+    padding: 1rem;
+    min-height: 220px;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-hairline);
+    background-color: var(--gl-surface-soft);
+    background-image: radial-gradient(var(--gl-dot-color) 1px, transparent 1px);
+    background-size: 16px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .bbc-body[data-bbc-state='after'] .bbc-view--before,
+  .bbc-body[data-bbc-state='before'] .bbc-view--after {
+    display: none;
+  }
+
+  .bbc-view {
+    display: flex;
+    flex-direction: column;
+    gap: 0.68rem;
+  }
+
+  .bbc-lane-box {
+    padding: 0.8rem 0.9rem;
+    border-radius: 11px;
+    background: var(--gl-card-bg-elevated);
+    border: 1px solid var(--gl-card-border);
+  }
+
+  .bbc-lane-box--bad { border-color: var(--gl-red-border); }
+  .bbc-lane-box--bg { border-color: var(--gl-blue-border); }
+  .bbc-lane-box--hot { border-color: var(--gl-green-border); background: var(--gl-green-bg); }
+
+  .bbc-lane-kicker {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--gl-text-muted);
+    margin-bottom: 0.55rem;
+  }
+
+  .bbc-belt {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .bbc-step {
+    padding: 0.34rem 0.6rem;
+    border-radius: 8px;
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .bbc-step.is-pop {
+    animation: bbc-step-in 0.36s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0ms) both;
+  }
+
+  @keyframes bbc-step-in {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .bbc-step.is-bad { background: var(--gl-red-bg); color: var(--gl-red-text); border: 1px solid var(--gl-red-border); }
+  .bbc-step.is-warn { background: var(--gl-amber-bg); color: var(--gl-amber-text); border: 1px solid var(--gl-amber-border); }
+  .bbc-step.is-blue { background: var(--gl-blue-bg); color: var(--gl-blue-text); border: 1px solid var(--gl-blue-border); }
+
+  .bbc-arr {
+    font-size: 0.8rem;
+    color: var(--gl-text-muted);
+  }
+
+  .bbc-note {
+    padding: 0.56rem 0.8rem;
+    border-radius: 9px;
+    font-size: 0.78rem;
+    line-height: 1.45;
+  }
+
+  .bbc-note.is-bad {
+    background: var(--gl-red-bg);
+    border: 1px solid var(--gl-red-border);
+    color: var(--gl-red-text);
+  }
+
+  .bbc-hot-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.81rem;
+    color: var(--gl-green-text);
+  }
+
+  .bbc-pulse-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    background: #16a34a;
+    animation: bbc-ping 1.8s ease-out infinite;
+    flex-shrink: 0;
+  }
+
+  @keyframes bbc-ping {
+    0% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0.55); }
+    70% { box-shadow: 0 0 0 8px rgba(22, 163, 74, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0); }
+  }
+
+  @media (max-width: 640px) {
+    .bbc-btn,
+    .bbc-play {
+      min-height: 40px;
+    }
+    .bbc-stage {
+      min-height: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bbc-step.is-pop,
+    .bbc-pulse-dot {
+      animation: none;
+    }
+  }
+</style>

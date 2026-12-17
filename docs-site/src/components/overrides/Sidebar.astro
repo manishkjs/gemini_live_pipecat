@@ -1,0 +1,425 @@
+---
+/**
+ * OpenAI-inspired clean numbered curriculum rail with progress bar + reset control.
+ * Pure Astro + localStorage (no framework bundle).
+ */
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+
+const { sidebar } = Astro.locals.starlightRoute;
+const coreGroup = sidebar.find((item) => item.type === 'group' && item.label === 'Core guide');
+const blogGroup = sidebar.find((item) => item.type === 'group' && item.label === 'Engineering blog');
+const refGroup = sidebar.find(
+  (item) => item.type === 'group' && item.label !== 'Core guide' && item.label !== 'Engineering blog',
+);
+
+const coreLinks =
+  coreGroup && coreGroup.type === 'group'
+    ? coreGroup.entries.filter((e) => e.type === 'link')
+    : [];
+
+const blogLinks =
+  blogGroup && blogGroup.type === 'group'
+    ? blogGroup.entries.filter((e) => e.type === 'link')
+    : [];
+
+const refLinks =
+  refGroup && refGroup.type === 'group'
+    ? refGroup.entries.filter((e) => e.type === 'link')
+    : [];
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<div class="gl-rail" data-gl-rail data-total={coreLinks.length}>
+  <div class="gl-rail-top">
+    <a href={`${base}/`} class="gl-rail-back">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M19 12H5" /><path d="M12 19l-7-7 7-7" />
+      </svg>
+      <span>All guides</span>
+    </a>
+
+    <div class="gl-rail-title">Gemini Live</div>
+    <div class="gl-rail-progress-text" data-gl-progress-label>
+      0 of {coreLinks.length} guides read
+    </div>
+    <div class="gl-rail-progress-track" aria-hidden="true">
+      <div class="gl-rail-progress-fill" data-gl-progress-fill style="width: 0%;"></div>
+    </div>
+  </div>
+
+  <div class="gl-rail-scroll">
+    <ol class="gl-course-list">
+      {coreLinks.map((entry, idx) => (
+        <li class="gl-course-item">
+          <a
+            href={entry.href}
+            aria-current={entry.isCurrent ? 'page' : undefined}
+            class:list={['gl-course-link', { 'is-active': entry.isCurrent }]}
+            data-gl-guide-href={entry.href}
+          >
+            <span class="gl-course-num" data-gl-num>{pad2(idx + 1)}</span>
+            <span class="gl-course-label">{entry.label}</span>
+          </a>
+        </li>
+      ))}
+    </ol>
+
+    {blogLinks.length > 0 && (
+      <div class="gl-ref-section">
+        <div class="gl-rail-subhead">Engineering blog</div>
+        <ul class="gl-ref-list">
+          {blogLinks.map((entry) => (
+            <li>
+              <a
+                href={entry.href}
+                aria-current={entry.isCurrent ? 'page' : undefined}
+                class:list={['gl-ref-link', { 'is-active': entry.isCurrent }]}
+              >
+                {entry.label}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    )}
+
+    {refLinks.length > 0 && (
+      <div class="gl-ref-section">
+        <details class="gl-ref-details" open={refLinks.some((e) => e.isCurrent)}>
+          <summary class="gl-ref-summary">
+            <span>Reference &amp; deep dives</span>
+            <svg class="gl-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+          </summary>
+          <ul class="gl-ref-list">
+            {refLinks.map((entry) => (
+              <li>
+                <a
+                  href={entry.href}
+                  aria-current={entry.isCurrent ? 'page' : undefined}
+                  class:list={['gl-ref-link', { 'is-active': entry.isCurrent }]}
+                >
+                  {entry.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
+      </div>
+    )}
+  </div>
+
+  <div class="gl-rail-footer">
+    <button type="button" class="gl-reset-btn" data-gl-reset>
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+        <path d="M3 3v5h5" />
+      </svg>
+      <span>Reset progress</span>
+    </button>
+  </div>
+</div>
+
+<div class="md:sl-hidden">
+  <MobileMenuFooter />
+</div>
+
+<script>
+  const STORAGE_KEY = 'gemini-live-guides-read-v1';
+
+  function normPath(href: string): string {
+    return href.replace(/\/+$/, '') || '/';
+  }
+
+  function initRail() {
+    const rail = document.querySelector<HTMLElement>('[data-gl-rail]');
+    if (!rail) return;
+
+    const links = Array.from(rail.querySelectorAll<HTMLAnchorElement>('[data-gl-guide-href]'));
+    const validPaths = new Set(links.map((a) => normPath(a.getAttribute('data-gl-guide-href') ?? '')));
+    const total = links.length;
+    const labelEl = rail.querySelector<HTMLElement>('[data-gl-progress-label]');
+    const fillEl = rail.querySelector<HTMLElement>('[data-gl-progress-fill]');
+    const resetBtn = rail.querySelector<HTMLButtonElement>('[data-gl-reset]');
+
+    let visited: string[] = [];
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          visited = parsed.filter((p) => typeof p === 'string' && validPaths.has(p));
+        }
+      }
+    } catch {
+      visited = [];
+    }
+
+    const currentPath = normPath(window.location.pathname);
+    if (validPaths.has(currentPath) && !visited.includes(currentPath)) {
+      visited.push(currentPath);
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(visited));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+
+    function render() {
+      const visitedSet = new Set(visited);
+      const count = visitedSet.size;
+      if (labelEl) {
+        labelEl.textContent = `${count} of ${total} guides read`;
+      }
+      if (fillEl) {
+        fillEl.style.width = total > 0 ? `${Math.round((count / total) * 100)}%` : '0%';
+      }
+      links.forEach((a) => {
+        const p = normPath(a.getAttribute('data-gl-guide-href') ?? '');
+        const isDone = visitedSet.has(p) && !a.classList.contains('is-active');
+        a.classList.toggle('is-visited', isDone);
+      });
+    }
+
+    resetBtn?.addEventListener('click', () => {
+      visited = [];
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // Ignore
+      }
+      render();
+    });
+
+    render();
+  }
+
+  initRail();
+</script>
+
+<style>
+  .gl-rail {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: calc(100vh - var(--sl-nav-height) - 2rem);
+    padding: 0.25rem 0.25rem 0.75rem;
+  }
+
+  .gl-rail-top {
+    padding: 0 0.75rem 1.15rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+    margin-bottom: 0.85rem;
+  }
+
+  .gl-rail-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.8125rem;
+    color: var(--gl-text-muted);
+    text-decoration: none;
+    margin-bottom: 0.9rem;
+    transition: color 0.14s ease;
+  }
+
+  .gl-rail-back:hover {
+    color: var(--gl-text-primary);
+  }
+
+  .gl-rail-title {
+    font-size: 1.5rem;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    color: var(--gl-text-primary);
+    margin-bottom: 0.4rem;
+  }
+
+  .gl-rail-progress-text {
+    font-size: 0.78rem;
+    color: var(--gl-text-muted);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 0.55rem;
+  }
+
+  .gl-rail-progress-track {
+    width: 100%;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--gl-track-bg);
+    overflow: hidden;
+  }
+
+  .gl-rail-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--sl-color-accent);
+    transition: width 0.28s ease;
+  }
+
+  .gl-rail-scroll {
+    flex: 1 1 auto;
+    padding: 0 0.25rem;
+  }
+
+  .gl-course-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .gl-course-item {
+    margin: 0;
+  }
+
+  .gl-course-link {
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
+    padding: 0.48rem 0.6rem;
+    border-radius: 8px;
+    text-decoration: none;
+    color: var(--gl-text-secondary);
+    font-size: 0.875rem;
+    line-height: 1.4;
+    font-weight: 450;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .gl-course-link:hover {
+    background: var(--gl-surface-soft);
+    color: var(--gl-text-primary);
+  }
+
+  .gl-course-num {
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--gl-text-muted);
+    font-weight: 500;
+    flex-shrink: 0;
+    width: 1.25rem;
+  }
+
+  .gl-course-link.is-visited .gl-course-num {
+    color: var(--gl-green-text);
+  }
+
+  .gl-course-link.is-active {
+    background: transparent !important;
+    color: var(--gl-text-primary) !important;
+    font-weight: 600;
+    border-inline-start: none !important;
+  }
+
+  .gl-course-link.is-active .gl-course-num {
+    color: var(--sl-color-accent);
+    font-weight: 650;
+  }
+
+  .gl-ref-section {
+    margin-top: 1.15rem;
+    padding-top: 0.9rem;
+    border-top: 1px solid var(--sl-color-hairline);
+  }
+
+  .gl-rail-subhead {
+    padding: 0.2rem 0.6rem 0.35rem;
+    font-size: 0.78rem;
+    font-weight: 550;
+    color: var(--gl-text-muted);
+  }
+
+  .gl-ref-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.35rem 0.6rem;
+    font-size: 0.78rem;
+    font-weight: 550;
+    color: var(--gl-text-muted);
+    cursor: pointer;
+    list-style: none;
+    border-radius: 6px;
+  }
+
+  .gl-ref-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .gl-ref-summary:hover {
+    color: var(--gl-text-primary);
+    background: var(--gl-surface-soft);
+  }
+
+  .gl-ref-details[open] .gl-chevron {
+    transform: rotate(180deg);
+  }
+
+  .gl-chevron {
+    transition: transform 0.18s ease;
+  }
+
+  .gl-ref-list {
+    list-style: none;
+    margin: 0.35rem 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+
+  .gl-ref-link {
+    display: block;
+    padding: 0.36rem 0.6rem 0.36rem 0.6rem;
+    border-radius: 6px;
+    font-size: 0.825rem;
+    color: var(--gl-text-muted);
+    text-decoration: none;
+    line-height: 1.38;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .gl-ref-link:hover {
+    background: var(--gl-surface-soft);
+    color: var(--gl-text-primary);
+  }
+
+  .gl-ref-link.is-active {
+    background: transparent !important;
+    color: var(--sl-color-accent) !important;
+    font-weight: 600;
+    border-inline-start: none !important;
+  }
+
+  .gl-rail-footer {
+    margin-top: 1rem;
+    padding: 0.75rem 0.6rem 0;
+  }
+
+  .gl-reset-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.35rem 0.5rem;
+    border: none;
+    background: transparent;
+    color: var(--gl-text-muted);
+    font-size: 0.78rem;
+    font-weight: 450;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .gl-reset-btn:hover {
+    color: var(--gl-text-primary);
+    background: var(--gl-surface-soft);
+  }
+</style>

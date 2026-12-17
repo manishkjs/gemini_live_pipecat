@@ -1,0 +1,294 @@
+---
+/**
+ * BlogTlsPoolDiagram: Animated diagram comparing fresh per-call HTTPS handshakes
+ * against a pre-warmed persistent keep-alive tunnel (0px toggle height jump).
+ */
+---
+
+<div class="btls-card not-content" data-btls>
+  <div class="btls-bar">
+    <span class="btls-title">Persistent Telephony Keep-Alive Tunnel</span>
+    <div class="btls-toggle" role="tablist" aria-label="TLS pooling mode">
+      <button type="button" role="tab" aria-selected="true" tabindex="0" class="btls-btn is-active" data-btls-mode="before">
+        Before (911 - 1,880 ms)
+      </button>
+      <button type="button" role="tab" aria-selected="false" tabindex="-1" class="btls-btn" data-btls-mode="after">
+        After (~220 ms / 64 ms local)
+      </button>
+    </div>
+  </div>
+
+  <div class="btls-body" data-btls-state="before">
+    <p class="btls-caption" data-btls-caption aria-live="polite">
+      Opening a fresh HTTPS client on every dial paid a cross-region DNS, TCP, and TLS handshake (911 to 1,880 ms), then threw the socket away so hangup paid another 806 ms.
+    </p>
+
+    <div class="btls-stage">
+      <!-- BEFORE -->
+      <div class="btls-view btls-view--before">
+        <div class="btls-flow-row">
+          <div class="btls-node btls-node--bad">Voice Server<br /><span>Fresh client per call</span></div>
+          <div class="btls-pipe">
+            <span class="btls-pipe-lbl">DNS &rarr; TCP &rarr; TLS 1.3 &rarr; Dial (911 - 1,880 ms)</span>
+            <div class="btls-line-wrap">
+              <div class="btls-line btls-line--red"></div>
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><polygon points="0,1 10,5 0,9" fill="#dc2626" /></svg>
+            </div>
+            <span class="btls-pipe-sub">Socket closed immediately &rarr; Hangup pays another 806 ms</span>
+          </div>
+          <div class="btls-node btls-node--carrier">Telephony API<br /><span>Cross-region PoP</span></div>
+        </div>
+      </div>
+
+      <!-- AFTER -->
+      <div class="btls-view btls-view--after">
+        <div class="btls-flow-row">
+          <div class="btls-node btls-node--app">Voice Server<br /><span>Pooled keep-alive socket</span></div>
+          <div class="btls-pipe">
+            <span class="btls-pipe-lbl">Pre-warmed on boot + when dial dialog opens (~3 s early)</span>
+            <div class="btls-line-wrap">
+              <div class="btls-line btls-line--green">
+                <span class="btls-packet"></span>
+              </div>
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><polygon points="0,1 10,5 0,9" fill="#16a34a" /></svg>
+            </div>
+            <span class="btls-pipe-sub">Dial &amp; hangup reuse the live tunnel (~220 ms cross-region &middot; 64 ms local)</span>
+          </div>
+          <div class="btls-node btls-node--carrier">Telephony API<br /><span>Live keep-alive lane</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-btls]').forEach((root) => {
+    const body = root.querySelector<HTMLElement>('[data-btls-state]');
+    const caption = root.querySelector<HTMLElement>('[data-btls-caption]');
+    const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-btls-mode]'));
+
+    const CAPTIONS: Record<string, string> = {
+      before:
+        'Opening a fresh HTTPS client on every dial paid a cross-region DNS, TCP, and TLS handshake (911 to 1,880 ms), then threw the socket away so hangup paid another 806 ms.',
+      after:
+        'A persistent keep-alive pool warms on container boot and quietly when the user opens the dial dialog (about 3 seconds before clicking Dial), reusing an already-open encrypted tunnel.',
+    };
+
+    function setMode(mode: string) {
+      if (body) body.dataset.btlsState = mode;
+      if (caption) caption.textContent = CAPTIONS[mode] ?? CAPTIONS.before;
+      for (const other of buttons) {
+        const active = other.dataset.btlsMode === mode;
+        other.classList.toggle('is-active', active);
+        other.setAttribute('aria-selected', active ? 'true' : 'false');
+        other.setAttribute('tabindex', active ? '0' : '-1');
+      }
+    }
+
+    buttons.forEach((btn, idx) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.btlsMode;
+        if (mode) setMode(mode);
+      });
+      btn.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const target = buttons[(idx + 1) % buttons.length];
+        if (target?.dataset.btlsMode) {
+          target.focus();
+          setMode(target.dataset.btlsMode);
+        }
+      });
+    });
+  });
+</script>
+
+<style>
+  .btls-card {
+    margin: 1.4rem 0 1.4rem;
+    border-radius: 16px;
+    border: 1px solid var(--gl-card-border);
+    background: var(--gl-card-bg-elevated);
+    overflow: hidden;
+  }
+
+  .btls-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.72rem 1rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+    background: var(--gl-surface-soft);
+  }
+
+  .btls-title {
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .btls-toggle {
+    display: flex;
+    gap: 0.25rem;
+  }
+
+  .btls-btn {
+    min-height: 36px;
+    padding: 0.3rem 0.64rem;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--gl-text-muted);
+    font-size: 0.77rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .btls-btn.is-active {
+    background: var(--gl-card-bg-elevated);
+    border-color: var(--gl-card-border);
+    color: var(--gl-text-primary);
+    font-weight: 600;
+  }
+
+  .btls-body {
+    padding: 1.1rem 1.2rem 1.2rem;
+    min-height: 256px;
+  }
+
+  .btls-caption {
+    margin: 0 0 0.95rem;
+    font-size: 0.87rem;
+    line-height: 1.56;
+    color: var(--gl-text-secondary);
+    min-height: 4.2rem;
+  }
+
+  .btls-stage {
+    padding: 1rem;
+    min-height: 146px;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-hairline);
+    background-color: var(--gl-surface-soft);
+    background-image: radial-gradient(var(--gl-dot-color) 1px, transparent 1px);
+    background-size: 16px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .btls-body[data-btls-state='after'] .btls-view--before,
+  .btls-body[data-btls-state='before'] .btls-view--after {
+    display: none;
+  }
+
+  .btls-flow-row {
+    display: grid;
+    grid-template-columns: 152px minmax(0, 1fr) 152px;
+    align-items: center;
+    gap: 0.85rem;
+  }
+
+  .btls-node {
+    padding: 0.78rem 0.75rem;
+    border-radius: 11px;
+    background: var(--gl-card-bg-elevated);
+    border: 1px solid var(--gl-card-border);
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+    text-align: center;
+  }
+
+  .btls-node span {
+    display: block;
+    margin-top: 0.18rem;
+    font-size: 0.71rem;
+    font-weight: 450;
+    color: var(--gl-text-muted);
+  }
+
+  .btls-node--app { border-color: var(--gl-green-border); }
+  .btls-node--bad { border-color: var(--gl-red-border); }
+  .btls-node--carrier { border-color: var(--gl-blue-border); }
+
+  .btls-pipe {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.38rem;
+    text-align: center;
+  }
+
+  .btls-pipe-lbl {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .btls-pipe-sub {
+    font-size: 0.72rem;
+    color: var(--gl-text-muted);
+  }
+
+  .btls-line-wrap {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .btls-line {
+    position: relative;
+    flex: 1;
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+
+  .btls-line--red {
+    background: repeating-linear-gradient(90deg, #dc2626 0 8px, transparent 8px 14px);
+  }
+
+  .btls-line--green {
+    background: var(--gl-green-border);
+  }
+
+  .btls-packet {
+    position: absolute;
+    top: 0;
+    left: -24%;
+    width: 24%;
+    height: 100%;
+    border-radius: 999px;
+    background: #16a34a;
+    animation: btls-zip 1.4s ease-in-out infinite;
+  }
+
+  @keyframes btls-zip {
+    from { left: -24%; }
+    to { left: 100%; }
+  }
+
+  @media (max-width: 720px) {
+    .btls-flow-row {
+      grid-template-columns: 1fr;
+    }
+    .btls-stage {
+      min-height: 0;
+    }
+    .btls-btn {
+      min-height: 40px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .btls-packet {
+      animation: none;
+      left: 0;
+      width: 100%;
+    }
+  }
+</style>

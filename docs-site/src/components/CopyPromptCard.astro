@@ -1,0 +1,117 @@
+---
+/**
+ * CopyPromptCard: Clean agent-neutral "Try it yourself" prompt frame with one-click copy.
+ */
+interface Props {
+  title: string;
+  prompt: string;
+}
+const { title, prompt } = Astro.props;
+---
+
+<div class="cpc-card not-content" data-copy-card>
+  <div class="cpc-head">
+    <div class="cpc-title">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
+      </svg>
+      <span>{title}</span>
+    </div>
+    <button type="button" class="cpc-btn" data-copy-btn>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+      </svg>
+      <span data-copy-lbl>Copy prompt</span>
+    </button>
+  </div>
+  <pre class="cpc-body" data-copy-src>{prompt}</pre>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-copy-card]').forEach((card) => {
+    const btn = card.querySelector<HTMLButtonElement>('[data-copy-btn]');
+    const lbl = card.querySelector<HTMLElement>('[data-copy-lbl]');
+    const src = card.querySelector<HTMLElement>('[data-copy-src]');
+
+    let resetTimer: number | undefined;
+    btn?.addEventListener('click', async () => {
+      const text = src?.textContent?.trim() ?? '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        if (lbl) lbl.textContent = 'Copied';
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(() => {
+          if (lbl) lbl.textContent = 'Copy prompt';
+        }, 1800);
+      } catch {
+        if (lbl) lbl.textContent = 'Select & copy';
+      }
+    });
+  });
+</script>
+
+<style>
+  .cpc-card {
+    margin: 1.25rem 0 2rem;
+    border-radius: 14px;
+    border: 1px solid var(--gl-card-border);
+    background: var(--gl-card-bg-elevated);
+    overflow: hidden;
+  }
+
+  .cpc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.78rem 1.05rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+  }
+
+  .cpc-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.86rem;
+    font-weight: 550;
+    color: var(--gl-text-primary);
+  }
+
+  .cpc-title svg {
+    color: var(--gl-text-muted);
+  }
+
+  .cpc-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.34rem 0.68rem;
+    border-radius: 8px;
+    border: 1px solid var(--gl-card-border);
+    background: var(--gl-surface-soft);
+    color: var(--gl-text-primary);
+    font-size: 0.79rem;
+    font-weight: 550;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .cpc-btn:hover {
+    border-color: var(--gl-track-border);
+    background: var(--gl-card-bg-elevated);
+  }
+
+  .cpc-body {
+    margin: 0 !important;
+    padding: 1rem 1.15rem !important;
+    background: var(--gl-surface-soft) !important;
+    border: none !important;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8rem;
+    line-height: 1.6;
+    color: var(--gl-text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>

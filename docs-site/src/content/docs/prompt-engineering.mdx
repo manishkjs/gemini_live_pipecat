@@ -7,71 +7,61 @@ import PromptAnatomyDiagram from '../../components/PromptAnatomyDiagram.astro';
 import OneMinute from '../../components/OneMinute.astro';
 
 <OneMinute
-  what="The detailed layout of the model prompt (eight ordered blocks), where to put standing rules versus changing state, and the phrasing traps that break a voice model."
+  what="The observable context layout of a Live turn (preamble, rolling history, and active turn), where to put standing rules versus changing state, and the phrasing traps that break a voice model."
   why="Prompts that work for a text chatbot often fail out loud: brackets get read aloud, 'stay silent' causes dead air, and negative rules backfire."
   number="Keep the standing instruction under 500 tokens."
   decide="Which prompt rules are company-wide standards (persona, tone, language) and which are per-step."
 />
 
-Writing prompts for a full-duplex native audio model is different from prompting a text chatbot. In Gemini Live, `systemInstruction`, `tools`, conversation history, and dynamic context updates are not independent settings: they occupy **fixed positions** inside the model prompt on every inference pass.
+Writing prompts for a full-duplex native audio model is different from prompting a text chatbot. In Gemini Live, `speechConfig`, `tools`, `systemInstruction`, conversation history, and tool responses occupy **fixed relative positions** in the session context on every turn.
 
-Understanding that positional layout explains both **why certain instructions steer the current turn more strongly** and **how mid-session updates affect latency and prefix caching**.
+Understanding that relative ordering explains both **why certain inputs steer the next spoken reply most strongly** and **how mid-session updates interact with `SlidingWindow` compaction and per-turn token billing**.
 
 ---
 
 ## 1. How the model prompt is constructed (top to bottom)
 
-When Gemini Live processes a turn, it assembles the model context in eight ordered positional blocks:
+Across every turn of a Live session, context operates in three ordered zones from top to bottom:
 
 ```text
-ROLE_SYSTEM:
-  1. <base spoken-dialog preamble>             <- Server-internal spoken dialog mode instructions
-  2. <voice reference embedding>               <- ~224-239 audio hard tokens resolved from (voiceName, speechConfig.languageCode) or replicatedVoiceConfig
-
-ROLE_DEVELOPER:
-  3. <function declarations>                   <- setup.tools (serialized FIRST inside ROLE_DEVELOPER)
-  4. <developer instruction>                   <- setup.systemInstruction (maps to ROLE_DEVELOPER, after tools)
-------------------------------------------------- [Prefix Cache Boundary]
-ROLE_USER / ROLE_ASSISTANT:
-  5. <conversation history>                    <- Prior clientContent & realtimeInput turns (audio + transcripts;
-                                                  barge-in turns are truncated to only the audio the caller actually heard)
-
-ROLE_CONTEXT:
-  6. <time and location>                       <- Server-injected runtime metadata (from session timezone / location)
-
-ROLE_USER:
-  7. <current turn>                            <- Newest caller utterance (<audio> + transcript), then any
-                                                  toolCall and FunctionResponse that follow it in this turn
-
-ROLE_CONTEXT:
-  8. <server footer>                           <- Short server-side closing context (public clients cannot write it)
+1. SESSION SETUP (Preserved Across SlidingWindow; Re-Billed Every Turn):
+   - Voice configuration                       <- speechConfig (voiceName + languageCode or replicatedVoiceConfig)
+   - Active tool schemas                       <- setup.tools (or replaced mid-call via send_context_update)
+   - System instruction                        <- setup.systemInstruction (base rules + active phase card + session state)
+------------------------------------------------- [SlidingWindow Eviction Boundary]
+2. ROLLING CONVERSATION HISTORY (Trimmed at 5,000 -> 3,500 Tokens by SlidingWindow):
+   d. Prior caller & model turns               <- Carried audio + transcripts; interrupted model turns are trimmed
+                                                   to only the audio the caller actually heard before barging in
+3. CURRENT TURN (Highest Recency Weight Right Before Audio Generation):
+   e. Latest caller utterance                  <- Current realtimeInput speech + input transcript
+   f. Current turn tool calls & FunctionResponse<- *_say fields, <60-token call_state, 1-sentence instruction, vocal_tone
 ```
 
 <PromptAnatomyDiagram />
 
 ### Four architectural consequences of this layout
 
-1. **Why public `systemInstruction` lives in `ROLE_DEVELOPER` (after `tools`) and why `speechConfig.languageCode` governs Turn 1**:
-   True `ROLE_SYSTEM` is reserved for the server's spoken-dialog preamble and the `~224 to 239` audio hard tokens that encode the studio voice sample for `(voiceName, speechConfig.languageCode)` (or your custom `replicatedVoiceConfig` clip). Omitting `speechConfig.languageCode` on Vertex AI loads an `en-US` studio recording into `ROLE_SYSTEM`, which overrides prompt-only accent rules on Turn 1 before caller audio exists. Always set `speechConfig.languageCode` explicitly (such as `"en-IN"` or `"hi-IN"`) at setup. Your `setup.systemInstruction` is placed in `ROLE_DEVELOPER` immediately **after** `<function declarations>` (`setup.tools`). If you declare 15 to 20 large tool schemas, they sit ahead of your `systemInstruction` inside `ROLE_DEVELOPER`. Keeping declared tools pruned to 1 to 5 active schemas (`CallSlots`) prevents tool definitions from crowding out your persona and turn-taking rules.
-2. **The newest turn is the last thing the model reads (Recency Steering)**:
-   Because `ROLE_DEVELOPER` (`tools` + `systemInstruction`) sits at the very top of the prompt, twenty turns of accumulated audio and transcript history eventually separate your opening instructions from the caller's latest sentence. A tool result returned in the current turn lands at the end of the prompt, right before the model starts decoding audio, so it carries the most weight for the next reply. Use that slot for short, per-turn reminders (a `<60-token` `call_state` line and a one-line `vocal_tone`), not for whole phase cards: anything in history is billed again every turn and is lost when `SlidingWindow` trims it.
-3. **`systemInstruction` and `tools` form the prefix-cached preamble**:
-   Both `tools` (serialized first) and `systemInstruction` (serialized second) live inside `ROLE_DEVELOPER` at the start of the token sequence. Updating either one mid-session rebuilds the cached preamble from that point. Swap `tools` only when the card changes. A `systemInstruction` refresh that only updates session state costs the same rebuild, so send it when the card or a confirmed fact changes, not on turns where nothing changed.
-4. **Barge-in truncates history to what the caller actually heard, and session resumption replays pre-tokenized chunks**:
-   Only the Live server knows which streamed audio frames were endpointed into a turn and the exact playback timestamp where a caller barged in (slicing unplayed bot audio chunks out of `ROLE_ASSISTANT` history and appending a trailing dash to the partial transcript so the model knows the caller never heard the rest of an interrupted sentence). When using `SessionResumptionConfig`, the server replays pre-tokenized history chunks rather than re-tokenizing raw audio bytes.
+1. **Why `speechConfig.languageCode` governs Turn 1 and why active tool schemas should stay small**:
+   In tests on Vertex AI, `(voiceName, speechConfig.languageCode)` (or your custom `replicatedVoiceConfig` clip) determines the Turn-1 accent baseline: omitting `speechConfig.languageCode` produced an `en-US` accent on Turn 1 even when `systemInstruction` requested Indian English or Hinglish. Always set `speechConfig.languageCode` explicitly (such as `"en-IN"` or `"hi-IN"`) at setup. Likewise, every declared tool schema in `setup.tools` is billed as input text on every turn on Gemini 3.x Live: registering 15 to 20 large tool schemas adds thousands of schema tokens to every turn and dilutes your behavioral instructions. Keeping declared tools scoped to the 1 to 5 schemas needed for the active step prevents schema bloat and lowers per-turn billing.
+2. **The newest turn and `FunctionResponse` sit closest to audio generation (Recency Steering)**:
+   Because `tools` and `systemInstruction` sit in session setup while turns accumulate below them, twenty turns of audio and transcript history eventually separate your opening instructions from the caller's latest sentence. A `FunctionResponse` returned in the current turn lands right before the model begins generating speech, so it carries strong recency weight for the immediate reply. Use that slot for short, per-turn fields (ready-to-speak `*_say` strings, a `<60-token` `call_state` summary, and a one-line `vocal_tone`), not for whole phase cards: anything returned in a tool payload enters conversation history, is re-billed on later turns, and is evicted when `SlidingWindow` trims old turns.
+3. **Update `tools` and `systemInstruction` at stage transitions, not on every turn**:
+   Both `tools` and `systemInstruction` stay protected above `SlidingWindow` eviction, and updating either one mid-session via `session.send_context_update()` (or Vertex AI `role="system"`) makes the server process the session again from the top, so the next reply can be slower. Swap `tools` and `systemInstruction` on stage transitions (`3 to 8 times` per call) rather than on every turn.
+4. **Barge-in trims history to what the caller actually heard, and session resumption restores server history**:
+   The Live server tracks the playback point where a caller barged in, trimming unplayed model audio out of history and marking the partial transcript as interrupted so the model knows the caller never heard the rest of the cut-off sentence. When reconnecting with `SessionResumptionConfig`, the server restores prior session context directly without re-uploading historical audio.
 
 ### Decision matrix: Where each piece of information belongs
 
-| Information Type | Where to Place It | Update Cadence | Prefix Cache Impact |
+| Information Type | Where to Place It | Update Cadence | Billing & Eviction Behavior |
 | :--- | :--- | :--- | :--- |
-| **Agent persona, vocal tone, speaking pace, and language/gender rules** | `setup.systemInstruction` (`ROLE_DEVELOPER`), plus a one-line `vocal_tone` in every tool result | Set once; repeated in every system-instruction update | Cached in preamble until the next card swap |
-| **Tool schemas (`functionDeclarations`)** | `setup.tools`, then only the current card's tools via `session.send_context_update(tools=[...])` (`google-genai >= 2.32.0`) | On card change (for example, `3 to 8 times` in a multi-step call) | Each swap rebuilds the cached preamble once |
-| **Active conversation phase rules (`Phase 2: KYC Verification`)** | Inside `systemInstruction`, replaced in place: `session.send_context_update(system_instruction="...")` (`google-genai >= 2.32.0`), or `clientContent` with `role="system"` (Vertex AI) | On phase transition (for example, `3 to 8 times` in a multi-step call) | Each swap rebuilds the cached preamble once; history does not grow |
-| **Verified caller facts (`FactStore`: name, postal code, ticket ID)** | A `Session state` block inside the same system-instruction update, plus a `<60-token` `call_state` line in each tool result | Updated after key facts are captured | Rides with the card swap |
+| **Agent persona, vocal tone, speaking pace, and language/gender rules** | `setup.systemInstruction`, plus a one-line `vocal_tone` in every tool result | Set once; repeated in every system-instruction update | Preserved across `SlidingWindow`; billed as text input each turn |
+| **Tool schemas (`functionDeclarations`)** | `setup.tools`, then only the current card's tools via `session.send_context_update(tools=[...])` (`google-genai >= 2.32.0`) | On card change (for example, `3 to 8 times` in a multi-step call) | Preserved across `SlidingWindow`; only active schemas billed per turn |
+| **Active conversation phase rules (`Phase 2: KYC Verification`)** | Inside `systemInstruction`, replaced in place: `session.send_context_update(system_instruction="...")` (`google-genai >= 2.32.0`), or `clientContent` with `role="system"` (Vertex AI) | On phase transition (for example, `3 to 8 times` in a multi-step call) | Overwrites previous card in place; survives `SlidingWindow` without growing history |
+| **Verified caller facts (`FactStore`: name, postal code, ticket ID)** | A `Session state` block inside the same system-instruction update, plus a `<60-token` `call_state` line in each tool result | Updated after key facts are captured | Survives `SlidingWindow` even after early audio turns are evicted |
 | **Large reference catalogs or policy docs (`>1,000 tokens`)** | Behind a non-blocking lookup tool (`CallSlots` returning `~25-token` speakable summaries) | Fetched on demand | Zero static prompt tax |
 
 :::note[Why phase cards no longer go in the tail]
-A card placed in history (a `role="user"` turn or a full card inside a tool result) is billed again on every later turn: about `635` extra tokens per card in our 3-swap test (`585 -> 1,214 -> 1,853 -> 2,493` prompt tokens). When `SlidingWindow` compression trims history at `5,000` tokens, the card disappears and the model falls back to the opening greeting (6 of 7 runs). A system-instruction update overwrites the old card, survives compression, and grew only `~65` tokens per swap (`585 -> 647 -> 713 -> 783`). Each swap rebuilds the cached preamble once, which costs far less than carrying every old card. Details: [Pillar 2: Dynamic prompt cards](/gemini-live/optimization/prompt-cards/).
+A card placed in history (a `role="user"` turn or a full card inside a tool result) is billed again on every later turn: about `635` extra tokens per card in our 3-swap test (`585 -> 1,214 -> 1,853 -> 2,493` prompt tokens). When `SlidingWindow` compression trims history at `5,000` tokens, the card disappears and the model falls back to the opening greeting (6 of 7 runs). A system-instruction update overwrites the old card, survives compression, and grew only `~65` tokens per swap (`585 -> 647 -> 713 -> 783`), saving thousands of billed tokens across the call. Details: [Pillar 2: Dynamic prompt cards](/gemini-live/optimization/prompt-cards/).
 :::
 
 ---
@@ -176,7 +166,7 @@ To steer the model across a multi-step call without growing history on every pha
 
 ### Opening the call: a language-neutral Turn-0 stub
 
-Many clients open the call by sending a short text-only user turn on Turn 0 so the model speaks first. Because that opening trigger has zero caller audio in history, `ROLE_SYSTEM` is the only acoustic reference for the greeting: always set `speechConfig.languageCode` explicitly (for example, `"en-IN"`) in `setup` so the opening greeting does not default to the `en-US` studio voice. Do not make that trigger turn a greeting in any language. On a multilingual agent, a stub like `"नमस्ते!"` reads as the caller choosing Hindi: the model skips its introduction and calls the language tool on Turn 0. Send a neutral stage note (`GREETING_STUB` below), and pair it with an opening rule in the first system instruction:
+Many clients open the call by sending a short text-only user turn on Turn 0 so the model speaks first. Because that opening trigger has zero caller audio in history, the setup voice profile (`speechConfig`) is the only acoustic reference for the greeting: always set `speechConfig.languageCode` explicitly (for example, `"en-IN"`) in `setup` so the opening greeting does not default to the `en-US` studio voice. Do not make that trigger turn a greeting in any language. On a multilingual agent, a stub like `"नमस्ते!"` reads as the caller choosing Hindi: the model skips its introduction and calls the language tool on Turn 0. Send a neutral stage note (`GREETING_STUB` below), and pair it with an opening rule in the first system instruction:
 
 ```python
 GREETING_STUB = "(The call has connected. The caller has not spoken yet.)"

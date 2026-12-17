@@ -7,6 +7,7 @@ interface Props {
 }
 
 const { active } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const tabs = [
   {
@@ -14,35 +15,35 @@ const tabs = [
     num: 'All',
     title: 'Overview',
     sub: '4-Pillar Lifecycle',
-    href: '/gemini-live/optimization/',
+    href: `${base}/optimization/`,
   },
   {
     id: 'pillar-1',
     num: 'Pillar 1',
     title: 'Sliding Window',
     sub: '5,000 / 3,500 FIFO',
-    href: '/gemini-live/optimization/sliding-window/',
+    href: `${base}/optimization/sliding-window/`,
   },
   {
     id: 'pillar-2',
     num: 'Pillar 2',
     title: 'Prompt Cards & Tools',
     sub: 'Replace vs. Stack + context_update',
-    href: '/gemini-live/optimization/prompt-cards/',
+    href: `${base}/optimization/prompt-cards/`,
   },
   {
     id: 'pillar-3',
     num: 'Pillar 3',
     title: 'Lossless Fact Pruning',
     sub: '<60-tok FactStore',
-    href: '/gemini-live/optimization/history-pruning/',
+    href: `${base}/optimization/history-pruning/`,
   },
   {
     id: 'pillar-4',
     num: 'Pillar 4',
     title: 'Cached TTS',
     sub: '0-token fixed lines',
-    href: '/gemini-live/optimization/cached-tts/',
+    href: `${base}/optimization/cached-tts/`,
   },
 ];
 ---

@@ -12,7 +12,7 @@ description: Choosing between the Google GenAI SDK, ADK, Pipecat, and LiveKit fo
     <div class="one-minute-cell"><dt>What this page covers</dt><dd>The four ways to connect callers to Gemini Live (raw SDK, Google ADK, Pipecat, LiveKit) and why a native speech model beats a three-service chain.</dd></div>
     <div class="one-minute-cell"><dt>Why it matters</dt><dd>This is the first architecture decision and the hardest to reverse. It also decides whether you get sub-second replies or a 1 to 2 second pause on every turn.</dd></div>
     <div class="one-minute-cell one-minute-number"><dt>The number to remember</dt><dd>A three-stage cascade takes 1,200 to 2,500 ms per turn. The native path stays under a second.</dd></div>
-    <div class="one-minute-cell"><dt>The decision you own</dt><dd>Phone lines and carrier trunks (Pipecat), browser and mobile apps (LiveKit or raw SDK), or multi-agent systems on Google Cloud (Agent Development Kit, ADK).</dd></div>
+    <div class="one-minute-cell"><dt>The decision you own</dt><dd>Match the transport to how calls arrive: direct GenAI SDK for custom microservices, Google ADK for multi-agent workflows on Google Cloud, LiveKit for global WebRTC rooms and SIP, or Pipecat for Python frame-pipeline connectors.</dd></div>
   </dl>
 </aside>
 
@@ -22,18 +22,18 @@ When building a Gemini Live application, your first architectural decision is ho
 
 ## 1. Framework comparison matrix
 
-| Framework | Primary Strength | Transport Layer | Best Use Case |
+| Option | Primary Strength | Transport Layer | Best Use Case |
 | :--- | :--- | :--- | :--- |
-| **Raw `google-genai` SDK** | Zero framework overhead, direct access to every Bidi API field (`send_context_update`, `sessionResumption`, `contextWindowCompression`) | Custom WebSocket / WebRTC | Latency-critical custom gateways, mid-call dynamic prompt cards, and high-concurrency backend services. |
+| **Direct `google-genai` SDK** | Zero framework overhead, immediate access to every Bidi API field (`send_context_update`, `interaction_status`) | Custom WebSocket / WebRTC | Custom backend microservices, Twilio/carrier media-stream gateways, or full control over `sessionResumption` and `contextWindowCompression`. |
 | **Google Agent Development Kit (ADK)** | Built-in `SessionService`, Cloud Trace, evaluation, and multi-agent tool delegation (`mode="single_turn"` / `AgentTool`) | FastAPI WebSocket / `LiveKitRunner` WebRTC | Multi-agent Google Cloud systems where one Live voice root agent delegates inline tasks to specialist text or reasoning agents. |
-| **Pipecat (`pipecat-ai`)** | Frame-based audio pipeline, 40+ telephony & SIP connectors (Twilio, Daily, Plivo, Telnyx) | WebRTC (Daily / LiveKit) & SIP WebSockets | Contact center telephony, SIP trunking, custom DSP filters, and hybrid voice/video pipelines. |
-| **LiveKit Agents** | Production-grade WebRTC SFU, global edge routing, native browser/mobile SDKs | LiveKit WebRTC | Consumer mobile/web apps requiring low-latency WebRTC, room management, and multi-participant audio/video. |
+| **LiveKit Agents** | Production-grade WebRTC SFU, global edge routing, SIP trunking, native browser/mobile SDKs | LiveKit WebRTC & SIP | Consumer mobile/web apps and SIP deployments requiring low-latency WebRTC, room management, and multi-participant audio/video. |
+| **Pipecat (`pipecat-ai`)** | Frame-based Python audio pipeline and prebuilt telephony/DSP connectors | WebRTC & SIP WebSockets | Python pipelines combining custom frame-level DSP filters with prebuilt carrier media-stream adapters. |
 
 ---
 
 ## 2. Native S2S vs. cascaded STT → LLM → TTS inside frameworks
 
-Both Pipecat and LiveKit support two fundamentally different pipeline modes. Make sure you configure the **Native Multimodal / Realtime** node rather than chaining separate STT, LLM, and TTS services:
+Orchestration frameworks support two fundamentally different pipeline modes. Configure the **Native Multimodal / Realtime** node rather than chaining separate STT, LLM, and TTS services:
 
 ### Anti-pattern: The 3-stage cascade
 ```text
@@ -43,7 +43,7 @@ Both Pipecat and LiveKit support two fundamentally different pipeline modes. Mak
 - **Blind to paralinguistics**: Strips tone, hesitation, and emotion before the LLM sees the input.
 - **Triple vendor billing**: Pays separately for ASR per minute, LLM tokens, and TTS characters.
 
-### Recommended: Native Speech-to-Speech (`GeminiMultimodalLiveLLMService`)
+### Recommended: Native Speech-to-Speech
 ```text
 [User Audio (16kHz PCM)] ──► [Gemini Live Bidi WebSocket] ──► [Speaker Audio (24kHz PCM)]
                                          │
@@ -52,6 +52,7 @@ Both Pipecat and LiveKit support two fundamentally different pipeline modes. Mak
 - **Latency**: 400ms to 700ms end-to-end.
 - **Acoustic understanding**: Hears frustration, sarcasm, background noise, and language switches natively.
 - **Single unified stream**: Emits 24kHz audio (`inlineData`), input/output transcriptions, and `toolCall` events over one connection.
+- **Pin `gemini-3.8-live` explicitly in third-party wrappers**: Several open-source realtime adapters (for example `GeminiLiveLLMService` in older `pipecat-ai` releases) default to `gemini-2.5-flash-native-audio-preview-12-2025`, which shuts down on **November 17, 2026**. Always pass `model="gemini-3.8-live"` explicitly.
 
 ### If you keep a cascade: hold the TTS voice steady
 A cascade sends one TTS request per sentence, so each sentence is a fresh generation. With Gemini 3.8 TTS:
@@ -81,7 +82,7 @@ ADK's `Runner.run_live()` wraps `google-genai` `AsyncSession` with session persi
    - Browser and mobile apps over raw WebSockets lack WebRTC jitter buffers and packet-loss concealment. ADK includes an experimental `LiveKitRunner` and `LiveKitToolset` (`pip install "google-adk[livekit]"`, `from google.adk.integrations.livekit import LiveKitRunner`), where LiveKit resamples inbound audio on subscribe (`rtc.AudioStream(track, sample_rate=16000, num_channels=1)`).
    - Avoid older sample bridges that step through `48 kHz` WebRTC frames every 3rd sample (`6`-byte stride) without a `<8 kHz` low-pass filter (which folds `8 to 24 kHz` speech harmonics into metallic aliasing) or hardcode `thinking_budget=0` on Gemini 3.x Live. Keep `RunConfig(save_live_blob=False)` on long calls unless backed by Cloud Storage (enabling `save_live_blob=True` against `InMemoryArtifactService` retains every turn's audio in process memory, despite a stale note in ADK's LiveKit README suggesting `save_live_blob` drains inbound audio).
 4. **Vertex AI Agent Engine (`AdkApp`) requires the experimental preview wrapper for `bidi_stream_query`**:
-   - Standard `vertexai.agent_engines.templates.adk.AdkApp` registers unary/SSE methods only (`bidi_stream_query not found`). Bidirectional streaming on Agent Engine requires `vertexai.preview.reasoning_engines.AdkApp` with `AgentServerMode.EXPERIMENTAL`. For production WebRTC rooms or SIP trunks, host `LiveKitRunner`, Pipecat, or FastAPI + `Runner.run_live()` directly on Cloud Run (`--timeout=3600 --session-affinity`) or GKE.
+   - Standard `vertexai.agent_engines.templates.adk.AdkApp` registers unary/SSE methods only (`bidi_stream_query not found`). Bidirectional streaming on Agent Engine requires `vertexai.preview.reasoning_engines.AdkApp` with `AgentServerMode.EXPERIMENTAL`. For production WebRTC rooms or SIP trunks, host `LiveKitRunner` or FastAPI + `Runner.run_live()` directly on Cloud Run (`--timeout=3600 --session-affinity`) or GKE.
 
 See [Troubleshooting -> Framework & multi-agent orchestration issues](/gemini-live/troubleshooting/#6-framework--multi-agent-orchestration-issues-adk--livekit) for quick symptom-to-fix lookups.
 
@@ -92,4 +93,4 @@ See [Troubleshooting -> Framework & multi-agent orchestration issues](/gemini-li
 While native Speech-to-Speech is the default for 90% of conversational voice agents, two specialized scenarios justify a hybrid or sidecar architecture:
 
 1. **Strict pre-speech compliance filtering**: If a regulated financial or healthcare environment requires inspecting and redacting the exact text transcript *before* the first millisecond of audio is played to the user, you can either use [Pre-speech compliance guardrails (200ms jitter buffer)](/gemini-live/optimization/#pre-speech-compliance-guardrails-200ms-jitter-buffer) on the native stream, or run Gemini Live in `TEXT` output modality paired with an ultra-low-latency streaming TTS.
-2. **Custom cloned brand voices**: If your application mandates a bespoke voice clone not available in the 30+ prebuilt Gemini HD voices, configure `responseModalities: ["TEXT"]` on Gemini Live (preserving native audio input understanding and VAD) and pipe the text output stream into your custom TTS synthesizer.
+2. **Custom brand voices**: Start with native instant voice cloning via `speechConfig.voiceConfig.replicatedVoiceConfig` (a 10 to 20 second clean 24 kHz mono PCM clip keeps `responseModalities: ["AUDIO"]` and full speech-to-speech latency; see [Configuration reference -> Voices and language](/gemini-live/gemini-live-configuration/#voices-and-language)). Reserve `responseModalities: ["TEXT"]` paired with an external streaming TTS engine only when you are contractually required to synthesize through a specific third-party voice vendor.

@@ -13,6 +13,10 @@ hero:
       link: /gemini-live/getting-started/
       icon: right-arrow
       variant: secondary
+    - text: Engineering blog
+      link: /gemini-live/blog/
+      icon: document
+      variant: minimal
     - text: View on GitHub
       link: https://github.com/manishkjs/gemini-live
       icon: external
@@ -25,7 +29,7 @@ import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 The **Gemini Live API** is a stateful, bidirectional streaming API. Open a single WebSocket, stream 16 kHz microphone audio in, and receive 24 kHz generated speech back as it is produced, with built-in turn-taking and barge-in interruption.
 
-This guide covers the wire protocol, client audio engineering, unit economics, and production patterns required to run voice agents reliably at scale. Every page opens with an **In one minute** card written for product managers and solution architects: what the page covers, why it matters, the one number to remember, and the decision it asks you to make.
+This guide covers the wire protocol, client audio engineering, unit economics, evaluation, and production patterns required to run voice agents reliably at scale. Every guide opens with an **In one minute** summary for product and engineering leads: what it covers, why it matters, the key number, and the decision it asks you to make.
 
 ### Start here
 
@@ -78,7 +82,7 @@ This guide covers the wire protocol, client audio engineering, unit economics, a
   <LinkCard
     title="Choosing a framework"
     href="/gemini-live/frameworks/"
-    description="Raw WebSockets vs. Pipecat vs. LiveKit, WebRTC SFU proxies, and native vs. cascade."
+    description="Direct GenAI SDK, Google ADK, WebRTC SFUs, telephony gateways, and native vs. cascade."
   />
 </CardGrid>
 
@@ -108,7 +112,12 @@ This guide covers the wire protocol, client audio engineering, unit economics, a
   <LinkCard
     title="Latency & telemetry"
     href="/gemini-live/latency-and-telemetry/"
-    description="Measure user-perceived TTFB and avoid the 2 ms frame-interval measurement trap."
+    description="Measure split turn latency, pre-warm WebSocket pools, and audit per-turn tokens."
+  />
+  <LinkCard
+    title="Evaluating Gemini Live"
+    href="/gemini-live/evaluation/"
+    description="Run Crawl, Walk, and Run voice evaluations with code graders, LLM judges, and P50/P90."
   />
   <LinkCard
     title="Deployment"
@@ -119,6 +128,11 @@ This guide covers the wire protocol, client audio engineering, unit economics, a
     title="Troubleshooting"
     href="/gemini-live/troubleshooting/"
     description="Decode 1006/1007/1008 close codes, fix echo loops, and recover interrupted greetings."
+  />
+  <LinkCard
+    title="Engineering blog"
+    href="/gemini-live/blog/"
+    description="Measured profiling stories and interactive benchmarks, starting with We Blamed the LLM. It Was the Plumbing."
   />
 </CardGrid>
 

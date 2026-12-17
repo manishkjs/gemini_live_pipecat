@@ -19,12 +19,14 @@ Understanding how Gemini Live bills for streaming audio and multi-turn context i
 
 ## 1. Official Gemini Live API rate card
 
-| Modality / Direction | Tokenization Rate | Gemini 2.5 Flash Native Audio (per 1M) | Gemini 3.1 / 3.8 / 4 Live (per 1M) | Effective Per-Minute Rate (Single Continuous Pass) |
+`gemini-4-live` (AI Studio merged Talker-Only + optional Thinker-Talker), `gemini-3.8-live`, and `gemini-3.8-live-extended-thinking` all share the same published Live API token rates (retiring `gemini-3.1-flash-live-preview` shuts down November 17, 2026 and shared the same text and audio rates; legacy Vertex AI `gemini-live-2.5-flash-native-audio` retires December 13, 2026):
+
+| Modality / Direction | Tokenization Rate | Gemini 4 Live, 3.8 Live & 3.8 Extended Thinking (per 1M) | Legacy Gemini 2.5 Native Audio (per 1M) | Effective Per-Minute Rate on 4 / 3.8 Live (Single Pass) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Text Input** (System prompt, tool declarations, `clientContent`) | Standard BPE tokens | **$0.50 / 1M** | **$0.75 / 1M** | N/A |
+| **Text Input** (System prompt, tool declarations, `clientContent`) | Standard BPE tokens | **$0.75 / 1M** | **$0.50 / 1M** | N/A |
 | **Audio Input** (Caller speech + carried played model audio) | ~25 tok/sec (1,500 tok/min; budget ~27.8 tok/sec / ~1,668 tok/min as a conservative planning figure) | **$3.00 / 1M** | **$3.00 / 1M** | **~$0.0050 / min** (~1,668 tokens/min) |
-| **Video / Image Input** (1 FPS screen/camera frames) | 258 tok / frame | **$3.00 / 1M** | **$1.00 / 1M** *(Gemini 4 Live)* · **$3.00 / 1M** *(3.1/3.8)* | **~$0.0155 / min** on 4 Live (@ 1 FPS = 15,480 tok/min) |
-| **Text Output & Thinking** | Standard BPE tokens | **$2.00 / 1M** | **$4.50 / 1M** | N/A |
+| **Video / Image Input** (1 FPS screen/camera frames) | ~2,000 tok / min on 3.8 Live (published billing rate) | **$1.00 / 1M** | **$3.00 / 1M** | **~$0.002 / min** (published 3.8 video rate) |
+| **Text Output & Thinking** | Standard BPE tokens | **$4.50 / 1M** | **$2.00 / 1M** | N/A |
 | **Audio Output** (Model 24kHz voice response) | ~25 tok/sec (~1,500 tok/min) | **$12.00 / 1M** | **$12.00 / 1M** | **~$0.0180 / min** (~1,500 tokens/min) |
 
 :::note[Why a 1-minute call costs more than $0.023 in practice]
@@ -36,7 +38,7 @@ In a single continuous pass with zero turn-taking, 60 seconds of caller audio in
 ## 2. The multi-turn "Carried Audio Tax" (quadratic growth)
 
 Every time a turn completes (`turnComplete`), the next turn must process:
-1. Your **System Instruction + Tool Declarations** (text input at `$0.50/1M` on 2.5 Native Audio or `$0.75/1M` on 3.1 Flash Live; static tool declarations are billed every turn on 3.x).
+1. Your **System Instruction + Tool Declarations** (text input at `$0.75/1M` on Gemini 3.8 Live, or `$0.50/1M` on legacy 2.5 Native Audio; active tool declarations are billed every turn on 3.x).
 2. **All prior turns' audio and text history** accumulated in the session window.
 3. The **new caller audio** for the current turn.
 
@@ -47,27 +49,63 @@ Every time a turn completes (`turnComplete`), the next turn must process:
 How historical turns are billed depends on how your session manages prior audio across turns:
 
 - **Unpruned Bidirectional Audio Retention (Default on Vertex AI & Google AI Studio)**: When raw audio tokens remain in the active context window, both **caller speech and played model audio** (~25 tok/sec; budget ~27.8 tok/sec for planning) are retained in session history and re-billed as **Audio Input (`$3.00/1M`)** on Turn 2, Turn 3, Turn 4, and beyond (unless the model turn was truncated by a caller barge-in). Over a 10-minute call (60 turns at 6 turns/min), an unmanaged session re-reads hundreds of thousands of historical tokens, pushing the effective cost from **$0.031/min** to **$0.178/min**.
-- **Transcript Collapse / Lossless Pruning**: When historical turns are collapsed into compact text transcripts or structured facts (via [Lossless History Pruning](/gemini-live/optimization/#pillar-3-lossless-history-pruning--session-rotation)), historical context drops in token volume by **90%+** and shifts from the **$3.00/1M** audio tier to the **$0.50/1M–$0.75/1M** text tier (`$0.50/1M` on 2.5 Native Audio, `$0.75/1M` on 3.1 Flash Live).
+- **Transcript Collapse / Lossless Pruning**: When historical turns are collapsed into compact text transcripts or structured facts (via [Lossless History Pruning](/gemini-live/optimization/#pillar-3-lossless-history-pruning--session-rotation)), historical context drops in token volume by **90%+** and shifts from the **$3.00/1M** audio tier to the **$0.75/1M** text tier on Gemini 3.8 Live (`$0.50/1M` on legacy 2.5 Native Audio).
 
 ---
 
-## 3. What is NOT cached in Gemini Live
+## 3. Implicit prefix caching by model generation
 
-A common misconception is that implicit prompt caching automatically discounts your system prompt and audio history by 75% to 90% on every turn.
+Whether streaming audio turns get an automatic cache discount depends on which Live model generation you run:
 
-:::caution[Implicit Caching Limitations on Live WebSockets]
-In the Live WebSocket pipeline, **streaming audio turns do not receive implicit cache hit discounts**. Every token in your active `systemInstruction`, `tools` array, and unpruned conversation history is billed at the standard input rate on every single turn.
+- **Gemini 2.5 & 3.x Live (`2.5-flash-native-audio`, `3.1`, `3.8-live`)**: Zero implicit cache discount.
+- **Gemini Live 1 & Duplex 1 (`gemini-live-1`, `gemini-live-duplex-1`)**: **Automatic implicit context caching at a 95% discount** (`0.05x` base input rate) with zero storage fee and no explicit cache creation calls.
+
+### Official public caching contract (`gemini-live-1` & `gemini-live-duplex-1`)
+
+| Model | Minimum input tokens | Cache discount | Storage fee |
+| :--- | :--- | :--- | :--- |
+| Gemini 4 text models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`) | `4,096` | 95% (all tiers) | None |
+| `gemini-live-1` | **Automatic (session prefix)** | 95% (Standard; implicit only) | None |
+| `gemini-live-duplex-1` | **Automatic (thinking tokens)** | 95% (Standard; implicit only) | None |
+
+Standard published `gemini-live-1` rates are **$0.75/1M** text input (**$0.0375/1M** cached), **$3.00/1M** audio input (**$0.15/1M** cached), **$1.00/1M** image/video input, **$4.50/1M** text/thought output, and **$12.00/1M** audio output.
+
+### Empirical 1-minute `gemini-live-1` benchmark (5 starting prompt tiers)
+
+In live 6-turn benchmarks on `gemini-live-1` (10 s turn spacing, voice `Aoede`, `thinking_level=minimal`, `context_window_compression` set to `16,000 / 12,800`, strictly cold Turn 1 per tier, priced at published standard rates; normalized total uses the `1.609¢` mean output cost across all 5 runs):
+
+| Starting tier | T1 -> T6 prompt (tok) | T2 cached (tok) | T2 hit % | 6-turn hit % | Input cost | Output cost | Raw total | Norm. total | Median TTFB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Tiny (`~1.5k`)** | 1,529 -> 2,324 | `0` | 0.0% | 0.0% | **1.218¢** | 1.910¢ | **3.128¢** | **2.828¢** | 375 ms |
+| **Mid 1 (`~5.3k`)** | 5,302 -> 6,044 | `3,109` | 57.1% | 45.7% | 1.608¢ | 1.642¢ | 3.249¢ | 3.217¢ | 386 ms |
+| **Unaligned (`~7.4k`)** | 7,390 -> 8,138 | `3,109` | 41.3% | 33.3% | **2.620¢** | 1.346¢ | **3.966¢** | **4.229¢** | **423 ms** |
+| **Mid 2 (`~9.4k`)** | 9,418 -> 10,102 | `7,205` | 75.4% | 61.6% | 1.917¢ | 1.547¢ | 3.465¢ | 3.527¢ | 375 ms |
+| **Large (`~13.5k`)** | 13,509 -> 14,290 | `11,301` | 82.7% | 67.8% | 2.310¢ | 1.601¢ | 3.911¢ | 3.919¢ | 383 ms |
+
+Key observations from the benchmark:
+- **Discrete `~4,096`-token step-ups with a `~2,048`-token uncached tail:** Cached tokens stepped up cleanly by `+4,096` (`3,109 -> 7,205 -> 11,301`), leaving roughly the newest `~2,048` tokens uncached on every turn. Sitting right below a step (`~7.4k`) was the most expensive and slowest tier (`2.620¢` input, `423 ms`), whereas crossing into `~9.4k` cut input cost by **26.8%** (`-41.4%` per warm turn) and kept median TTFB flat at `375 ms`. Even `~13.5k` (`3.911¢`) finished cheaper than `~7.4k` (`3.966¢`).
+- **Keep tiny prompts tiny:** Never pad prompts under `~2,200` tokens (`~1.5k` uncached at `1.218¢` input is still the cheapest tier). Only enrich prompts already near `~7k–8k` with genuinely useful static context (FAQs, policy tables, few-shot examples).
+- **Note on `minimal` thinking:** Even with `thinking_level=minimal`, `gemini-live-1` still emitted `~230–415` thought tokens per turn (`1,378–2,490` across 6 turns, billed at `$4.50/1M`).
+
+### Five production rules for `gemini-live-1` caching ("The Laminated Manual")
+
+1. **Keep static context at the top, dynamic state at the tail:** Put immutable instructions, FAQs, few-shot examples, and tool schemas at the front of `system_instruction` in a fixed order. Never put timestamps, request IDs, or turn counters in `system_instruction`; append all dynamic state strictly at the tail via new turns or tool responses.
+2. **Canonicalize tool JSON schemas and avoid mid-call prefix swaps:** Recursively sort JSON Schema object keys and `required` arrays so identical tool sets always serialize to the exact same token prefix. Avoid mid-call `context_update` prefix swaps on `gemini-live-1`.
+3. **Raise `SlidingWindow` compression to `16,000 / 12,800` on `gemini-live-1`:** Trimming at `5,000` tokens when a prompt starts above `5,000` tokens thrashes the front of history on every turn and freezes cache at the first block. See [Pillar 1: Sliding-Window Compression](/gemini-live/optimization/sliding-window/).
+4. **Default `thinking_level` to `minimal` for lowest latency:** Use `minimal` / unset on `gemini-live-1` unless a turn requires deeper reasoning (`gemini-live-duplex-1` requires `low`, `medium`, or `high`).
+5. **Treat caching as a seatbelt, not a magic coupon:** Implicit caching never discounts spoken audio output or thoughts (the `~2.7–3.0¢/min` output floor still applies). Its real payoff is flattening rich, multi-minute enterprise agents: `~3.47¢/min` vs. `~5.94¢/min` uncached on a `9.4k` session (`-42%`), and `~3.91¢/min` vs. `~7.85¢/min` uncached on a `13.5k` session (`-50%`).
+
+:::caution[Zero Implicit Cache Discount on Gemini 2.5 & 3.x Live]
+On **Gemini 2.5 and 3.x Live** (`gemini-3.8-live`, retiring `3.1`, legacy `2.5-flash-native-audio`), streaming audio turns report `cached_content_token_count = 0` and do **not** receive implicit cache hit discounts. Every active token in `systemInstruction`, `tools`, and unpruned history is billed at `1.0x` on every turn, and you cannot attach an explicit cache to a Live session. On those models, keep your root prompt + active tools compact (`~500` tokens via [Dynamic Prompt Cards](/gemini-live/optimization/prompt-cards/)) and trim history early at `5,000 / 3,500`:
+- A bloated **4,500-token system prompt + tool schema** costs `$0.003375` *per turn* at `$0.75/1M` (`$0.00225` on legacy 2.5 at `$0.50/1M`), totaling `$0.061` across an 18-turn (3-minute) call just to re-read static text.
+- Averaging **~500 tokens** via [Dynamic Prompt Cards](/gemini-live/optimization/prompt-cards/) cuts that prompt re-billing to `$0.007` per 3-minute call on `gemini-3.8-live` (`$0.0045` on legacy 2.5).
 :::
-
-Because there is no automatic cache discount on live WebSocket turns:
-- A bloated **4,500-token system prompt + tool schema** costs `$0.003375` *per turn* at the Gemini 3.1 Flash Live text rate (`$0.75/1M`; `$0.00225` per turn on 2.5 Native Audio at `$0.50/1M`). Across an 18-turn (3-minute) call, you pay for 81,000 text input tokens (`$0.061` on 3.1 Flash Live, `$0.041` on 2.5 Native Audio) just to re-read static instructions.
-- Keeping your active prompt + tool definitions averaging **~500 tokens** via [Dynamic Prompt Cards](/gemini-live/optimization/#pillar-2-dynamic-prompt-cards--phase-gates-the-silent-conductor) cuts prompt re-billing to `$0.007` per 3-minute call on 3.1 Flash Live (`$0.0045` on 2.5 Native Audio).
 
 ---
 
 ## 4. Enterprise TCO: Optimized vs. Unoptimized vs. Offshore BPO
 
-When evaluating Gemini Live for high-volume contact centers, compare the total per-minute run rate (modelled at Gemini 3.1 Flash Live text rates) against both unoptimized configurations (4.5k prompt, 6 turns/min, unpruned audio) and offshore contact-center labor ($0.02 to $0.03/min):
+When evaluating Gemini Live for high-volume contact centers, compare the total per-minute run rate (modelled at Gemini 3.8 Live text and audio rates) against both unoptimized configurations (4.5k prompt, 6 turns/min, unpruned audio) and offshore contact-center labor ($0.02 to $0.03/min):
 
 | Call Duration | Unmanaged Duplex Session (4.5k prompt, unpruned audio) | Optimized Live Session (JIT Cards + Audio Pruning + 5k Window) | Savings |
 | :--- | :--- | :--- | :--- |

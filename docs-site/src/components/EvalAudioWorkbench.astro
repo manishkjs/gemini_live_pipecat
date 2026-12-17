@@ -1,0 +1,550 @@
+---
+/**
+ * EvalAudioWorkbench: Pure-Astro interactive audio & Crawl/Walk/Run showcase
+ * - Uses real ffmpeg-measured 20-bar RMS peak profiles for each 16 kHz MP3 clip
+ * - Consistent semantic color: Green = caller speech across all Walk clips; Blue = Gemini Live assistant
+ * - Full playing state feedback: aria-pressed, "Stop" button label swap, animated speaking ring on Run card
+ */
+interface Props {
+  mode: 'cwr-cards' | 'crawl' | 'walk' | 'run';
+}
+const { mode } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+// Measured 20-bar normalized RMS peaks from public/audio/eval/{clean,background-speech,phone-line}.mp3
+const barsClean = [4, 26, 24, 34, 22, 29, 17, 28, 18, 17, 23, 16, 15, 10, 5, 4, 7, 23, 27, 21];
+const barsNoisy = [10, 26, 25, 34, 22, 29, 17, 28, 18, 18, 23, 16, 16, 14, 15, 12, 13, 23, 27, 21];
+const barsPhone = [4, 26, 18, 31, 21, 33, 16, 34, 17, 16, 19, 14, 17, 6, 5, 4, 6, 25, 32, 17];
+---
+
+{mode === 'cwr-cards' && (
+  <div class="eaw-cwr not-content" role="region" aria-label="Crawl, Walk, and Run overview">
+    <div class="eaw-cwr-item">
+      <div class="eaw-cwr-head">Crawl</div>
+      <div class="eaw-cwr-wave" aria-hidden="true">
+        <svg viewBox="0 0 180 50">
+          {barsClean.slice(0, 16).map((h, i) => (
+            <line x1={14 + i * 9.8} y1={25 - h / 2.2} x2={14 + i * 9.8} y2={25 + h / 2.2} class="eaw-g" />
+          ))}
+        </svg>
+      </div>
+      <div class="eaw-cwr-sub">Clean generated audio</div>
+      <p>Play one clean, repeatable request against your agent.</p>
+    </div>
+
+    <div class="eaw-cwr-item">
+      <div class="eaw-cwr-head">Walk</div>
+      <div class="eaw-cwr-wave" aria-hidden="true">
+        <svg viewBox="0 0 180 50">
+          {barsNoisy.slice(0, 16).map((h, i) => (
+            <line x1={14 + i * 9.8} y1={25 - h / 2.2} x2={14 + i * 9.8} y2={25 + h / 2.2} class={i >= 12 ? 'eaw-m' : 'eaw-g'} />
+          ))}
+        </svg>
+      </div>
+      <div class="eaw-cwr-sub">Realistic audio</div>
+      <p>Test the same request with crosstalk or phone-line compression.</p>
+    </div>
+
+    <div class="eaw-cwr-item">
+      <div class="eaw-cwr-head">Run</div>
+      <div class="eaw-cwr-wave" aria-hidden="true">
+        <svg viewBox="0 0 180 50">
+          {[8, 16, 22, 14, 8].map((h, i) => (
+            <line x1={16 + i * 7} y1={16 - h / 2.3} x2={16 + i * 7} y2={16 + h / 2.3} class="eaw-g" />
+          ))}
+          {[10, 18, 24, 16, 10].map((h, i) => (
+            <line x1={62 + i * 7} y1={34 - h / 2.3} x2={62 + i * 7} y2={34 + h / 2.3} class="eaw-b" />
+          ))}
+          {[8, 18, 22, 12, 8].map((h, i) => (
+            <line x1={108 + i * 7} y1={16 - h / 2.3} x2={108 + i * 7} y2={16 + h / 2.3} class="eaw-g" />
+          ))}
+          {[10, 20, 18, 12].map((h, i) => (
+            <line x1={144 + i * 7} y1={34 - h / 2.3} x2={144 + i * 7} y2={34 + h / 2.3} class="eaw-b" />
+          ))}
+        </svg>
+      </div>
+      <div class="eaw-cwr-sub">Multi-turn conversation</div>
+      <p>Connect a second Gemini Live session as an independent caller.</p>
+    </div>
+  </div>
+)}
+
+{mode === 'crawl' && (
+  <div class="eaw-crawl not-content" data-audio-group>
+    <div class="eaw-crawl-box">
+      <div class="eaw-kicker">Acoustic test clip (clean speech)</div>
+      <div class="eaw-quote">&ldquo;Every long voice call has a hidden cost.&rdquo;</div>
+      <div class="eaw-sub-note">Fixed 16 kHz input so prompt and model diffs are apples-to-apples.</div>
+    </div>
+    <div class="eaw-mid-arrow" aria-hidden="true">&rarr;</div>
+    <div class="eaw-crawl-box">
+      <div class="eaw-kicker">16 kHz PCM input audio</div>
+      <svg viewBox="0 0 220 42" class="eaw-wave-svg" aria-hidden="true">
+        {barsClean.map((h, i) => (
+          <line x1={8 + i * 10.6} y1={21 - h / 2.1} x2={8 + i * 10.6} y2={21 + h / 2.1} class="eaw-g" />
+        ))}
+      </svg>
+      <button type="button" class="eaw-play-btn" data-play-src={`${base}/audio/eval/clean.mp3`} data-default-label="Play clean clip" aria-pressed="false">
+        <span class="eaw-play-ico" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><polygon points="3,2 14,8 3,14"/></svg>
+        </span>
+        <span data-play-lbl>Play clean clip</span>
+      </button>
+    </div>
+  </div>
+)}
+
+{mode === 'walk' && (
+  <div class="eaw-walk not-content" data-audio-group role="region" aria-label="Compare Clean, Background speech, and Phone line caller audio">
+    <div class="eaw-walk-card">
+      <svg viewBox="0 0 200 44" class="eaw-wave-svg" aria-hidden="true">
+        {barsClean.map((h, i) => (
+          <line x1={6 + i * 9.8} y1={22 - h / 2.1} x2={6 + i * 9.8} y2={22 + h / 2.1} class="eaw-g" />
+        ))}
+      </svg>
+      <button type="button" class="eaw-play-btn" data-play-src={`${base}/audio/eval/clean.mp3`} data-default-label="Clean audio" aria-pressed="false">
+        <span class="eaw-play-ico" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><polygon points="3,2 14,8 3,14"/></svg>
+        </span>
+        <span data-play-lbl>Clean audio</span>
+      </button>
+      <div class="eaw-walk-note">16 kHz close-mic baseline</div>
+    </div>
+
+    <div class="eaw-walk-card">
+      <svg viewBox="0 0 200 44" class="eaw-wave-svg" aria-hidden="true">
+        {barsNoisy.map((h, i) => (
+          <line x1={6 + i * 9.8} y1={22 - h / 2.1} x2={6 + i * 9.8} y2={22 + h / 2.1} class={i >= 13 && i <= 16 ? 'eaw-m' : 'eaw-g'} />
+        ))}
+      </svg>
+      <button type="button" class="eaw-play-btn" data-play-src={`${base}/audio/eval/background-speech.mp3`} data-default-label="Background speech" aria-pressed="false">
+        <span class="eaw-play-ico" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><polygon points="3,2 14,8 3,14"/></svg>
+        </span>
+        <span data-play-lbl>Background speech</span>
+      </button>
+      <div class="eaw-walk-note">Overlapping second voice crosstalk</div>
+    </div>
+
+    <div class="eaw-walk-card">
+      <svg viewBox="0 0 200 44" class="eaw-wave-svg" aria-hidden="true">
+        {barsPhone.map((h, i) => (
+          <line x1={6 + i * 9.8} y1={22 - h / 2.1} x2={6 + i * 9.8} y2={22 + h / 2.1} class="eaw-g-soft" />
+        ))}
+      </svg>
+      <button type="button" class="eaw-play-btn" data-play-src={`${base}/audio/eval/phone-line.mp3`} data-default-label="Phone line" aria-pressed="false">
+        <span class="eaw-play-ico" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><polygon points="3,2 14,8 3,14"/></svg>
+        </span>
+        <span data-play-lbl>Phone line</span>
+      </button>
+      <div class="eaw-walk-note">300–3,400 Hz &mu;-law telephony</div>
+    </div>
+  </div>
+)}
+
+{mode === 'run' && (
+  <div class="eaw-run not-content" data-audio-group data-run-card role="region" aria-label="Simulated caller and assistant dual-session call">
+    <div class="eaw-run-nodes">
+      <div class="eaw-run-actor" data-run-actor="caller">
+        <span class="eaw-run-ico eaw-run-ico--mint" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round">
+            <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
+          </svg>
+        </span>
+        <div class="eaw-run-title">Simulated caller</div>
+        <div class="eaw-run-sub">Gemini Live (resampled to 16 kHz)</div>
+      </div>
+
+      <div class="eaw-run-arrows" aria-hidden="true">&#8644;</div>
+
+      <div class="eaw-run-actor" data-run-actor="assistant">
+        <span class="eaw-run-ico eaw-run-ico--blue" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round">
+            <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
+          </svg>
+        </span>
+        <div class="eaw-run-title">Assistant</div>
+        <div class="eaw-run-sub">Gemini Live + your tools</div>
+      </div>
+    </div>
+
+    <div class="eaw-run-events">
+      <span class="eaw-ev">realtimeInput</span>
+      <span class="eaw-ev">toolCall</span>
+      <span class="eaw-ev">interrupted</span>
+      <span class="eaw-ev">usageMetadata</span>
+    </div>
+
+    <button type="button" class="eaw-run-play" data-play-src={`${base}/audio/eval/run-sample.mp3`} data-default-label="Play walkthrough clip" aria-pressed="false">
+      <span class="eaw-run-circle" aria-hidden="true">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><polygon points="4,2 14,8 4,14"/></svg>
+      </span>
+      <span data-play-lbl>Play walkthrough clip</span>
+    </button>
+  </div>
+)}
+
+<script>
+  const PLAY_SVG =
+    '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><polygon points="3,2 14,8 3,14"/></svg>';
+  const STOP_SVG =
+    '<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>';
+
+  let sharedAudio: HTMLAudioElement | null = null;
+  let activeBtn: HTMLButtonElement | null = null;
+
+  function setPlayingVisual(btn: HTMLButtonElement | null, playing: boolean) {
+    if (!btn) return;
+    btn.classList.toggle('is-playing', playing);
+    btn.setAttribute('aria-pressed', playing ? 'true' : 'false');
+    const ico = btn.querySelector('.eaw-play-ico, .eaw-run-circle, .cs-play-dot');
+    if (ico) ico.innerHTML = playing ? STOP_SVG : PLAY_SVG;
+    const lbl = btn.querySelector<HTMLElement>('[data-play-lbl]');
+    if (lbl) {
+      const def = btn.dataset.defaultLabel || lbl.dataset.orig || lbl.textContent || 'Play';
+      if (!lbl.dataset.orig) lbl.dataset.orig = def;
+      lbl.textContent = playing ? 'Stop' : lbl.dataset.orig;
+    }
+    const runCard = btn.closest<HTMLElement>('[data-run-card]');
+    if (runCard) {
+      runCard.classList.toggle('is-live', playing);
+      if (playing) {
+        runCard.dataset.speaker = 'caller';
+      } else {
+        delete runCard.dataset.speaker;
+      }
+    }
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-play-src]').forEach((btn) => {
+    if (btn.dataset.audioBound === '1') return;
+    btn.dataset.audioBound = '1';
+    btn.addEventListener('click', () => {
+      const src = btn.dataset.playSrc;
+      if (!src) return;
+
+      if (!sharedAudio) {
+        sharedAudio = new Audio();
+        sharedAudio.preload = 'none';
+        sharedAudio.addEventListener('timeupdate', () => {
+          const rc = activeBtn?.closest<HTMLElement>('[data-run-card]');
+          if (rc && sharedAudio) {
+            rc.dataset.speaker = sharedAudio.currentTime < 3.0 ? 'caller' : 'assistant';
+          }
+        });
+        sharedAudio.addEventListener('ended', () => {
+          setPlayingVisual(activeBtn, false);
+          activeBtn = null;
+        });
+      }
+
+      if (activeBtn === btn && !sharedAudio.paused) {
+        sharedAudio.pause();
+        setPlayingVisual(btn, false);
+        activeBtn = null;
+        return;
+      }
+
+      setPlayingVisual(activeBtn, false);
+      activeBtn = btn;
+      sharedAudio.src = src;
+      sharedAudio.currentTime = 0;
+      setPlayingVisual(btn, true);
+      sharedAudio.play().catch(() => {
+        setPlayingVisual(btn, false);
+        activeBtn = null;
+      });
+    });
+  });
+</script>
+
+<style>
+  .eaw-cwr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.15rem;
+    margin: 1.4rem 0 2rem;
+    text-align: center;
+  }
+
+  .eaw-cwr-head {
+    font-size: 0.94rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+    margin-bottom: 0.6rem;
+  }
+
+  .eaw-cwr-wave {
+    background: var(--gl-surface-soft);
+    border: 1px solid var(--gl-card-border);
+    border-radius: 12px;
+    padding: 0.65rem 0.6rem;
+    margin-bottom: 0.65rem;
+  }
+
+  .eaw-cwr-wave svg,
+  .eaw-wave-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  .eaw-cwr-sub {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+    margin-bottom: 0.2rem;
+  }
+
+  .eaw-cwr-item p {
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--gl-text-muted);
+  }
+
+  .eaw-g { stroke: var(--gl-green-text); stroke-width: 2.3; stroke-linecap: round; }
+  .eaw-g-soft { stroke: var(--gl-green-text); stroke-width: 2.3; stroke-linecap: round; opacity: 0.72; }
+  .eaw-b { stroke: var(--sl-color-accent); stroke-width: 2.3; stroke-linecap: round; }
+  .eaw-m { stroke: var(--gl-text-muted); stroke-width: 2.3; stroke-linecap: round; opacity: 0.6; }
+
+  .eaw-crawl {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr);
+    align-items: stretch;
+    gap: 0.75rem;
+    margin: 1.4rem 0 1.75rem;
+  }
+
+  .eaw-crawl-box {
+    background: var(--gl-surface-soft);
+    border: 1px solid var(--gl-card-border);
+    border-radius: 14px;
+    padding: 1.05rem 1.15rem;
+    min-height: 132px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.45rem;
+  }
+
+  .eaw-kicker {
+    font-size: 0.76rem;
+    color: var(--gl-text-muted);
+  }
+
+  .eaw-quote {
+    font-size: 0.96rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+    line-height: 1.4;
+  }
+
+  .eaw-sub-note {
+    font-size: 0.76rem;
+    color: var(--gl-text-muted);
+  }
+
+  .eaw-mid-arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--gl-text-muted);
+    font-size: 1.1rem;
+  }
+
+  .eaw-play-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.4rem 0.72rem;
+    min-height: 36px;
+    border-radius: 8px;
+    border: 1px solid var(--gl-card-border);
+    background: var(--gl-card-bg-elevated);
+    color: var(--gl-text-primary);
+    font-size: 0.81rem;
+    font-weight: 550;
+    cursor: pointer;
+    align-self: flex-start;
+    transition: border-color 0.14s ease, color 0.14s ease;
+  }
+
+  @media (max-width: 640px) {
+    .eaw-play-btn {
+      min-height: 42px;
+      padding: 0.48rem 0.85rem;
+    }
+  }
+
+  .eaw-play-btn:hover,
+  .eaw-play-btn.is-playing {
+    border-color: var(--sl-color-accent);
+    color: var(--gl-blue-text);
+  }
+
+  .eaw-play-ico {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .eaw-walk {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+    margin: 1.4rem 0 1.75rem;
+  }
+
+  .eaw-walk-card {
+    background: var(--gl-surface-soft);
+    border: 1px solid var(--gl-card-border);
+    border-radius: 14px;
+    padding: 0.95rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.62rem;
+  }
+
+  .eaw-walk-note {
+    font-size: 0.75rem;
+    color: var(--gl-text-muted);
+  }
+
+  .eaw-run {
+    background: var(--gl-surface-soft);
+    border: 1px solid var(--gl-card-border);
+    border-radius: 16px;
+    padding: 1.5rem 1.25rem;
+    margin: 1.4rem 0 1.75rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1rem;
+  }
+
+  .eaw-run-nodes {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2rem;
+    flex-wrap: wrap;
+  }
+
+  .eaw-run-actor {
+    text-align: center;
+  }
+
+  .eaw-run-ico {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 0.45rem;
+    transition: box-shadow 0.2s ease;
+  }
+
+  .eaw-run-ico--mint {
+    background: var(--gl-green-bg);
+    border: 1px solid var(--gl-green-border);
+    color: var(--gl-green-text);
+  }
+
+  .eaw-run-ico--blue {
+    background: var(--gl-blue-bg);
+    border: 1px solid var(--gl-blue-border);
+    color: var(--gl-blue-text);
+  }
+
+  .eaw-run.is-live[data-speaker='caller'] .eaw-run-ico--mint {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--gl-green-text) 20%, transparent);
+    animation: eaw-pulse 1.4s ease-in-out infinite;
+  }
+
+  .eaw-run.is-live[data-speaker='assistant'] .eaw-run-ico--blue {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--sl-color-accent) 20%, transparent);
+    animation: eaw-pulse 1.4s ease-in-out infinite;
+  }
+
+  @keyframes eaw-pulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.07); }
+  }
+
+  .eaw-run-title {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .eaw-run-sub {
+    font-size: 0.74rem;
+    color: var(--gl-text-muted);
+  }
+
+  .eaw-run-arrows {
+    font-size: 1.3rem;
+    color: var(--gl-text-muted);
+  }
+
+  .eaw-run-events {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.4rem;
+  }
+
+  .eaw-ev {
+    font-family: var(--sl-font-mono);
+    font-size: 0.71rem;
+    color: var(--gl-text-secondary);
+    background: var(--gl-card-bg-elevated);
+    border: 1px solid var(--gl-card-border);
+    padding: 0.16rem 0.5rem;
+    border-radius: 6px;
+  }
+
+  .eaw-run-play {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    border: none;
+    background: transparent;
+    color: var(--gl-text-primary);
+    font-size: 0.85rem;
+    font-weight: 550;
+    cursor: pointer;
+    min-height: 40px;
+    padding: 0.25rem 0.6rem;
+  }
+
+  .eaw-run-circle {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    background: var(--gl-btn-dark-bg);
+    color: var(--gl-btn-dark-fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  @media (max-width: 720px) {
+    .eaw-cwr,
+    .eaw-crawl,
+    .eaw-walk {
+      grid-template-columns: 1fr;
+    }
+    .eaw-mid-arrow {
+      transform: rotate(90deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .eaw-run.is-live .eaw-run-ico {
+      animation: none !important;
+    }
+  }
+</style>

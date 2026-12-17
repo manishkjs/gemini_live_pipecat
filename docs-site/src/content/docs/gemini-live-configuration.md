@@ -32,16 +32,16 @@ before the handshake completes; all other frames follow `setupComplete`.
 | --- | --- | --- |
 | `setup` | **First frame only**, alone, before anything else | N/A |
 | `clientContent` | Explicit turn-based input or context injection; interrupts active output when `turnComplete: true` | Yes |
-| `realtimeInput` | Continuous audio, video, or activity signals | Yes (user turns) |
+| `realtimeInput` | Continuous audio, video, activity signals, or `audioStreamEnd: true` when muting/pausing the mic | Yes (user turns) |
 | `toolResponse` | The result of a function the model requested via `toolCall` | Yes |
-| `contextUpdate` | Mid-call replacement of `systemInstruction`, the declared `tools`, or both via `session.send_context_update()` (`google-genai >= 2.32.0`; also accepts `context_update` on the wire) | No. It overwrites the setup values in place and invalidates the prefix cache |
+| `contextUpdate` | Mid-call replacement of `systemInstruction`, the declared `tools`, or both via `session.send_context_update()` (`google-genai >= 2.32.0`; also accepts `context_update` on the wire) | No. It overwrites the setup values in place |
 
 ### Server -> client
 
 | Frame | What it tells you | Act on it by |
 | --- | --- | --- |
 | `setupComplete` | Handshake acknowledged (`sessionId` assigned) | Start sending input and log `sessionId` |
-| `serverContent` | Streamed output + turn signals (`generationComplete`, `turnComplete`, `interrupted`) | Play audio; on `interrupted`, flush the playout queue. Advance the turn and unmute the mic on `turnComplete`, not `generationComplete` (see below) |
+| `serverContent` | Streamed output + turn signals (`generationComplete`, `turnComplete`, `interrupted`, and `interactionStatus` on `gemini-3.8-live-extended-thinking`) | Play audio; on `interrupted`, flush the playout queue. Advance the turn on `turnComplete` (and wait for `interactionStatus: "IDLE"` on extended-thinking sessions; see below) |
 | `toolCall` | The model wants to invoke one or more functions | Execute functions and reply with `toolResponse` |
 | `toolCallCancellation` | Cancel in-flight tool calls after user barge-in | Abort matching tool IDs and do not send their responses |
 | `usageMetadata` | Token accounting for the turn (`promptTokenCount`, `responseTokenCount`, modality details) | Record once on `turnComplete` for cost and context tracking |
@@ -58,14 +58,17 @@ Sent once at session start. Most fields last for the life of the socket. Two can
 
 | Field | Sets | Notes |
 | --- | --- | --- |
-| `model` | The Live model identifier | Vertex requires `projects/.../locations/.../publishers/google/models/...` |
-| `systemInstruction` | The agent's persona and base rules | Replaceable mid-call: `session.send_context_update(system_instruction="...")` (`google-genai >= 2.32.0`) or `clientContent` with `role="system"` (Vertex AI). Each update replaces the whole instruction and rebuilds the prefix cache, so update at stage transitions rather than on every turn. See [Pillar 2: Dynamic prompt cards](/gemini-live/optimization/prompt-cards/) |
+| `model` | The Live model identifier | `gemini-4-live` (AI Studio merged Talker-Only + optional `low`/`medium`/`high` Thinker-Talker, extended voice library), `gemini-3.8-live` (default low-latency GA), or `gemini-3.8-live-extended-thinking` (background reasoning). Vertex requires `projects/.../locations/.../publishers/google/models/...` |
+| `systemInstruction` | The agent's persona and base rules | Replaceable mid-call: `session.send_context_update(system_instruction="...")` (`google-genai >= 2.32.0`) or `clientContent` with `role="system"` (Vertex AI). Each update makes the server process the session again from the top and can slow the next reply, so update at stage transitions rather than on every turn. See [Pillar 2: Dynamic prompt cards](/gemini-live/optimization/prompt-cards/) |
 | `generationConfig.responseModalities` | `["AUDIO"]` **or** `["TEXT"]` | Never pass both (`["AUDIO","TEXT"]` closes with code `1007`) |
 | `generationConfig.speechConfig` | Prebuilt or replicated voice + BCP-47 language | Voice names are **case-sensitive** (`Aoede`, not `aoede`). Always set `languageCode` explicitly (omitting it on Vertex AI falls back to `en-US`). See [Voices and language](#voices-and-language) |
 | `generationConfig.temperature` | Sampling temperature | Leave unset (`1.0`) or keep `0.7` to `1.0` for audio output. Leave `topK` and `topP` unset. See [Sampling](#sampling-for-audio-output) |
-| `generationConfig.thinkingConfig` | Reasoning level | Depends on the model. See [Thinking config by model](#thinking-config-by-model) |
-| `tools` | Function declarations | Set `behavior: "NON_BLOCKING"` for async tools. Replaceable mid-call with `session.send_context_update(tools=[...])` (or `tools=[]` to clear all tools) in `google-genai >= 2.32.0`. See [Tools & function calling](/gemini-live/tools/) |
+| `generationConfig.thinkingConfig` | Reasoning level | Omit on `gemini-3.8-live`; configurable on `gemini-3.8-live-extended-thinking`. See [Thinking config by model](#thinking-config-by-model) |
+| `generationConfig.enableAffectiveDialog` | Emotion-aware vocal delivery | Supported on `gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, and legacy `2.5` |
+| `proactivity` | `{ "proactiveAudio": true }` | Lets the model stay quiet on unaddressed background remarks. Supported on `gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, and legacy `2.5` |
+| `tools` | Function declarations | Set `behavior: "NON_BLOCKING"` for async tools on `3.8` (mandatory for all custom tools on `gemini-3.8-live-extended-thinking`). Replaceable mid-call with `session.send_context_update(tools=[...])` (or `tools=[]` to clear all tools) in `google-genai >= 2.32.0`. See [Tools & function calling](/gemini-live/tools/) |
 | `realtimeInputConfig.automaticActivityDetection` | Server VAD thresholds | Sensitivity, `silenceDurationMs`, `prefixPaddingMs` |
+| `realtimeInputConfig.turnCoverage` | Which media segments enter the turn | Default is `TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO` on `3.8` (and `TURN_INCLUDES_ONLY_ACTIVITY` on legacy `2.5`). Avoid `TURN_INCLUDES_ALL_INPUT` (forwards silent inactivity and inflates audio token billing) |
 | `outputAudioTranscription` | Text transcript of model speech | `{}` to enable. On Vertex AI, add `languageCodes` (see [Response modalities and transcription](#response-modalities-and-transcription)) |
 | `inputAudioTranscription` | Text transcript of user speech | `{}` to enable. On Vertex AI, add `languageCodes` |
 | `sessionResumption` | Transparent reconnect across 10 to 15 min rotations | `{}` to enable, or `{"handle": "..."}` when reconnecting |
@@ -76,8 +79,8 @@ For a complete `setup` payload with production values, see [Getting started -> W
 ## Voices and language
 
 - **Prebuilt voice (`voiceName`)**: Pass a prebuilt voice name in `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`. Names are **case-sensitive**; an invalid casing closes the connection with `1007` during setup. On 8 kHz telephony trunks (`mulaw`), higher-pitched female voices such as `Aoede` are more prone to dropping into a deeper chest register after nasal fillers or low-energy words; steadier voices such as `Kore` or `Despina` hold their timbre better across 8 kHz downsampling.
-- **How `speechConfig.languageCode` selects the studio voice sample**: On the server, the pair `(voiceName, speechConfig.languageCode)` selects a `~224 to 239`-token studio audio recording and places it in `ROLE_SYSTEM` ahead of your `systemInstruction`. Even though consumer documentation notes that native audio models can pick a language automatically, omitting `speechConfig.languageCode` on Vertex AI falls back to the `en-US` studio recording. Passing a bare language code without a region (`"en"`, `"hi"`) or a regional Indic code that has no dedicated prebuilt studio voice entry (`bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `or-IN`, `pa-IN`, `as-IN`, `ur-IN`) also falls back to `en-US`.
-- **Anchoring Indian and multilingual voices from Turn 1**: Set `speechConfig.languageCode` explicitly to `"en-IN"` (or `"hi-IN"`, `"mr-IN"`, `"ta-IN"`, `"te-IN"`). Setting `"en-IN"` loads the Indian-accented studio voice sample from the first word of Turn 1 while still allowing the model to switch fluidly into Hindi, Hinglish, or regional languages mid-call when the caller speaks them.
+- **Why `speechConfig.languageCode` governs the Turn-1 accent**: In tests on Vertex AI (`gemini-3.8-live`), `(voiceName, speechConfig.languageCode)` sets the Turn-1 accent baseline: omitting `speechConfig.languageCode`, passing a bare language code without a region (`"en"`, `"hi"`), or passing a regional Indic code that has no dedicated prebuilt studio voice preset (`bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `or-IN`, `pa-IN`, `as-IN`, `ur-IN`) produced an `en-US` accent on Turn 1 even when `systemInstruction` requested Indian English.
+- **Anchoring Indian and multilingual voices from Turn 1**: Set `speechConfig.languageCode` explicitly to `"en-IN"` (or `"hi-IN"`, `"mr-IN"`, `"ta-IN"`, `"te-IN"`). Setting `"en-IN"` establishes an Indian-accented voice from the first word of Turn 1 while still allowing the model to switch fluidly into Hindi, Hinglish, or regional languages mid-call when the caller speaks them.
 - **Custom voice cloning (`replicatedVoiceConfig` / `voicekey_`)**: When a prebuilt voice does not match your regional accent or brand speaker target, record a 10 to 25 second clean 24 kHz mono 16-bit PCM (`audio/pcm;rate=24000`) reference clip in a quiet room by a single speaker **speaking in a lively, natural conversational tone** (avoid flat script reading — the model copies cadence as well as timbre). Pass `speechConfig.voiceConfig.replicatedVoiceConfig` on Vertex AI `gemini-3.8-live`, or pass a stateless `voicekey_...` (minted with `VoicesService.CreateVoice`, `store=False`) inside `speechConfig.voiceConfig.voice` on AI Studio `gemini-4-live`.
 - **Single-speaker**: Native audio output uses a single voice per session.
 
@@ -107,16 +110,16 @@ Warm, natural everyday human conversation on a phone call — close-mic, spontan
 
 ## Voice-activity detection (VAD)
 
-Automatic server VAD is enabled by default and configurable under `realtimeInputConfig.automaticActivityDetection`:
+Automatic server VAD is enabled by default and configurable under `realtimeInputConfig.automaticActivityDetection`. Unset sensitivity defaults differ by API surface (`START_SENSITIVITY_HIGH` on the Gemini Developer API vs. `START_SENSITIVITY_LOW` on Vertex AI), so pin all four fields explicitly in `setup`:
 
-| Knob | Effect | Production default |
-| --- | --- | --- |
-| `startOfSpeechSensitivity` | How eagerly speech onset triggers | `START_SENSITIVITY_HIGH` |
-| `endOfSpeechSensitivity` | How eagerly a pause ends the user turn | `END_SENSITIVITY_LOW` |
-| `silenceDurationMs` | Silence required before the turn is considered complete | `500` (`350` to `800` depending on workload) |
-| `prefixPaddingMs` | How much detected speech the server needs before it commits to start-of-speech. Lower values catch shorter sounds | `200` (keep `200` to `300`) |
+| Knob | Effect | Clean web / headset mic | Noisy telephony / PSTN |
+| --- | --- | --- | --- |
+| `startOfSpeechSensitivity` | How eagerly speech onset triggers | `START_SENSITIVITY_HIGH` | `START_SENSITIVITY_LOW` |
+| `endOfSpeechSensitivity` | How eagerly a pause ends the user turn | `END_SENSITIVITY_LOW` | `END_SENSITIVITY_LOW` |
+| `silenceDurationMs` | Silence required before the turn is considered complete | `500` (`350` to `400` on close-mic transactional bots) | `600` to `800` (`1200` when collecting long digit strings or addresses) |
+| `prefixPaddingMs` | How much detected speech the server needs before it commits to start-of-speech. Lower values catch shorter sounds | `200` (keep `200` to `300`) | `200` to `300` |
 
-If your client manages push-to-talk or custom local endpointing, set `automaticActivityDetection.disabled: true` and send explicit `activityStart` and `activityEnd` signals inside `realtimeInput`.
+If your client manages push-to-talk or custom local endpointing, set `automaticActivityDetection.disabled: true` and send explicit `activityStart` and `activityEnd` signals inside `realtimeInput`. When a caller mutes or pauses their microphone with automatic VAD enabled, send `realtimeInput: { "audioStreamEnd": true }` once so buffered server audio flushes cleanly without waiting for trailing silence frames.
 
 :::caution[Spelled names and emails need a short `prefixPaddingMs`]
 A spoken letter ("S", "A", "C") lasts roughly 250 to 450 ms. With `prefixPaddingMs: 600`, a single letter never reaches the start-of-speech threshold, so letters drop out of names and email addresses spelled one at a time. Keep `prefixPaddingMs` at `200` to `300` ms on any flow that collects spelled input.
@@ -143,7 +146,7 @@ For the full list of prompt patterns that break native audio (silence rules, XML
 Audio tokens need sampling diversity. With greedy decoding (`temperature: 0` or `topK: 1`) or low-temperature sampling (`temperature <= 0.3`), a post-tool reply can get stuck in a ~20-second droning or buzzing loop on `gemini-3.8-live`:
 
 1. **Text and audio finish at different times**: When a tool result contains a long formal string (for example, a person's name followed by a corporate title), the audio head finishes speaking the natural question in ~3 seconds with rising prosody, while the text stream (`outputTranscription`) keeps emitting the remaining title words.
-2. **Trailing silence blocks end-of-turn**: While those remaining text tokens flush, the audio head outputs 4 to 5 seconds of near-silence. Because the model's end-of-turn token (`<eos>`) relies on joint text-and-audio token prediction, the model never emits `<eos>` when the text stream ends inside a silent audio window, so `turnComplete` never arrives.
+2. **Trailing silence blocks end-of-turn**: While those remaining text tokens flush, the audio head outputs 4 to 5 seconds of near-silence. Because end-of-turn detection relies on joint text-and-audio prediction, the model fails to finish the turn when the text stream ends inside a silent audio window, so `turnComplete` never arrives.
 3. **Greedy limit-cycle hum**: With no text tokens left to condition on and `temperature: 0` / `topK: 1` forcing the single highest-probability continuation token at every step, the audio head locks into a self-reinforcing nasal murmur (*"Mmmmm..."*) near the voice's fundamental pitch (~187 to 200 Hz in one measured cloned-voice session) that grows louder for ~20 seconds until the server's turn-length cap cuts it off.
 
 Leave `temperature` unset (default `1.0`) or between `0.7` and `1.0`, and leave `topK` and `topP` unset so the model uses its native sampling distribution. Get consistent wording from your prompt and from concise, conversational `*_say` fields in tool results (without long titles or parenthetical codes), not from greedy sampling.
@@ -152,16 +155,18 @@ Leave `temperature` unset (default `1.0`) or between `0.7` and `1.0`, and leave 
 
 | Model | What to send | Why |
 | --- | --- | --- |
-| `gemini-4-live` (AI Studio merged) | Omit `thinkingConfig` or set `thinkingLevel: "minimal"` for fast Talker-Only; set `"low"`, `"medium"`, or `"high"` for Thinker-Talker async reasoning | Single model dynamically routes by thinking effort. When `low`/`medium`/`high` is active, track `interactionStatus` (`IN_PROGRESS` -> `IDLE`), declare tools `NON_BLOCKING`, and omit `FunctionResponse.scheduling` (`1007` if set). Also supports 40 new preset voices (`Fola`, `Arlo`, ...), regional Extended Voice Library IDs (`en-in-*`, `hi-in-*`), and `proactivity: { proactiveAudio: true }` |
-| `gemini-3.8-live` (base) | Omit `thinkingConfig` | The base model does not take `thinkingLevel`. Reasoning is served by the separate `-thinking` model variants |
-| `gemini-3.1-flash-live-preview` and other 3.1 thinking models | `thinkingConfig: { "thinkingLevel": "minimal" }` | Lowest reasoning overhead and the fastest first audio byte |
-| Gemini 2.5 native audio | `thinkingConfig: { "thinkingBudget": 0 }` to turn reasoning off | 2.5 uses a numeric budget |
+| `gemini-3.8-live` (GA default) | Omit `thinkingConfig` | Operates at minimal reasoning overhead by default for the fastest first audio byte; rejects `thinkingLevel` |
+| `gemini-3.8-live-extended-thinking` (GA) | `thinkingConfig: { "thinkingLevel": "low" \| "medium" \| "high", "includeThoughts": false }` | Multi-step background reasoning while speaking (`includeThoughts: true` optional when inspecting thought summaries); defaults to `"high"` if omitted and requires `behavior: "NON_BLOCKING"` on all custom tools |
+| `gemini-3.1-flash-live-preview` *(retiring Nov 17, 2026)* | `thinkingConfig: { "thinkingLevel": "minimal" }` | Legacy preview setting; migrate to `gemini-3.8-live` |
+| `gemini-live-2.5-flash-native-audio` *(retiring Dec 13, 2026 on Vertex AI)* | `thinkingConfig: { "thinkingBudget": 0 }` to turn reasoning off | Legacy 2.5 uses a numeric token budget |
 
 Never send the 2.5-style `thinkingBudget: 0` to a Gemini 3.x model. The API rejects a request that carries both fields, and on models that accept the budget alone, multi-step tool calls copy parameters less reliably.
 
 ## Turn signals: `generationComplete` vs `turnComplete`
 
-The server generates audio faster than real time (about 4x) and sends `generationComplete` as soon as the last audio chunk is generated, while the caller is still hearing the reply. `turnComplete` arrives when the turn is really over. Advance your state machine, end the turn in your UI, and unmute the microphone on `turnComplete`. Gating on `generationComplete` clips the end of the reply or lets the caller's echo interrupt it.
+The server generates audio faster than real time (about 4x) and sends `generationComplete` as soon as the last audio chunk is generated, while the caller is still hearing the reply. `turnComplete` arrives when the spoken turn is over. Advance your state machine, end the turn in your UI, and unmute the microphone on `turnComplete` rather than `generationComplete` (gating on `generationComplete` clips the end of the reply or lets speaker echo interrupt it).
+
+On **`gemini-3.8-live-extended-thinking`**, background reasoning and `NON_BLOCKING` tool work can continue across spoken utterances. Inspect `serverContent.interactionStatus` (`"IN_PROGRESS"` vs. `"IDLE"`) in addition to `turnComplete`: do not treat an extended-thinking workflow as finished until `interactionStatus` returns `"IDLE"`.
 
 ## Response modalities and transcription
 
@@ -204,7 +209,7 @@ If your speech stack accepts a custom vocabulary or phrase hints, leave out sing
 | --- | --- |
 | **Media resolution** | Lowering resolution for video or screenshare frames reduces input token consumption. |
 | **Context window compression** | Firing sliding-window eviction at `5,000` tokens (`targetTokens: 3500`) flushes stale carried audio (`$3.00/1M` tokens for caller + played model speech) before it compounds across turns. |
-| **Thinking level (`minimal`)** | On Gemini 3.1 Flash Live, `thinkingConfig.thinkingLevel: "minimal"` keeps reasoning output tokens (`$4.50/1M`) low and shortens time to first audio while keeping tool calls accurate. Omit `thinkingConfig` on base `gemini-3.8-live` (see [Thinking config by model](#thinking-config-by-model)). |
+| **Thinking configuration** | Base `gemini-3.8-live` runs at minimal reasoning overhead with `thinkingConfig` omitted. When using `gemini-3.8-live-extended-thinking`, set `thinkingConfig.thinkingLevel: "low"` if you want bounded reasoning token spend (`$4.50/1M`) rather than the server default `"high"` (see [Thinking config by model](#thinking-config-by-model)). |
 
 :::note
 Wire protocol fields use `camelCase` (`responseModalities`, `thinkingConfig`), whereas the Python `google-genai` SDK accepts `snake_case` equivalents (`response_modalities`, `thinking_config`).

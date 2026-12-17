@@ -1,0 +1,44 @@
+---
+/**
+ * Light-first theme provider: always defaults to pure-white light mode on first visit
+ * (even when OS prefers dark), while honoring explicit user dark-mode selection.
+ */
+---
+
+<script is:inline>
+  window.StarlightThemeProvider = (() => {
+    const stored =
+      typeof localStorage !== 'undefined' ? localStorage.getItem('starlight-theme') : null;
+    const theme = stored === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = theme;
+    return {
+      getTheme() {
+        return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      },
+      setTheme(next) {
+        const resolved = next === 'dark' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = resolved;
+        try {
+          localStorage.setItem('starlight-theme', resolved);
+        } catch {
+          // Ignore storage errors
+        }
+        this.updatePickers(resolved);
+      },
+      updatePickers(next) {
+        const resolved = next === 'dark' ? 'dark' : 'light';
+        document.querySelectorAll('[data-gl-theme-toggle]').forEach((btn) => {
+          btn.setAttribute('aria-pressed', resolved === 'dark' ? 'true' : 'false');
+          btn.setAttribute(
+            'aria-label',
+            resolved === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
+          );
+          btn.setAttribute(
+            'title',
+            resolved === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
+          );
+        });
+      },
+    };
+  })();
+</script>

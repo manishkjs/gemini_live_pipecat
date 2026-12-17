@@ -1,0 +1,325 @@
+---
+/**
+ * BlogGreetingGuardSequence: Interactive animated speech-bubble duel showing how a caller's
+ * reflex "Hello?" cancels Cascade greetings twice (0.5 s, 2.1 s -> 4.93 s) vs the Guard (~1.0 s).
+ * Locked min-height guarantees 0px layout shift on mode toggle.
+ */
+---
+
+<div class="bgg-card not-content" data-bgg>
+  <div class="bgg-bar">
+    <span class="bgg-title">What Happens 200 ms After a Human Picks Up</span>
+    <div class="bgg-controls">
+      <div class="bgg-toggle" role="tablist" aria-label="Pickup guard mode">
+        <button type="button" role="tab" aria-selected="true" tabindex="0" class="bgg-tab is-active" data-bgg-mode="before">
+          Before (4.93 s)
+        </button>
+        <button type="button" role="tab" aria-selected="false" tabindex="-1" class="bgg-tab" data-bgg-mode="after">
+          After: Guard (~1.0 s)
+        </button>
+      </div>
+      <button type="button" class="bgg-replay" data-bgg-replay>Play pickup</button>
+    </div>
+  </div>
+
+  <div class="bgg-body" data-bgg-state="before">
+    <p class="bgg-caption" data-bgg-caption aria-live="polite">
+      Without a pickup shield, saying "Hello?" 200 ms after answering cancels Greeting #1 at 0.5 s. Saying "Hello?" again into dead air cancels Greeting #2 at 2.1 s, leaving 4.93 seconds of silence.
+    </p>
+
+    <div class="bgg-stage">
+      <!-- BEFORE SEQUENCE -->
+      <div class="bgg-seq bgg-seq--before">
+        <div class="bgg-row" style="--d: 0ms;">
+          <span class="bgg-time">0.0 s</span>
+          <span class="bgg-pill bgg-pill--blue">Bot</span>
+          <span class="bgg-msg">Starts preparing greeting #1 (&ldquo;Hi, thanks for...&rdquo;)</span>
+        </div>
+        <div class="bgg-row" style="--d: 170ms;">
+          <span class="bgg-time">0.2 s</span>
+          <span class="bgg-pill bgg-pill--amber">Caller</span>
+          <span class="bgg-msg">Picks up phone: <strong>&ldquo;Hello?&rdquo;</strong> &rarr; trips voice interruption</span>
+        </div>
+        <div class="bgg-row is-error" style="--d: 340ms;">
+          <span class="bgg-time">0.5 s</span>
+          <span class="bgg-pill bgg-pill--red">Aborted #1</span>
+          <span class="bgg-msg">Greeting #1 discarded mid-sentence. Bot starts over (#2).</span>
+        </div>
+        <div class="bgg-row is-error" style="--d: 510ms;">
+          <span class="bgg-time">2.1 s</span>
+          <span class="bgg-pill bgg-pill--red">Aborted #2</span>
+          <span class="bgg-msg">Caller says <strong>&ldquo;Hello?&rdquo;</strong> into silence &rarr; discards #2, restarts #3.</span>
+        </div>
+        <div class="bgg-row is-error" style="--d: 680ms;">
+          <span class="bgg-time">4.93 s</span>
+          <span class="bgg-pill bgg-pill--red">First word</span>
+          <span class="bgg-msg"><strong>3.93 seconds wasted</strong> before the caller hears a word.</span>
+        </div>
+      </div>
+
+      <!-- AFTER SEQUENCE -->
+      <div class="bgg-seq bgg-seq--after">
+        <div class="bgg-row" style="--d: 0ms;">
+          <span class="bgg-time">0.0 s</span>
+          <span class="bgg-pill bgg-pill--blue">Shield on</span>
+          <span class="bgg-msg">Bot starts greeting #1; pickup gate holds inbound audio (2.5 s safety max).</span>
+        </div>
+        <div class="bgg-row" style="--d: 180ms;">
+          <span class="bgg-time">0.2 s</span>
+          <span class="bgg-pill bgg-pill--amber">Caller</span>
+          <span class="bgg-msg">Picks up phone: <strong>&ldquo;Hello?&rdquo;</strong> &rarr; absorbed cleanly by the shield (0 restarts).</span>
+        </div>
+        <div class="bgg-row is-good" style="--d: 360ms;">
+          <span class="bgg-time">1.0 s</span>
+          <span class="bgg-pill bgg-pill--green">First word</span>
+          <span class="bgg-msg">Bot audio begins playing cleanly in one shot: <strong>&ldquo;Hi, how can I help?&rdquo;</strong></span>
+        </div>
+        <div class="bgg-row is-good" style="--d: 540ms;">
+          <span class="bgg-time">1.01 s</span>
+          <span class="bgg-pill bgg-pill--green">Gate open</span>
+          <span class="bgg-msg">Shield swings open the millisecond speech starts &rarr; natural barge-in live.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-bgg]').forEach((root) => {
+    const body = root.querySelector<HTMLElement>('[data-bgg-state]');
+    const caption = root.querySelector<HTMLElement>('[data-bgg-caption]');
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-bgg-mode]'));
+    const replay = root.querySelector<HTMLButtonElement>('[data-bgg-replay]');
+
+    const CAPTIONS: Record<string, string> = {
+      before:
+        'Without a pickup shield, saying "Hello?" 200 ms after answering cancels Greeting #1 at 0.5 s. Saying "Hello?" again into dead air cancels Greeting #2 at 2.1 s, leaving 4.93 seconds of silence.',
+      after:
+        'Holding the door closed for up to 2.5 seconds until the first greeting starts playing eliminates all restarts (~1.0 s to first word), then immediately opens the gate for natural barge-in.',
+    };
+
+    function replayRows() {
+      const rows = root.querySelectorAll<HTMLElement>('.bgg-row');
+      for (const row of rows) {
+        row.classList.remove('is-pop');
+        void row.offsetWidth;
+        row.classList.add('is-pop');
+      }
+    }
+
+    function setMode(mode: string) {
+      if (body) body.dataset.bggState = mode;
+      if (caption) caption.textContent = CAPTIONS[mode] ?? CAPTIONS.before;
+      for (const tab of tabs) {
+        const active = tab.dataset.bggMode === mode;
+        tab.classList.toggle('is-active', active);
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        tab.setAttribute('tabindex', active ? '0' : '-1');
+      }
+      replayRows();
+    }
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => {
+        const mode = tab.dataset.bggMode;
+        if (mode) setMode(mode);
+      });
+      tab.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const target = tabs[(idx + 1) % tabs.length];
+        if (target?.dataset.bggMode) {
+          target.focus();
+          setMode(target.dataset.bggMode);
+        }
+      });
+    });
+
+    replay?.addEventListener('click', replayRows);
+    replayRows();
+  });
+</script>
+
+<style>
+  .bgg-card {
+    margin: 1.4rem 0 1.4rem;
+    border-radius: 16px;
+    border: 1px solid var(--gl-card-border);
+    background: var(--gl-card-bg-elevated);
+    overflow: hidden;
+  }
+
+  .bgg-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.72rem 1rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+    background: var(--gl-surface-soft);
+  }
+
+  .bgg-title {
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--gl-text-primary);
+  }
+
+  .bgg-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .bgg-toggle {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+  }
+
+  .bgg-tab {
+    min-height: 36px;
+    padding: 0.3rem 0.62rem;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--gl-text-muted);
+    font-size: 0.77rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .bgg-tab.is-active {
+    background: var(--gl-card-bg-elevated);
+    border-color: var(--gl-card-border);
+    color: var(--gl-text-primary);
+    font-weight: 600;
+  }
+
+  .bgg-replay {
+    min-height: 36px;
+    padding: 0.3rem 0.68rem;
+    border-radius: 7px;
+    border: none;
+    background: var(--gl-btn-dark-bg);
+    color: var(--gl-btn-dark-fg);
+    font-size: 0.76rem;
+    font-weight: 550;
+    cursor: pointer;
+  }
+
+  .bgg-body {
+    padding: 1.1rem 1.2rem 1.2rem;
+    min-height: 405px;
+  }
+
+  .bgg-caption {
+    margin: 0 0 0.95rem;
+    font-size: 0.87rem;
+    line-height: 1.56;
+    color: var(--gl-text-secondary);
+    min-height: 4.2rem;
+  }
+
+  .bgg-stage {
+    padding: 0.95rem;
+    min-height: 296px;
+    border-radius: 12px;
+    border: 1px solid var(--sl-color-hairline);
+    background-color: var(--gl-surface-soft);
+    background-image: radial-gradient(var(--gl-dot-color) 1px, transparent 1px);
+    background-size: 16px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .bgg-body[data-bgg-state='after'] .bgg-seq--before,
+  .bgg-body[data-bgg-state='before'] .bgg-seq--after {
+    display: none;
+  }
+
+  .bgg-seq {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .bgg-row {
+    display: grid;
+    grid-template-columns: 52px 88px minmax(0, 1fr);
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.56rem 0.74rem;
+    border-radius: 9px;
+    background: var(--gl-card-bg-elevated);
+    border: 1px solid var(--gl-card-border);
+    font-size: 0.8rem;
+    color: var(--gl-text-secondary);
+  }
+
+  .bgg-row.is-error {
+    border-color: var(--gl-red-border);
+    background: var(--gl-red-bg);
+  }
+
+  .bgg-row.is-good {
+    border-color: var(--gl-green-border);
+    background: var(--gl-green-bg);
+  }
+
+  .bgg-row.is-pop {
+    animation: bgg-slide 0.38s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0ms) both;
+  }
+
+  @keyframes bgg-slide {
+    from { opacity: 0; transform: translateY(7px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .bgg-time {
+    font-family: var(--sl-font-mono);
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--gl-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bgg-pill {
+    display: inline-flex;
+    justify-content: center;
+    padding: 0.14rem 0.44rem;
+    border-radius: 6px;
+    font-size: 0.71rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .bgg-pill--blue { background: var(--gl-blue-bg); color: var(--gl-blue-text); border: 1px solid var(--gl-blue-border); }
+  .bgg-pill--amber { background: var(--gl-amber-bg); color: var(--gl-amber-text); border: 1px solid var(--gl-amber-border); }
+  .bgg-pill--red { background: var(--gl-red-bg); color: var(--gl-red-text); border: 1px solid var(--gl-red-border); }
+  .bgg-pill--green { background: var(--gl-green-bg); color: var(--gl-green-text); border: 1px solid var(--gl-green-border); }
+
+  @media (max-width: 640px) {
+    .bgg-tab,
+    .bgg-replay {
+      min-height: 40px;
+    }
+    .bgg-stage {
+      min-height: 0;
+    }
+    .bgg-row {
+      grid-template-columns: 46px 80px minmax(0, 1fr);
+      font-size: 0.75rem;
+      gap: 0.4rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bgg-row.is-pop {
+      animation: none;
+    }
+  }
+</style>

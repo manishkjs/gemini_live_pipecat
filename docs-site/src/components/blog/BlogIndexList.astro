@@ -1,0 +1,279 @@
+---
+/**
+ * BlogIndexList: Clean, airy editorial blog index matching the site's light-first design system.
+ */
+interface BlogPostSummary {
+  slug: string;
+  date: string;
+  readTime: string;
+  tag: string;
+  title: string;
+  summary: string;
+  metrics: ReadonlyArray<{ value: string; label: string }>;
+}
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+const POSTS: readonly BlogPostSummary[] = [
+  {
+    slug: `${base}/blog/we-blamed-the-llm-it-was-the-plumbing/`,
+    date: 'December 2026',
+    readTime: '9 min read',
+    tag: 'Performance & Telephony',
+    title: 'We Blamed the LLM. It Was the Plumbing.',
+    summary:
+      'Gemini Live returned first audio in ~300 ms. Almost all of our 6.7 seconds of cold delay, 1.16 seconds of warm lag, 4.93-second phone pickups, and deaf quiet phone lines came from non-model plumbing. Here are all 10 fixes, with 9 interactive visualizers.',
+    metrics: [
+      { value: '1.65 ms', label: 'Warm Live setup (702x)' },
+      { value: '2.07 ms', label: 'Warm Cascade setup (357x)' },
+      { value: '126 / 156', label: 'Quiet phone frames recovered' },
+      { value: '~300 ms', label: 'Browser connect (~7x)' },
+    ],
+  },
+];
+---
+
+<section class="bl-wrap not-content" aria-label="Engineering blog posts">
+  <div class="bl-hero">
+    <p class="bl-sub">
+      Measured profiling studies, architecture teardowns, and production lessons from running real-time Gemini Live, Cascade, and PSTN telephony voice stacks.
+    </p>
+  </div>
+
+  <div class="bl-grid">
+    {POSTS.map((post) => (
+      <article class="bl-card">
+        <div class="bl-meta">
+          <span class="bl-tag">{post.tag}</span>
+          <span class="bl-dot" aria-hidden="true">&middot;</span>
+          <span>{post.date}</span>
+          <span class="bl-dot" aria-hidden="true">&middot;</span>
+          <span>{post.readTime}</span>
+        </div>
+
+        <h2 class="bl-card-title">
+          <a href={post.slug} class="bl-card-link">
+            {post.title}
+          </a>
+        </h2>
+
+        <p class="bl-card-summary">{post.summary}</p>
+
+        <div class="bl-metrics">
+          {post.metrics.map((metric) => (
+            <div class="bl-metric">
+              <span class="bl-metric-val">{metric.value}</span>
+              <span class="bl-metric-lbl">{metric.label}</span>
+            </div>
+          ))}
+        </div>
+
+        <div class="bl-footer">
+          <a href={post.slug} class="bl-read-btn">
+            Read the full engineering breakdown
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14" /><path d="M12 5l7 7-7 7" />
+            </svg>
+          </a>
+          <a href={`${base}/latency-and-telemetry/`} class="bl-related-link">
+            Related: Latency &amp; pre-warming guide
+          </a>
+        </div>
+      </article>
+    ))}
+  </div>
+</section>
+
+<style>
+  .bl-wrap {
+    max-width: 56rem;
+    margin: 0 auto;
+    padding: 0.75rem 0 3rem;
+  }
+
+  .bl-hero {
+    padding-bottom: 2rem;
+    margin-bottom: 2rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+  }
+
+  .bl-kicker {
+    display: inline-block;
+    font-size: 0.76rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--gl-blue-text);
+    background: var(--gl-blue-bg);
+    border: 1px solid var(--gl-blue-border);
+    padding: 0.22rem 0.6rem;
+    border-radius: 999px;
+    margin-bottom: 0.9rem;
+  }
+
+  .bl-h1 {
+    margin: 0 0 0.7rem;
+    font-size: clamp(2rem, 3.2vw, 2.55rem);
+    font-weight: 540;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    color: var(--gl-text-primary);
+  }
+
+  .bl-sub {
+    margin: 0;
+    max-width: 44rem;
+    font-size: 1.03rem;
+    line-height: 1.65;
+    color: var(--gl-text-secondary);
+  }
+
+  .bl-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+  }
+
+  .bl-card {
+    background: var(--gl-card-bg-elevated);
+    border: 1px solid var(--gl-card-border);
+    border-radius: 16px;
+    padding: 1.75rem 1.85rem;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .bl-card:hover {
+    border-color: var(--gl-track-border);
+    box-shadow: var(--gl-shadow);
+  }
+
+  .bl-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.8125rem;
+    color: var(--gl-text-muted);
+    margin-bottom: 0.85rem;
+  }
+
+  .bl-tag {
+    font-weight: 550;
+    color: var(--gl-green-text);
+    background: var(--gl-green-bg);
+    border: 1px solid var(--gl-green-border);
+    padding: 0.16rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+  }
+
+  .bl-dot {
+    opacity: 0.5;
+  }
+
+  .bl-card-title {
+    margin: 0 0 0.75rem;
+    font-size: clamp(1.32rem, 2vw, 1.62rem);
+    font-weight: 540;
+    letter-spacing: -0.022em;
+    line-height: 1.28;
+  }
+
+  .bl-card-link {
+    color: var(--gl-text-primary);
+    text-decoration: none;
+  }
+
+  .bl-card-link:hover {
+    color: var(--sl-color-accent);
+  }
+
+  .bl-card-summary {
+    margin: 0 0 1.35rem;
+    font-size: 0.965rem;
+    line-height: 1.68;
+    color: var(--gl-text-secondary);
+  }
+
+  .bl-metrics {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.75rem;
+    padding: 1rem;
+    border-radius: 12px;
+    background: var(--gl-surface-soft);
+    border: 1px solid var(--sl-color-hairline);
+    margin-bottom: 1.35rem;
+  }
+
+  .bl-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+  }
+
+  .bl-metric-val {
+    font-size: 1.12rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--gl-text-primary);
+  }
+
+  .bl-metric-lbl {
+    font-size: 0.76rem;
+    line-height: 1.35;
+    color: var(--gl-text-muted);
+  }
+
+  .bl-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.85rem;
+  }
+
+  .bl-read-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.56rem 1.05rem;
+    border-radius: 8px;
+    background: var(--gl-btn-dark-bg);
+    color: var(--gl-btn-dark-fg);
+    font-size: 0.86rem;
+    font-weight: 550;
+    text-decoration: none;
+    transition: opacity 0.14s ease;
+  }
+
+  .bl-read-btn:hover {
+    opacity: 0.88;
+  }
+
+  .bl-related-link {
+    font-size: 0.835rem;
+    color: var(--gl-text-muted);
+    text-decoration: none;
+  }
+
+  .bl-related-link:hover {
+    color: var(--sl-color-accent);
+  }
+
+  @media (max-width: 780px) {
+    .bl-metrics {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .bl-card {
+      padding: 1.25rem;
+    }
+  }
+
+  @media (max-width: 480px) {
+    .bl-metrics {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

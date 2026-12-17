@@ -1,11 +1,11 @@
 ---
-name: gemini-live-external
+name: gemini-live
 description: >-
-  Customer-safe and public GitHub documentation guide for building production
-  voice-to-voice (V2V) AI agents with the Gemini Live API (Gemini 4 Live,
-  Gemini 3.8 Live, and Gemini 3.8 Live Extended Thinking, plus migration notes
-  for 2.5 and 3.1).
-  Covers all 25 architectural domains: bidirectional WebSocket protocol and
+  Production engineering guide for building, debugging, and optimizing real-time
+  voice-to-voice (V2V) AI agents with the Gemini Live API (Gemini Live 1,
+  Gemini Live Duplex 1, Gemini 4 Live, Gemini 3.8 Live, and Gemini 3.8 Live
+  Extended Thinking, plus migration notes for 2.5 and 3.1).
+  Covers all 27 architectural domains: bidirectional WebSocket protocol and
   compatibility guards, STT/TTS cascaded routing, IAM and local SSH tunneling,
   duplex media-gateway VAD and receive-loop invariants, diagnostic ring buffers,
   latency formulas, non-blocking tool calling with asyncio cancellation shields
@@ -16,15 +16,17 @@ description: >-
   7 counter-intuitive truths), Cloud Run deployment, ephemeral client tokens,
   Web Audio AudioWorklet isolation and 5-layer noise/crosstalk isolation,
   onTurnComplete 300ms debounce, prompt engineering, greeting recovery, Silent
-  Conductor UI navigation, framework trade-offs across integration options, and
-  multi-tier Voice QA. Use ONLY when authoring external customer-facing guides,
-  public GitHub documentation, or docs-site artifacts. For all internal workflows,
-  use gemini-live-internal.
+  Conductor UI navigation, framework trade-offs across integration options,
+  multi-tier Voice QA, non-model voice infrastructure & PSTN telephony plumbing
+  optimizations (boot warmup, process-shared ONNX pools, single-flight OAuth +
+  reusable TLS contexts, RAM-cached voice assets, narrowband PSTN denoiser
+  auto-bypass, pickup greeting shields, persistent telephony pools, and parallel
+  browser connect), and Gemini Live 1 & Duplex 1 automatic 95%-discount implicit
+  prefix caching (4,096-token step-up benchmarks, Laminated Manual prompt rules,
+  canonicalized tool schemas, and 16,000/12,800 compression). Use whenever building, debugging, reviewing, or optimizing real-time voice or multimodal agents on the Gemini Live API.
 ---
 
-# Gemini Live API Production Engineering Reference (Complete 25-Section Handbook)
-
-> **Skill Routing Rule**: Use `gemini-live-external` **only** when generating external customer-facing documentation, public GitHub repository content, or `docs-site/` files. For all internal engineering, debugging, benchmarking, and analysis, always use **`gemini-live-internal`**.
+# Gemini Live API Production Engineering Reference (Complete 27-Section Handbook)
 
 ---
 
@@ -66,11 +68,16 @@ When building on **Gemini 4 Live** or **Gemini 3.8 Live** (or migrating from ret
    - `gemini-4-live` supports **40 new preset voices** (`Fola`, `Arlo`, `Cleo`, `Zuri`, etc., organized by context such as Call Center, Concierge, Podcast, Storyteller, Tutor, Professional), the **30 classic Gemini voices** (`Aoede`, `Puck`, `Kore`, `Charon`, `Fenrir`, ...), and regional **Extended Voice Library** IDs returned by `client.voices.list(language_code=[...])` (such as `en-in-concierge-2` or `hi-in-advisor-1`), all passed directly via `PrebuiltVoiceConfig(voice_name=...)`.
    - **AI Studio Voice Cloning on `gemini-4-live`**: Pass a stateless **`voicekey_...`** (minted via `VoicesService.CreateVoice` with `store=False`) in `SpeechConfig(voice_config=VoiceConfig(voice=voice_key), language_code=...)`. This works natively across both Talker-Only and Thinker-Talker (`low`/`medium`/`high`) with `Proactive Audio` on eligible paid tiers (when `generation_config` is already populated on `LiveConnectConfig`, set only `generation_config.speech_config` and clear top-level `speech_config = None` so `setup.generation_config` never serializes duplicate `speechConfig` in the protobuf `oneof`). Do **not** send raw WAV `replicatedVoiceConfig` bytes to AI Studio `gemini-4-live` (AI Studio ignores raw WAV `replicatedVoiceConfig` and falls back to the default voice; raw WAV `ReplicatedVoiceConfig` is for Vertex AI `gemini-3.8-live`).
    - Guide vocal delivery style (Friendly, Podcast, Narration, Whisper, Empathetic, Newscaster, or custom natural-language cues) via plain unbracketed sentences in `system_instruction` (never use square brackets `[...]` in Live prompts). Earlier Live models (`3.8` / `2.5`) do not accept Extended Voice Library or new preset voice IDs and should fall back to classic voices.
-7. **S2ST Interpreter Mode vs. Conversational Agent Mode**:
-   - Do not combine `TranslationConfig` (continuous speech-to-speech simultaneous interpretation) with conversational system instructions or function calling. Keep unidirectional S2ST interpreter pipelines and interactive bidirectional voice agents strictly separate.
-8. **Session Lifecycle Rotation (10 to 15 min)**:
+7. **Live Translation (`gemini-4-live-translate`, Stable) vs. Conversational Agent Mode**:
+   - Use **`gemini-4-live-translate`** for continuous unidirectional speech-to-speech simultaneous interpretation across 70+ languages (4,900+ language pairs, `<2s` start latency, 16,384 input / 32,768 output tokens; audio-only, no tools or function calling; keep optional `system_instruction` strictly to translation guidance). Instant voice replication is on by default, or select from 2,000+ preset voices via `speechConfig` (Voices API `POST /v1beta/voices` is not supported). Keep S2ST interpreter pipelines separate from interactive conversational voice agents.
+   - **Python SDK**: `types.LiveConnectConfig(response_modalities=["AUDIO"], translation_config=types.TranslationConfig(target_language_code="es", echo_target_language=True), input_audio_transcription=types.AudioTranscriptionConfig(), output_audio_transcription=types.AudioTranscriptionConfig())`.
+   - **JavaScript / TypeScript (`@google/genai`)**: pass `translationConfig: { targetLanguageCode: 'es', echoTargetLanguage: true }` in `ai.live.connect({ model: 'gemini-4-live-translate', config })`; on **Raw WebSockets**, nest `translationConfig` inside `setup.generationConfig`.
+8. **JavaScript / TypeScript (`@google/genai`) Live Quickstart & Official Docs Lookup**:
+   - Connect with `const session = await ai.live.connect({ model: 'gemini-4-live', config: { responseModalities: [Modality.AUDIO], systemInstruction: { parts: [{ text: '...' }] } }, callbacks: { onopen, onmessage, onerror, onclose } })`, stream 16 kHz PCM via `session.sendRealtimeInput({ audio: { data: chunkBase64, mimeType: 'audio/pcm;rate=16000' } })`, clear audio playback queues on `message.serverContent?.interrupted`, and on Thinker-Talker sessions wait for `message.serverContent?.interactionStatus === 'IDLE'`.
+   - When the `gemini-api-docs` MCP server is available (`gemini_search_docs` / `gemini_get_doc`), use it for up-to-date public SDK reference lookups instead of manually scraping docs pages (`https://ai.google.dev/gemini-api/docs/llms.txt` fallback).
+9. **Session Lifecycle Rotation (10 to 15 min)**:
    - The server rotates WebSocket connections after 10 to 15 minutes (`goAway` followed by close) and emits `session_resumption_update` handles. Enable `SessionResumptionConfig` and reconnect automatically with `handle=latest_handle`.
-9. **Audio Formats & Setup Handshake ACK**:
+10. **Audio Formats & Setup Handshake ACK**:
    - **Input Audio (User to Gemini)**: PCM 16kHz 16-bit little-endian mono (`audio/pcm;rate=16000`).
    - **Output Audio (Gemini to Client)**: PCM 24kHz 16-bit little-endian mono (`audio/pcm;rate=24000`).
    - **Setup Handshake ACK**: Wait for `setupComplete` before streaming audio frames.
@@ -101,6 +108,17 @@ When building on **Gemini 4 Live** or **Gemini 3.8 Live** (or migrating from ret
     ```
   - **Cascaded STT Final-Commit Invariant**: In modular `STT -> LLM -> TTS` cascades, ignore interim partial transcripts when triggering LLM turns; commit speech into the LLM turn context only when the streaming recognizer emits a finalized segment (`is_final=True`) paired with endpointing / VAD silence confirmation.
   - **Transport vs. VAD Separation**: Keep audio transport framing (WebSocket/SIP socket I/O) decoupled from your server-side VAD analyzer stage so raw PCM passes through optional noise/voice-isolation filters before VAD speech-probability scoring.
+* **`gemini-transcribe-live-1` (GA Streaming Live STT — Vertex AI & AI Studio)**:
+  - **Endpoints & Locations**: Available on **Vertex AI** (`v1beta1`, multi-region **`location="us"`** or **`location="eu"`** — not `global` — using bare model ID `"gemini-transcribe-live-1"`) and **Google AI Studio** (`v1beta` via `GEMINI_API_KEY`, passing zero-arg `AudioTranscriptionConfig()` without `language_codes`).
+  - **Protocol & Hybrid VAD Flush**: Connect with `LiveConnectConfig(response_modalities=["TEXT"], input_audio_transcription=AudioTranscriptionConfig())`, stream 16 kHz PCM audio, read `serverContent.interimInputTranscription` for live partial captions and `serverContent.inputTranscription` for finalized utterances, and send `session.send_realtime_input(audio_stream_end=True)` on client-side VAD speech-end to flush finalized text immediately instead of waiting an extra 400 to 520 ms for server silence timeout.
+  - **Metering Guard**: When estimating streaming STT cost from streamed audio duration and transcript characters (`estimated=True`), do not let provider `usage_metadata` overwrite your local `audio_seconds` / `transcript_chars` counters.
+* **Cascade Low-Latency Optimization Stack (5 Coordinated Levers)**:
+  Modular `STT -> LLM -> TTS` cascades often feel 2.5s to 5.0s slow even when individual model calls look fast because of hidden inter-stage waits (server silence timeouts, turn-end analyzer ceilings, multi-sentence TTS buffering, and leading digital silence in generated audio). Combine five production levers:
+  1. **Hybrid VAD (`audio_stream_end=True`)**: On client VAD speech-end (`was_speaking=True`), enqueue an end-of-speech sentinel behind PCM audio in FIFO order and guard `send_realtime_input(audio_stream_end=True)` with a `sent_audio_since_flush` flag (reset on reconnect) so duplicate or pre-audio flushes are never sent.
+  2. **Tuned Silero VAD (`0.25s`) + Bounded SmartTurn Stop Ceiling (`0.75s` vs default `3.0s`)**: Lower browser cascade VAD `stop_secs` to `0.25s` (keeping `0.7s` for direct-audio skip-STT mode) and bound semantic turn-completion analyzers (such as `LocalSmartTurnAnalyzerV3` `SmartTurnParams(stop_secs=0.75)`, down from `3.0s`) so false `INCOMPLETE` predictions on multilingual or short utterances never freeze a turn for 2.5+ seconds.
+  3. **First-Sentence TTS Pipelining (`min_words=5, lead_sentences=1`)**: Release Sentence #1 (once at least 5 words arrive) immediately to Gemini 3.8 TTS while holding Sentence #2+ as a single tail request (up to 80 words). This cuts 350 to 420 ms of text-aggregation wait with at most 2 TTS calls per reply while preserving single-call voice stability for 1-sentence replies. Always guard per-response `tts_latency` emission by `response_id` so Sentence #2 never overwrites Sentence #1's TTFB, and clear the TTS start timer unconditionally in `finally:` so empty-audio responses never leak into Turn N+1.
+  4. **Zero-Click Leading Digital Silence Trimming**: Gemini 3.8 TTS streams often open with 150 to 180 ms of near-zero digital silence. Scan leading 10 ms int16 PCM windows at stream start, trim up to 240 ms of frames with `RMS < 180`, preserve 10 ms pre-onset headroom plus a 2 ms linear fade-in to prevent clicks, flush buffered frames at EOF for short all-silent audio, and slice `bytearray` directly (avoiding open `memoryview` exports across mutations).
+  5. **Accurate Server-Monotonic `turn_ttfb` & Finalized-Only `stt_latency`**: See **§6.E** below.
 * **`chirp_3` (Cloud Speech-to-Text v2 Multilingual Sidecar)**:
   - **Location Invariant**: Must use `location="us"` (US Multi-Region) with regional endpoint `us-speech.googleapis.com`. Calling `us-central1` fails with `400 Expected resource location to be us`.
   - **Languages**: Pass `language_codes=["en-US", "hi-IN"]` for simultaneous multilingual recognition.
@@ -316,6 +334,24 @@ if getattr(self, "_current_turn_ttft", None) is None and getattr(self, "_my_ttfb
   - Replace parked sessions before they hit the ~10-minute connection lifetime limit.
   - Never stream silence into a parked session to keep it alive (audio input is billed at about 25 tokens per second).
   - On battery-powered wearables, open the device-to-backend link when worn or woken and close it after a few minutes without speech.
+
+### E. End-to-End Cascade `turn_ttfb`, Pipeline Origin Propagation & Eliminating `STT 0ms`
+Summing `stt + llm + tts` hides VAD padding, semantic turn-end waits, text aggregation, tool round-trips, and audio queuing — routinely under-reporting real Cascade TTFB by 1.3s to 3.8s — while measuring `stt_latency` on `interim_input_transcription` produces bogus `STT 0ms` readings. Enforce these five telemetry invariants:
+
+1. **Measure `turn_ttfb` on One Server Monotonic Clock**:
+   - Record `vad_stop` when speech ends and `first_audio` when the first non-empty PCM audio frame leaves your output boundary (`ServerAudioTimingProcessor`). Emit one `turn_ttfb = max(0.0, first_audio - vad_stop) + vad_stop_padding_secs` per user turn (skipping synthetic Turn-0 greetings and telephony channels where appropriate), and prefer server-measured `turn_ttfb` in your UI over naive `stt + llm + tts` sums.
+2. **Carry Turn Origins Across Context Aggregators Without Stale Inheritance**:
+   - Context aggregators (such as Pipecat's `LLMUserAggregator`) create fresh `LLMContextFrame` instances with empty metadata. Place a lightweight one-shot binder immediately downstream of the user aggregator to bind open user turns from `VADUserStoppedSpeakingFrame` onto the downstream `LLMContextFrame` they trigger (and preserve the origin across direct-audio accumulators and background-speech gates).
+   - Mark the current turn non-bindable whenever a synthetic LLM trigger (`LLMRunFrame`, or `LLMMessagesAppendFrame`/`LLMMessagesUpdateFrame` with `run_llm=True`) enters the pipeline, and clear pending state on new speech start or interruption, so an idle cough or noise burst never attaches to a synthetic greeting and inflates its TTFB.
+3. **Preserve Turn Origins Across Post-Tool Upstream Context Frames**:
+   - Assistant aggregators push post-tool `LLMContextFrame`s **upstream** back to the LLM without turn metadata. Track `tool_call_id -> origin` when emitting `FunctionCallInProgressFrame` / `FunctionCallResultFrame` (pruning closed turns), and when an unattributed upstream `LLMContextFrame` ends with contiguous `role == "tool"` messages, re-bind its matching open turn (`status is None`). This keeps single, parallel, and multi-hop tool calls inside `turn_ttfb` while ensuring interrupted or deferred tool results never hijack a newer turn.
+4. **Close Async-TTS Turns on `TTSStoppedFrame`**:
+   - Assistant aggregators in Pipecat 1.16+ consume `LLMFullResponseEndFrame` instead of forwarding it to downstream output processors. Close completed spoken turns (`origin.finish("ok")`) on `TTSStoppedFrame` whenever `origin.first_audio is not None` and `origin.status is None` so answered turns are never mislabeled `abandoned` on disconnect.
+5. **Finalized-Only `stt_latency`, Hybrid VAD Re-Arming & Strict UI Backfill**:
+   - Compute `stt_latency` strictly on finalized `input_transcription` (never on interims) and reject `<= 0 ms` emissions on both server and client.
+   - Under Hybrid VAD (`audio_stream_end=True`), re-arm your STT clock via a public `reopen()` method on `VADUserStoppedSpeakingFrame` so mid-utterance arrivals inside the trailing silence window never emit bogus 20 ms values or suppress the real post-flush final.
+   - Guard against late prior-turn finals with a bounded timestamped deadline queue (cleared on reconnect) populated **only when the prior turn produced at least one interim transcript**, preventing both cross-turn misattribution on rapid speech and dropped STT chips after brief no-transcript coughs.
+   - On the client UI, only backfill a late `stt_latency` onto the latest user bubble when explicitly flagged (`backfill_user`) within a short recency window (e.g., 450 ms), reset backfill eligibility as soon as a new non-empty interim transcript starts, and key assistant metrics by `response_id`.
 
 ---
 
@@ -666,9 +702,11 @@ Because the Live API re-bills active context on every subsequent turn, those `20
 
 * **Mitigation (Recommended on All Models Including `gemini-3.8-live`)**: Gate client microphone forwarding until greeting playback drains (or gate Turn 0 behind a `200ms` pre-buffer + `RMS > 650` speech gate, §16.G). When Turn 1 is triggered cleanly without open-mic audio before the greeting completes, Turn 1 `Prompt AUDIO` is `0`.
 
-### J. Zero Implicit Context Caching Discount (`cached_content_token_count = 0`)
+### J. Zero Implicit Context Caching Discount (Gemini 2.5 / 3.x Live Only — See §27 for `gemini-live-1` & `gemini-live-duplex-1`)
 
-Across Gemini Live endpoints, `cached_content_token_count` in `usage_metadata` is **`0` (`None`) on every turn**. System instructions, declared tool schemas (on 3.x Live), and carried conversation history in the active window are billed at standard input rates on every turn:
+> **Update:** `gemini-live-1` and `gemini-live-duplex-1` **do** include automatic implicit prefix caching with a **95% discount** on cached input tokens (no storage fee, no setup calls). The zero-discount behavior below applies to **Gemini 2.5 and 3.x Live** models (`2.5-flash-native-audio`, `3.1`, `3.8-live`). See **§27** for the `gemini-live-1` caching playbook and measured benchmarks.
+
+Across Gemini 2.5 and 3.x Live endpoints, `cached_content_token_count` in `usage_metadata` is **`0` (`None`) on every turn**. System instructions, declared tool schemas (on 3.x Live), and carried conversation history in the active window are billed at standard input rates on every turn:
 
 | Model Generation | Turn 1 `Prompt TEXT` for an Identical 225-Token System Instruction (0 Tools) |
 |---|---|
@@ -863,7 +901,7 @@ Telemetry from the raw session trace revealed a 3-step chain reaction on Turn 0:
 1. **The `$12/1M` Output Audio Myth**: Generated bot speech (`$12.00/1M`) is billed only once on the turn it is emitted (~23% of total session cost), whereas carried `Prompt AUDIO` (`$3.00/1M`) is re-billed on every subsequent turn (~65% of uncompressed session cost).
 2. **Bidirectional Audio Accumulation (`Prompt AUDIO`)**: Both user speech and played bot output audio persist in `Prompt AUDIO` across turns until evicted by `SlidingWindow(5000/3500)` or truncated by barge-in.
 3. **The Interruption Tax Paradox**: Decisive barge-ins save money by truncating unplayed bot audio from both current output and future `Prompt AUDIO` history; fragmented false barge-ins (coughs, *"uh-huh"*) burn money by triggering a second full-window prompt evaluation (`+$0.00775`).
-4. **Zero Implicit Cache Discount (`cached_content_token_count = 0`)**: Neither Vertex AI nor AI Studio reports an implicit cache discount in `usage_metadata` on Live sessions today. Keep root prompts compact (`~500` tok) and prune tool declarations per card (`send_context_update`) on `gemini-3.8-live`.
+4. **Implicit Cache Discount by Generation**: Gemini 2.5 and 3.x Live report `cached_content_token_count = 0` — keep root prompts compact (`~500` tok) and prune tool declarations per card (`send_context_update`) on `gemini-3.8-live`. By contrast, **`gemini-live-1` and `gemini-live-duplex-1` offer a 95% implicit cache discount** — do not aggressively trim history at `5,000` tokens or swap `system_instruction` mid-call on `gemini-live-1` (see **§27**).
 5. **The Turn-0 Tool Hijack**: Autonomous models will call routing tools before speaking their greeting unless explicitly instructed to speak the opening line first without calling tools.
 6. **Funnel Telemetry Must Never Rely on Model Tool Choices**: Track funnel progression on the server using regex + async Flash-Lite classification over user transcripts (`0ms` latency, `$0` Live tool tokens).
 7. **Always Pair `SlidingWindow(5000/3500)` with a `<60-Token` `FactStore`**: Server-side sliding-window compression caps context size on long calls while `FactStore` + 10-turn transcript restoration prevents context amnesia across compaction boundaries.
@@ -1241,7 +1279,7 @@ Tool results are the last thing the model reads before it generates audio, and t
   2. While those remaining text words flush over 4 to 5 seconds of near-silence, end-of-turn detection fails to fire inside the silent audio window, so `turnComplete` is delayed.
   3. Under greedy decoding (`temperature: 0.0` or `top_k: 1`), with no text tokens left to condition on, the audio output locks into a self-reinforcing nasal hum (*"Mmmmm..."*) near the voice's fundamental pitch (~187 to 200 Hz in one observed cloned-voice session) that grows louder for ~20 seconds until the server's turn-length cap cuts it off.
   - **Mitigation**: Keep `temperature` unset (default `1.0`) or between `0.7` and `1.0`, leave `top_k` / `top_p` unset, and keep spoken `*_say` strings concise and conversational without long corporate titles or parenthetical codes.
-* **Never write "stay silent and wait" in a prompt**: When the model declines to answer, the server sends no `turnComplete` or reason, so the caller hears dead air. On 3.8, `<no speech>` placeholder text can leak into the output transcript and may be spoken after tool-response turns. This adds to the §18.G transcription trap. Use backchannel recovery (§19.C) or a short reprompt instead.
+* **Never write "stay silent and wait" in a prompt — and don't rely on regex alone to stop spoken `<no speech>` / `{pause}` tags**: When the model declines to answer, the server sends no `turnComplete` or reason, so the caller hears dead air. On `gemini-3.8-live`, internal placeholder tags (`<no speech>{pause}`, `<silence>`, `<no speech detected>`) can leak into `output_transcription` **and** be vocalized out loud in PCM audio whenever an extra speaking turn opens with nothing left to say (long holds, `"stay silent"` rules, or trailing async tool responses). A client-side regex strips these tokens from transcripts and UI logs, **but cannot stop callers from hearing them** because audio streams before the final transcript arrives. Proven mitigations: (1) use `BLOCKING` tools, or set `FunctionResponse.scheduling = SILENT` on all non-final results of a multi-tool batch (leaving the final result non-SILENT so the model speaks once) and batch all results of one `tool_call` into a single `tool_response` (dropped spoken leaks to `0` in controlled telephony and standalone tests), (2) remove `"stay silent"` rules and use backchannel recovery (§19.C) or a short reprompt instead, and (3) close the WebSocket promptly after `end_call` audio playout completes so no trailing turn can open and leak end-of-call sentinel or instruction text.
 * **Never wrap spoken lines in `<verbatim>` XML tags**: Under `<verbatim>...</verbatim>` readback prompts, `gemini-3.8-live` can dump the full text into the output transcript in 1 to 2 frames and send `generationComplete` after less than a second of audio, or none (28% of turns in one test). Put the line in a `*_say` field instead (§18.M).
 * **Gate turns on `turnComplete`, not `generationComplete`**: The server generates audio at about 4x real time and sends `generationComplete` when synthesis ends, while `turnComplete` follows real-time playback. Unmute the mic and advance the state machine on `turnComplete` (§17).
 * **Ban non-lexical fillers ("Hmm...", "Umm...", "Ahh...")**: They can pull female voices down into a deep chest register. Use lexical acknowledgments: "जी", "Sure", "Right".
@@ -1724,3 +1762,93 @@ Choose an integration layer by matching your transport, orchestration, and scali
 | **Cascaded Pipeline (`Chirp 3 STT -> Gemini 3.8 Flash / 2.5 Flash-Lite -> Gemini 3.8 TTS`)** | `850ms to 1,400ms` (observed) | `$0.018 to $0.026 / min` (`1.8¢ to 2.6¢/min`) | Predictable linear text context growth; explicit transcript inspection before LLM execution; higher turn-taking latency and no native acoustic emotion recognition. |
 | **Gemini 3.8 Live Native Duplex (Optimized: JIT Cards + Audio-to-Text Pruning + `SlidingWindow 5000/3500`)** | **`280ms to 450ms` (observed)** | **`$0.025 to $0.031 / min` (`2.5¢ to 3.1¢/min`)** | Sub-500ms human-like turn-taking, native barge-in truncation, affective prosody, and 97+ language fluency at comparable per-minute cost to a cascaded stack. |
 | **Gemini 3.8 Live Native Duplex (Unmanaged: `4,500`-tok static prompt, no `SlidingWindow`)** | `350ms to 600ms` (observed) | `$0.082 / min` at 3 min (`$0.246` total), growing quadratically on longer calls | Unbounded `Prompt AUDIO` + static prompt re-billing; always apply the 3-step optimization playbook (§13.B to §13.D) before production launch. |
+
+---
+
+## 26. Production Voice Infrastructure, Non-Model Plumbing & PSTN Telephony Optimizations
+
+When a Gemini Live voice agent stalls before answering, the model is rarely the primary bottleneck (Gemini Live returns first audio in `~300 ms`). Most multi-second first-call lag, warm setup delay, silent phone callers, and pickup loops come from non-model plumbing sitting in front of the model. Enforce these ten production infrastructure invariants across both native speech-to-speech (Gemini Live) and cascaded (`STT -> LLM -> TTS`) stacks:
+
+### A. Cold-Start, Shared Weights, Auth & Asset Plumbing (Server Ingress)
+1. **Non-Blocking Boot Warmup (`6,702 ms -> 1.65 ms` cold setup)**:
+   - Bind the HTTP/ASGI health port inside `lifespan` immediately so container startup probes pass in `< 2 s`, then spawn a background warmup thread that imports heavy audio/SDK modules, compiles ONNX models with **1 dummy inference pass each** (pre-allocating CPU memory arenas so Frame #1 never stalls a 20 ms noise-filter budget), pre-fetches OAuth + TLS contexts, decodes ambient loops, loads voice reference WAVs into RAM, and pre-opens a telephony TLS socket.
+   - Cache resolved pipeline entry points in process memory so warm WebSocket connections resolve in `0.00 ms` with zero thread-pool hop, and keep `--min-instances=1` so most production callers land straight on the warm path.
+2. **Process-Shared Read-Only ONNX Pools with Private Per-Call State (`86-419 ms -> 0.11-0.77 ms`)**:
+   - Pin one read-only `onnxruntime.InferenceSession` per model (Silero VAD, Smart Turn v3, neural browser denoiser) with `intra_op_num_threads=1` and `inter_op_num_threads=1` to prevent native thread-pool thrashing under concurrent calls.
+   - Keep all mutable per-call buffers private (RNN hidden state tensor, rolling context window, PCM ring buffer) and pass them into the shared read-only session on every frame. Verify thread isolation with concurrent stress tests (`0.000000` numeric delta vs. solo execution).
+3. **Single-Flight OAuth Caching & Reusable TLS Contexts (`580-597 ms -> 0.67-0.68 ms`)**:
+   - Never run synchronous OAuth token refreshes on the async event loop per incoming call. Cache credentials keyed by `(credential_identity, file_mtime)` behind a per-key lock (coalescing simultaneous callers onto 1 refresh, triggered 120 s before expiry).
+   - Creating a new GenAI SDK client can re-parse the OS TLS certificate bundle up to three times (sync HTTP, async HTTP, WebSocket, adding `~43 ms`/call). Reuse a 10-minute TTL-cached `ssl.SSLContext` wherever your HTTP/WebSocket transport accepts one (such as `aiohttp` or `httpx` connectors) and prefer SDK releases that cache default trust stores; avoid monkey-patching private SDK internals in production.
+   - **Never share the mutable SDK client instance itself across concurrent calls**: closing Caller #1's client on hangup tears down active sockets for Callers #2..N. Share only read-only tokens and TLS contexts; construct a fresh isolated client per call in `< 1 ms`.
+4. **RAM-Cached Voice Assets & Multi-Rate Ambient Audio (`475 ms -> 0.01 ms`; `56 ms -> 0.97 ms`)**:
+   - Never read voice-cloning reference WAVs over cloud network mounts (such as GCSFuse) on the per-call hot path. Cache file bytes in RAM validated by `(size, mtime)` so edits hot-reload automatically with zero restart.
+   - Cache decoded ambient audio loops keyed by target sample rate (`24 kHz`, `16 kHz`, `8 kHz`) with automatic resampling so phone (`8 kHz`) and browser (`16 kHz`) sessions never go silent or re-decode from disk.
+
+### B. Narrowband PSTN Telephony, Pickup Shield & Hangup Hygiene
+5. **Automatic Narrowband PSTN Denoiser Bypass (`0/156 -> 126/156` quiet speech recovered; `-200 ms/turn`)**:
+   - Traditional PSTN phone lines bandpass speech to `300-3,400 Hz` and often deliver quiet callers at `-45 to -58 dBFS`. Wideband `16 kHz` neural denoisers trained on laptop microphones classify that narrowband, low-level speech as static and suppress it to flatline (`0/156` detected frames in `-20 / -24 / -28 dB` narrowband replay tests).
+   - **Never apply per-chunk (`32 ms`) AGC gain boosts ahead of a neural denoiser**: discontinuous step jumps 30 times/sec scramble the denoiser's internal RNN state (collapsing even `-12 dB` speech from `129/156` down to `6/156`).
+   - **Fix**: Keep the neural denoiser on wideband browser microphones and automatically bypass it on narrowband phone calls:
+     - *Gemini Live telephony*: Stream raw narrowband phone PCM straight to Gemini Live's native server-side VAD (`realtimeInputConfig.automaticActivityDetection` with `disabled: false`).
+     - *Cascade telephony*: Feed raw phone PCM directly into Silero VAD (`0.25 s` end-of-speech pause, `0.25` minimum volume threshold). This recovers quiet speech (`126/156` at `-20 dB`, `99/156` at `-24 dB`, `73-116/156` at `-28 dB`) with `0/156` false triggers on office/cafe/call-center noise and shaves `200 ms` per turn (`50 ms` denoiser lag + `150 ms` silence wait).
+6. **Skip Unused Browser Classifiers on Audio-Only Phone Calls (`-257 to -813 ms/turn`)**:
+   - Disable browser-only per-turn audio emotion or UI-only classifiers on telephony sessions where there is no visual UI to display badges.
+7. **Opening-Greeting Pickup Shield (`4.93 s` with 2 restarts `-> ~1.0 s` with 0 restarts)**:
+   - Phone callers reflexively say *"Hello?"* within the first `200 ms` of answering. On cascaded phone pipelines synthesizing an opening greeting simultaneously, that reflexive *"Hello?"* triggers barge-in interruption, aborting Greeting #1 (`0.5 s`) and Greeting #2 (`2.1 s`) for nearly 5 seconds of dead air.
+   - Hold or drop inbound pickup PCM frames at the telephony ingress gate while the opening greeting prepares, open the gate the exact millisecond bot audio starts playing (preserving instant real-time barge-in), and enforce a hard **2.5-second watchdog timer** so a stalled TTS engine can never leave the caller muted.
+8. **Upstream Worker-Shutdown Teardown on Carrier Hangup (`< 250 ms` clean exit)**:
+   - On carrier WebSocket `stop`/`hangup` events, emit an **upstream worker-shutdown signal** rather than only a downstream end frame so the root session task exits cleanly in `< 250 ms` even if the carrier keeps the TCP socket open.
+
+### C. Persistent Carrier Pools, Parallel Browser Connect & Cloud Run Audio Sizing
+9. **Persistent Telephony Keep-Alive Pool & Negative-Infinity Monotonic Clocks (`3.75x-8x` faster dial/hangup)**:
+   - Maintain one pooled `httpx.AsyncClient` per event loop (`max_connections=16`, `max_keepalive_connections=8`, `keepalive_expiry=120`) for carrier REST dial/hangup calls (`240 ms -> 64 ms` local; `911-1,880 ms -> ~220 ms` cross-region).
+   - Warm the TLS pool at boot and lazily when a user opens the call dialog (rate-limited to 1 per 20 s). **Initialize the monotonic rate-limit sentinel to `float("-inf")`, never `0.0`**: freshly booted containers start `time.monotonic()` near zero, so `now - 0.0 < 20.0` silently skips warmups for the first 20 seconds after every cold boot.
+10. **Idle Prefetch, Parallel Browser Connect & Cloud Run Audio Sizing (`~2,280 ms -> ~300 ms`)**:
+    - Prefetch voice SDK modules during `requestIdleCallback` (with retry-on-failure memoization), then run server signaling and `getUserMedia` + `AudioWorklet` setup concurrently via `Promise.all` with explicit cancel/abort flags so mid-click cancels never leak an open microphone. Relax outbound status polling from `600 ms` while ringing to `2,000 ms` once connected, guarded by `AbortController` and in-flight deduplication.
+    - Size real-time audio Cloud Run services with headroom and single-threaded native math so background linear-algebra threads never starve live 20 ms audio frames:
+      ```bash
+      gcloud run deploy voice-agent \
+        --cpu=4 --memory=4Gi --min-instances=1 \
+        --no-cpu-throttling --cpu-boost --session-affinity \
+        --set-env-vars="OPENBLAS_NUM_THREADS=1"
+      ```
+    - Full measured walkthrough with 9 interactive visualizers: `https://manishkjs.github.io/gemini-live/blog/we-blamed-the-llm-it-was-the-plumbing/`.
+
+---
+
+## 27. Gemini Live 1 & Duplex 1 Implicit Prefix Caching Playbook (2026-12-17)
+
+Unlike Gemini 2.5 and 3.x Live, **`gemini-live-1`** and **`gemini-live-duplex-1`** support **automatic implicit context caching** with a **95% discount** on cached input tokens (`0.05x` base input rate) and **zero storage fees** (implicit-only; no explicit cache creation calls required).
+
+### A. Official Public Caching Contract
+| Model | Minimum input tokens | Cache discount | Storage fee |
+|---|---|---|---|
+| Gemini 4 text models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`) | `4,096` | 95% (all tiers) | None |
+| `gemini-live-1` | **Automatic (session prefix)** | 95% (Standard; implicit only) | None |
+| `gemini-live-duplex-1` | **Automatic (thinking tokens)** | 95% (Standard; implicit only) | None |
+
+* **Standard `gemini-live-1` published rates:** `$0.75/1M` text input (`$0.0375/1M` cached), `$3.00/1M` audio input (`$0.15/1M` cached), `$1.00/1M` image/video input, `$4.50/1M` text/thought output, `$12.00/1M` audio output.
+* **No fixed numeric minimum is published** for the Live models; implicit caching is opportunistic (isolated to your project) and works best on warm, contiguous sessions that preserve an identical prefix from token 0.
+
+### B. Observed 1-Minute Benchmark & Step-Up Behavior
+In live 6-turn benchmarks on `gemini-live-1` (voice `Aoede`, `thinking_level=minimal`, `context_window_compression` trigger `16,000` / target `12,800`, 6 identical deterministic text turns spaced `10 s` apart with real `AUDIO` replies, strictly cold Turn 1 per tier, priced at standard published rates; normalized total uses the mean output cost of `1.609¢` across all 5 runs):
+
+| Starting tier | T1 -> T6 prompt (tok) | T2 cached (tok) | T2 hit % | 6-turn hit % | Input cost | Output cost | Raw total | Norm. total | Avg warm in/turn | Median TTFB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Tiny (`~1.5k`)** | 1,529 -> 2,324 | `0` | 0.0% | 0.0% | **1.218¢** | 1.910¢ | **3.128¢** | **2.828¢** | 0.221¢ | 375 ms |
+| **Mid 1 (`~5.3k`)** | 5,302 -> 6,044 | `3,109` | 57.1% | 45.7% | 1.608¢ | 1.642¢ | 3.249¢ | 3.217¢ | 0.242¢ | 386 ms |
+| **Unaligned (`~7.4k`)** | 7,390 -> 8,138 | `3,109` | 41.3% | 33.3% | **2.620¢** | 1.346¢ | **3.966¢** | **4.229¢** | **0.413¢** | **423 ms** |
+| **Mid 2 (`~9.4k`)** | 9,418 -> 10,102 | `7,205` | 75.4% | 61.6% | 1.917¢ | 1.547¢ | 3.465¢ | 3.527¢ | 0.242¢ | 375 ms |
+| **Large (`~13.5k`)** | 13,509 -> 14,290 | `11,301` | 82.7% | 67.8% | 2.310¢ | 1.601¢ | 3.911¢ | 3.919¢ | 0.259¢ | 383 ms |
+
+* **Step-wise caching behavior (empirical):** Cached tokens jump in discrete **`~4,096`-token steps** (`3,109 -> 7,205 -> 11,301`, exactly `+4,096` per jump) while leaving roughly the newest **`~2,048` tokens** uncached on each turn. Because the visible prompt count excludes internal non-billed preamble/voice tokens, the exact visible breakpoint shifts slightly depending on the selected voice.
+* **Why `~9.4k` beat `~7.4k`:** Sitting right below a step (`~7.4k`) leaves a large `~4.4k` uncached tail billed at `1.0x` every turn. Crossing the next step (`~9.4k`) snaps `4,096` tokens into the `0.05x` cached tier, cutting input cost by **`26.8%`** (`1.917¢` vs `2.620¢`; `-41.4%` per warm turn) and keeping median TTFB flat (`375 ms` vs `423 ms`). Even `~13.5k` (`3.911¢`) finished cheaper than `~7.4k` (`3.966¢`).
+* **Keep tiny prompts tiny:** Do **not** pad prompts under `~2,200` tokens — `~1.5k` uncached (`1.218¢` input) is still cheaper than any larger cached tier. Only enrich prompts that already sit near `~7k–8k` with **genuinely useful** static context (few-shot examples, FAQs, policy tables) rather than dummy filler.
+* **Note on `minimal` thinking:** In the benchmark above, `thinking_level=minimal` still emitted `~230–415` thought tokens per turn (`1,378–2,490` across 6 turns, billed at `$4.50/1M` text output).
+
+### C. Production Optimization Rules ("The Laminated Manual" Model)
+1. **Laminate the front, scribble at the back:** Put everything that never changes across turns (persona, rules, FAQs, policy tables, few-shot examples, and tool declarations) at the **top** of `system_instruction` in a fixed order. Never put timestamps, request IDs, or changing turn counters inside `system_instruction`. Append all dynamic state (current time from tool calls, live cart/order status, phase cards, conversation turns) strictly at the **tail** via new turns or tool responses.
+2. **Canonicalize tool declaration schemas:** Recursively sort JSON Schema object keys and `required` arrays when normalizing dynamic tool overrides so semantically identical tool lists always serialize to the exact same token sequence from token 0. Avoid mid-call `context_update` prefix swaps on `gemini-live-1`.
+3. **Do not keep `SlidingWindow(5000/4000)` on `gemini-live-1`:** On older 2.5/3.x Live models with zero cache discount, trimming at `5,000` saved money. On `gemini-live-1`, trimming at `5,000` when a prompt starts above `5,000` tokens evicts the front of conversation history on **every single turn**, freezing the prefix cache at its first block forever (`~30–33%`). Raise the default trigger to **`16,000` tokens** (`target_tokens = 12,800`, 80%) so sessions grow cleanly through higher cache tiers.
+4. **Default `thinking_level` to `minimal` (when low latency is the goal):** On `gemini-live-1`, `minimal` / unset uses the lowest-latency path; reserve `low` / `medium` / `high` for turns needing deeper reasoning. *(Note: `gemini-live-duplex-1` requires `low`, `medium`, or `high`.)*
+5. **Realistic cost expectations (seatbelt, not magic coupon):** Implicit caching never discounts **output** (spoken audio + thoughts) or fresh uncached input. Its real superpower is flattening cost on **rich, multi-minute enterprise agents** — e.g., keeping a `9.4k` session around `~3.47¢/min` instead of `~5.94¢/min` uncached (`-42%`), and a `13.5k` session around `~3.91¢/min` instead of `~7.85¢/min` uncached (`-50%`). If a workload strictly requires sub-`2¢/min` economics, pair short spoken replies with a cascaded pipeline (`STT -> lightweight LLM -> TTS`) rather than relying on Live caching alone.

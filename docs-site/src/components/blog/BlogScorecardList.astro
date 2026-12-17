@@ -1,0 +1,149 @@
+---
+/**
+ * BlogScorecardList: OpenAI-style airy hairline results list summarizing all 10
+ * measured optimizations with exact arithmetic and explicit range qualifiers.
+ */
+interface ScoreRow {
+  label: string;
+  before: string;
+  after: string;
+  gain: string;
+}
+
+const ROWS: readonly ScoreRow[] = [
+  { label: 'Warm Gemini Live setup (cold #1)', before: '1,158 ms (6,702 ms cold)', after: '1.65 ms', gain: '702x (4,062x)' },
+  { label: 'Warm Cascade setup', before: '739 ms', after: '2.07 ms', gain: '357x' },
+  { label: 'Vertex AI LLM client startup', before: '596.9 ms', after: '0.68 ms', gain: '878x' },
+  { label: 'Vertex AI Live client startup', before: '580.3 ms', after: '0.67 ms', gain: '866x' },
+  { label: 'Silero VAD analyzer init', before: '50 - 176 ms', after: '0.31 ms', gain: '161x - 568x' },
+  { label: 'Local Smart Turn v3 init (32 MB)', before: '36 - 243 ms', after: '0.11 ms', gain: '327x - 2,209x' },
+  { label: 'Browser denoiser init (DPDFNet)', before: '47 - 374 ms', after: '0.77 ms', gain: '61x - 486x' },
+  { label: 'Reference voice WAV read (664 KB)', before: '475 ms', after: '0.01 ms', gain: '>40,000x' },
+  { label: 'Ambient background audio startup', before: '56 ms', after: '0.97 ms', gain: '58x' },
+  { label: 'Quiet phone speech detected (-20 dB)', before: '0 / 156 frames', after: '126 / 156 (-200 ms)', gain: 'Recovered' },
+  { label: 'Phone emotion classifier (unused)', before: '257 - 813 ms / turn', after: '0 ms (skipped)', gain: 'Removed' },
+  { label: 'Cascade phone pickup wait', before: '4.93 s (2 restarts)', after: '~1.0 s (0 restarts)', gain: '~5x' },
+  { label: 'Carrier hangup worker teardown', before: 'Zombie until timeout', after: '<250 ms clean stop', gain: 'Clean exit' },
+  { label: 'Telephony REST dial & hangup', before: '240 ms / 911-1,880 ms', after: '64 ms / ~220 ms', gain: '3.75x - 8x' },
+  { label: 'Browser click to WebSocket open', before: '~2,280 ms', after: '~300 ms', gain: '~7x' },
+];
+---
+
+<div class="bsc-wrap not-content" role="region" aria-label="Measured before and after latency results">
+  <div class="bsc-head">
+    <span>Layer</span>
+    <span class="bsc-r">Before</span>
+    <span class="bsc-r">After</span>
+    <span class="bsc-r">Result</span>
+  </div>
+  {ROWS.map((row) => (
+    <div class="bsc-row">
+      <span class="bsc-lbl">{row.label}</span>
+      <span class="bsc-before">{row.before}</span>
+      <span class="bsc-after">{row.after}</span>
+      <span class="bsc-gain">{row.gain}</span>
+    </div>
+  ))}
+</div>
+
+<style>
+  .bsc-wrap {
+    margin: 1.25rem 0 2rem;
+    border-top: 1px solid var(--sl-color-hairline);
+    border-bottom: 1px solid var(--sl-color-hairline);
+  }
+
+  .bsc-head,
+  .bsc-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1.05fr) minmax(0, 0.9fr) 112px;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.68rem 0.25rem;
+  }
+
+  .bsc-head {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--gl-text-muted);
+    border-bottom: 1px solid var(--sl-color-hairline);
+  }
+
+  .bsc-row {
+    border-bottom: 1px solid var(--sl-color-hairline);
+    font-size: 0.84rem;
+  }
+
+  .bsc-row:last-child {
+    border-bottom: none;
+  }
+
+  .bsc-lbl {
+    color: var(--gl-text-primary);
+    font-weight: 500;
+  }
+
+  .bsc-before {
+    text-align: right;
+    color: var(--gl-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bsc-after {
+    text-align: right;
+    color: var(--gl-text-primary);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bsc-gain {
+    justify-self: end;
+    padding: 0.14rem 0.52rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--gl-green-text);
+    background: var(--gl-green-bg);
+    border: 1px solid var(--gl-green-border);
+    white-space: nowrap;
+  }
+
+  .bsc-r {
+    text-align: right;
+  }
+
+  @media (max-width: 680px) {
+    .bsc-head {
+      display: none;
+    }
+    .bsc-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.25rem 0.6rem;
+      padding: 0.72rem 0.1rem;
+    }
+    .bsc-before {
+      grid-column: 1;
+      text-align: left;
+      font-size: 0.76rem;
+    }
+    .bsc-before::before {
+      content: 'Before: ';
+    }
+    .bsc-after {
+      grid-column: 1;
+      text-align: left;
+      font-size: 0.78rem;
+    }
+    .bsc-after::before {
+      content: 'After: ';
+      font-weight: 400;
+      color: var(--gl-text-muted);
+    }
+    .bsc-gain {
+      grid-row: 1 / span 3;
+      grid-column: 2;
+      align-self: center;
+    }
+  }
+</style>

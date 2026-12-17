@@ -1,15 +1,8 @@
 ---
 /**
- * OneMinute: a plain-English summary card placed at the top of every page.
- *
- * Written for product managers and solution architects who need the point
- * of a page without reading the protocol details first.
- *
- * Props (all plain strings; no markdown):
- *   what   - What this page covers, in one sentence.
- *   why    - Why it matters to a product or cost decision.
- *   number - The single figure worth remembering.
- *   decide - The decision the reader has to make.
+ * OneMinute: calm summary strip placed at the top of guides.
+ * Uses neutral 600-weight primary ink for the key number (no shouting blue paragraph)
+ * and folds cleanly on mobile phones so the opening lesson starts immediately.
  */
 interface Props {
   what: string;
@@ -21,27 +14,40 @@ interface Props {
 const { what, why, number, decide } = Astro.props;
 ---
 
-<aside class="one-minute" aria-label="In one minute">
-  <div class="one-minute-head">
-    <span class="badge badge-blue">In one minute</span>
-    <span class="one-minute-audience">For product managers and solution architects</span>
-  </div>
-  <dl class="one-minute-grid">
-    <div class="one-minute-cell">
-      <dt>What this page covers</dt>
-      <dd>{what}</dd>
-    </div>
-    <div class="one-minute-cell">
-      <dt>Why it matters</dt>
-      <dd>{why}</dd>
-    </div>
-    <div class="one-minute-cell one-minute-number">
-      <dt>The number to remember</dt>
-      <dd>{number}</dd>
-    </div>
-    <div class="one-minute-cell">
-      <dt>The decision you own</dt>
-      <dd>{decide}</dd>
-    </div>
-  </dl>
+<aside class="one-minute not-content" aria-label="In one minute">
+  <details class="om-details" open>
+    <summary class="one-minute-head">
+      <span class="one-minute-title">In one minute</span>
+      <span class="one-minute-audience">Summary for product &amp; engineering leads</span>
+      <svg class="om-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 9l6 6 6-6" />
+      </svg>
+    </summary>
+    <dl class="one-minute-grid">
+      <div class="one-minute-cell">
+        <dt>What this covers</dt>
+        <dd>{what}</dd>
+      </div>
+      <div class="one-minute-cell">
+        <dt>Why it matters</dt>
+        <dd>{why}</dd>
+      </div>
+      <div class="one-minute-cell one-minute-number">
+        <dt>Key number</dt>
+        <dd>{number}</dd>
+      </div>
+      <div class="one-minute-cell">
+        <dt>Decision to make</dt>
+        <dd>{decide}</dd>
+      </div>
+    </dl>
+  </details>
 </aside>
+
+<script>
+  if (window.matchMedia('(max-width: 640px)').matches) {
+    document.querySelectorAll<HTMLDetailsElement>('.one-minute .om-details').forEach((d) => {
+      d.open = false;
+    });
+  }
+</script>

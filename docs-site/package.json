@@ -7,12 +7,22 @@
   "scripts": {
     "dev": "astro dev",
     "start": "astro dev",
+    "sync-skill": "node scripts/sync-skill.mjs",
+    "check-skill": "node scripts/sync-skill.mjs --check",
+    "sync-eval": "node scripts/sync-eval-md.mjs",
+    "sync-blog": "node scripts/sync-blog-md.mjs",
+    "prebuild": "node scripts/sync-skill.mjs --check && node scripts/sync-eval-md.mjs --check && node scripts/sync-blog-md.mjs --check",
     "build": "astro build",
+    "postbuild": "node scripts/verify-dist.mjs",
+    "test:unit": "node --test tests/verify-dist.test.mjs",
+    "verify:dist": "node scripts/verify-dist.mjs",
+    "test": "npm run test:unit && npm run verify:dist",
     "preview": "astro preview",
     "astro": "astro"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.42.0",
+    "@fontsource-variable/inter": "^5.3.1",
     "astro": "^7.3.2",
     "sharp": "^0.35.4"
   }

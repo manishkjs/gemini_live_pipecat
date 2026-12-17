@@ -38,6 +38,8 @@ jobs:
         run: npm ci
       - name: Build site
         run: npm run build
+      - name: Run CSS, asset, and base-path regression tests
+        run: npm test
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -53,3 +55,59 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+      - name: Verify live CSS stylesheets return HTTP 200
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          node - <<'NODE'
+          const pageUrl = process.env.PAGE_URL;
+          const u = new URL(pageUrl);
+          const origin = u.origin;
+          const basePath = u.pathname.replace(/\/$/, '');
+          const routes = ['', 'optimization/'];
+
+          async function fetchWithRetry(url, attempts = 4) {
+            let lastErr;
+            for (let i = 1; i <= attempts; i++) {
+              try {
+                const res = await fetch(url, { cache: 'no-store' });
+                if (res.ok) return res;
+                lastErr = new Error(`HTTP ${res.status} for ${url}`);
+              } catch (err) {
+                lastErr = err;
+              }
+              if (i < attempts) await new Promise((r) => setTimeout(r, 3000));
+            }
+            throw lastErr;
+          }
+
+          for (const route of routes) {
+            const url = `${origin}${basePath}/${route}`;
+            const html = await (await fetchWithRetry(url)).text();
+            const hrefs = [];
+            for (const m of html.matchAll(/<link\b([^>]+)>/gi)) {
+              const attrs = m[1];
+              const rel = attrs.match(/\brel=["']([^"']+)["']/i)?.[1]?.toLowerCase().split(/\s+/) ?? [];
+              const href = attrs.match(/\bhref=["']([^"']+)["']/i)?.[1]?.trim();
+              if (rel.includes('stylesheet') && href && !/^https?:/i.test(href)) {
+                hrefs.push(href);
+              }
+            }
+            if (hrefs.length === 0) {
+              throw new Error(`No local stylesheets found on ${url}`);
+            }
+            for (const href of hrefs) {
+              const expectedPrefix = basePath ? `${basePath}/` : '/';
+              if (!href.startsWith(expectedPrefix)) {
+                throw new Error(`Cross-repo stylesheet "${href}" on ${url} (expected prefix "${expectedPrefix}")`);
+              }
+              const cssRes = await fetchWithRetry(`${origin}${href}`);
+              const cssBytes = (await cssRes.text()).length;
+              if (cssBytes === 0) {
+                throw new Error(`Empty stylesheet ${origin}${href}`);
+              }
+              console.log(`  200 (${cssBytes} bytes) ${origin}${href}`);
+            }
+          }
+          console.log('[verify-live] OK: all live CSS stylesheets returned HTTP 200.');
+          NODE
