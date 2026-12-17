@@ -131,6 +131,34 @@ class GeminiLive1RoutingAndCompatTests(unittest.TestCase):
             )
         )
 
+    def test_protocol_1007_never_blames_voice_clone_and_voice_key_sets_distinct_code(self) -> None:
+        unpaired = RuntimeError(
+            "1007 None. Unpaired realtime_input.activity_end: "
+            "send activity_start before streaming input and activity_end when done."
+        )
+        self.assertEqual(
+            agent_live.classify_custom_media_rejection(unpaired, avatar=False, voice=True),
+            set(),
+        )
+        # Mid-session unnamed 1007 must not blame custom media when require_explicit_match=True.
+        generic_1007 = SimpleNamespace(code=1007, details="Invalid payload in realtime message.")
+        self.assertEqual(
+            agent_live.classify_custom_media_rejection(
+                generic_1007, avatar=True, voice=True, require_explicit_match=True
+            ),
+            set(),
+        )
+        # Explicit AI Studio voice key rejection sets rejected_voice_key (not Vertex 'rejected').
+        svc = self._make_svc("models/gemini-live-1")
+        svc._replicated_voice_key = "voicekey_TEST"
+        svc._fallback_voice_name = "Aoede"
+        rejected = svc._reject_custom_media(
+            SimpleNamespace(code=1007, details="Replicated voice key expired.")
+        )
+        self.assertEqual(rejected, {"voice"})
+        self.assertEqual(svc._voice_fallback_notice["code"], "rejected_voice_key")
+        self.assertIn("AI Studio rejected the cloned voice key", svc._voice_fallback_notice["reason"])
+
 
 class LiveInteractionsBrokerTests(unittest.TestCase):
     def test_normalizers_and_redaction(self) -> None:
@@ -393,6 +421,52 @@ class LiveInteractionsBrokerTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_session_token_survives_proxy_ip_rotation_and_enforces_iap_strictly(self) -> None:
+        store = live_interactions.LiveInteractionStore()
+        tok = "secret_session_tok_123456"
+        store.put(
+            live_interactions.LiveInteractionRecord(
+                "proxy_int_12345678",
+                "ip:172.253.31.208",
+                "gemini-live-duplex-1",
+                "custom",
+                "Fola",
+                "suf1",
+                session_token_hash=live_interactions._hash_session_token(tok),
+            )
+        )
+        # Rotated proxy IP with matching session_token succeeds.
+        rec = store.get_owned("proxy_int_12345678", "ip:172.253.31.209", session_token=tok)
+        self.assertEqual(rec.auth_token_suffix, "suf1")
+        # Same IP WITHOUT session_token (same-NAT neighbor) is rejected!
+        with self.assertRaises(PermissionError):
+            store.get_owned("proxy_int_12345678", "ip:172.253.31.208")
+        # Wrong session_token is rejected!
+        with self.assertRaises(PermissionError):
+            store.get_owned("proxy_int_12345678", "ip:172.253.31.208", session_token="wrong")
+        # Revoke from rotated proxy IP with matching session_token succeeds.
+        popped = store.pop_owned("proxy_int_12345678", "ip:172.253.31.210", session_token=tok)
+        self.assertIsNotNone(popped)
+
+        # IAP user:<email> record ALWAYS requires matching email even if session_token matches.
+        store.put(
+            live_interactions.LiveInteractionRecord(
+                "iap_int_12345678",
+                "user:alice@example.com",
+                "gemini-live-duplex-1",
+                "custom",
+                "Fola",
+                "suf2",
+                session_token_hash=live_interactions._hash_session_token(tok),
+            )
+        )
+        with self.assertRaises(PermissionError):
+            store.get_owned("iap_int_12345678", "user:bob@example.com", session_token=tok)
+        self.assertEqual(
+            store.get_owned("iap_int_12345678", "user:alice@example.com").auth_token_suffix,
+            "suf2",
+        )
 
     def test_create_execute_and_revoke_lifecycle(self) -> None:
         seen_requests: list[tuple[str, str, dict | None]] = []

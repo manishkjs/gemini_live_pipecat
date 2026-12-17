@@ -29,12 +29,14 @@ const ICE_GATHER_TIMEOUT_MS = 3000;
 const CONNECT_TIMEOUT_MS = 25000;
 const SDP_FETCH_TIMEOUT_MS = 15000;
 const TOOL_FETCH_TIMEOUT_MS = 18000;
-const COMPLETE_FLUSH_DELAY_MS = 120;
+const COMPLETE_WAIT_TIMEOUT_MS = 1500;
+const DURATION_TICK_INTERVAL_MS = 1000;
 const LEVEL_POLL_INTERVAL_MS = 75;
 
 interface BrokerSessionResponse {
   interaction_id: string;
   auth_token: string;
+  session_token?: string;
   expires_at: string;
   model: string;
   voice: string;
@@ -69,20 +71,22 @@ function asNonNegSeconds(value: unknown): number {
   return 0;
 }
 
-/**
- * Parse cumulative usage from a Live Interactions `interaction.status_update` or
- * terminal `interaction.completed` / `interaction.cancelled` event.
- */
-export function parseDuplexUsagePayload(
-  raw: unknown,
-): {
+export interface DuplexUsageSnapshot {
   audioSeconds: number;
   audioVideoSeconds: number;
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
   thoughtTokens: number;
-} | null {
+}
+
+/**
+ * Parse cumulative usage from a Live Interactions `interaction.status_update` or
+ * terminal `interaction.completed` / `interaction.cancelled` event.
+ */
+export function parseDuplexUsagePayload(
+  raw: unknown,
+): DuplexUsageSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const u = raw as Record<string, unknown>;
   const audioSeconds = asNonNegSeconds(u.total_audio_seconds ?? u.audio_seconds);
@@ -174,30 +178,45 @@ export async function createDuplexWebRtcSession(
   let audioEl: HTMLAudioElement | null = null;
   let audioCtx: AudioContext | null = null;
   let levelTimer: ReturnType<typeof setInterval> | null = null;
+  let durationTimer: ReturnType<typeof setInterval> | null = null;
+  let connectedAtMs: number | null = null;
   let connectAbort: AbortController | null = null;
   let cancelDcOpen: ((err: Error) => void) | null = null;
+  let resolveCompletedWait: (() => void) | null = null;
   let interactionId = "";
+  let sessionToken = "";
   const revokedIds = new Set<string>();
   let micEnabled = true;
   let soundEnabled = true;
+  let closing = false;
   let disconnected = false;
   let teardownPromise: Promise<void> | null = null;
   let usageRevision = 0;
   let lastUsageSignature = "";
+  let lastAuthoritativeUsage: DuplexUsageSnapshot | null = null;
   let modelSpeaking = false;
   let audioStreamActive = false;
   const transcripts = new Map<string, TranscriptEntry>();
 
-  const fireRevoke = (id: string) => {
+  const fireRevoke = (id: string, token = sessionToken) => {
     if (!id || revokedIds.has(id)) return;
     revokedIds.add(id);
+    const body: Record<string, string> = { interaction_id: id };
+    if (token) body.session_token = token;
     void fetch(backendEndpoint(settings, "/api/live-interactions/revoke"), {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ interaction_id: id }),
+      body: JSON.stringify(body),
       keepalive: true,
     }).catch(() => undefined);
+  };
+
+  const stopDurationTicker = () => {
+    if (durationTimer !== null) {
+      clearInterval(durationTimer);
+      durationTimer = null;
+    }
   };
 
   const stopStreamTracks = (stream: MediaStream | null) => {
@@ -224,14 +243,12 @@ export async function createDuplexWebRtcSession(
   };
 
   const syncPhase = () => {
-    if (disconnected) return;
+    if (closing || disconnected) return;
     events.onPhase(modelSpeaking || audioStreamActive ? "speaking" : "listening");
   };
 
-  const emitUsage = (rawUsage: unknown) => {
-    const parsed = parseDuplexUsagePayload(rawUsage);
-    if (!parsed) return;
-    const sig = `${parsed.audioSeconds}:${parsed.audioVideoSeconds}:${parsed.inputTokens}:${parsed.cachedInputTokens}:${parsed.outputTokens}:${parsed.thoughtTokens}`;
+  const emitUsageSnapshot = (parsed: DuplexUsageSnapshot, authoritative: boolean) => {
+    const sig = `${authoritative ? 1 : 0}:${parsed.audioSeconds}:${parsed.audioVideoSeconds}:${parsed.inputTokens}:${parsed.cachedInputTokens}:${parsed.outputTokens}:${parsed.thoughtTokens}`;
     if (sig === lastUsageSignature) return;
     lastUsageSignature = sig;
     usageRevision += 1;
@@ -253,7 +270,50 @@ export async function createDuplexWebRtcSession(
       cache_details: parsed.cachedInputTokens > 0 ? { text: parsed.cachedInputTokens } : {},
       duplex_audio_seconds: parsed.audioSeconds,
       duplex_audio_video_seconds: parsed.audioVideoSeconds,
+      duplex_duration_estimated: !authoritative,
     });
+  };
+
+  const emitUsage = (rawUsage: unknown) => {
+    const parsed = parseDuplexUsagePayload(rawUsage);
+    if (!parsed) return;
+    lastAuthoritativeUsage = parsed;
+    emitUsageSnapshot(parsed, true);
+  };
+
+  const emitElapsedEstimate = () => {
+    if (connectedAtMs === null) return;
+    const elapsedSec = Math.floor((performance.now() - connectedAtMs) / 1000);
+    if (elapsedSec <= 0) return;
+    const authAudio = lastAuthoritativeUsage?.audioSeconds ?? 0;
+    const authAv = lastAuthoritativeUsage?.audioVideoSeconds ?? 0;
+    if (elapsedSec <= authAudio + authAv) return;
+    emitUsageSnapshot(
+      {
+        audioSeconds: elapsedSec,
+        audioVideoSeconds: authAv,
+        inputTokens: lastAuthoritativeUsage?.inputTokens ?? 0,
+        cachedInputTokens: lastAuthoritativeUsage?.cachedInputTokens ?? 0,
+        outputTokens: lastAuthoritativeUsage?.outputTokens ?? 0,
+        thoughtTokens: lastAuthoritativeUsage?.thoughtTokens ?? 0,
+      },
+      false,
+    );
+  };
+
+  const startDurationTicker = () => {
+    if (closing || disconnected) return;
+    if (connectedAtMs === null) {
+      connectedAtMs = performance.now();
+    }
+    if (durationTimer !== null) return;
+    durationTimer = setInterval(() => {
+      if (closing || disconnected) {
+        stopDurationTicker();
+        return;
+      }
+      emitElapsedEstimate();
+    }, DURATION_TICK_INTERVAL_MS);
   };
 
   const sendDcJson = (payload: Record<string, unknown>): boolean => {
@@ -294,6 +354,7 @@ export async function createDuplexWebRtcSession(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             interaction_id: interactionId,
+            session_token: sessionToken || undefined,
             call_id: callId,
             name,
             arguments: args,
@@ -302,7 +363,7 @@ export async function createDuplexWebRtcSession(
         TOOL_FETCH_TIMEOUT_MS,
         connectAbort?.signal,
       );
-      if (disconnected) return;
+      if (closing || disconnected) return;
       const body = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         sendDcJson({
@@ -322,7 +383,7 @@ export async function createDuplexWebRtcSession(
         });
       }
     } catch (err) {
-      if (disconnected) return;
+      if (closing || disconnected) return;
       sendDcJson({
         event_type: "function_result",
         call_id: callId,
@@ -346,7 +407,20 @@ export async function createDuplexWebRtcSession(
     const etype = String(ev.event_type ?? "");
     if (!etype) return;
 
+    // While graceful disconnect is awaiting Google's authoritative `interaction.completed`
+    // usage summary, accept usage & terminal events while dropping everything else.
+    if (closing) {
+      if (etype === "interaction.status_update" && ev.usage) {
+        emitUsage(ev.usage);
+      } else if (etype === "interaction.completed" || etype === "interaction.cancelled") {
+        if (ev.usage) emitUsage(ev.usage);
+        resolveCompletedWait?.();
+      }
+      return;
+    }
+
     if (etype === "interaction.connected") {
+      startDurationTicker();
       events.onPhase("listening");
       return;
     }
@@ -445,6 +519,7 @@ export async function createDuplexWebRtcSession(
 
     if (etype === "interaction.completed" || etype === "interaction.cancelled") {
       if (ev.usage) emitUsage(ev.usage);
+      resolveCompletedWait?.();
       void teardown(false);
       return;
     }
@@ -499,12 +574,33 @@ export async function createDuplexWebRtcSession(
 
   const teardown = (sendComplete: boolean): Promise<void> => {
     if (teardownPromise) return teardownPromise;
-    disconnected = true;
+    closing = true;
+    stopDurationTicker();
+    stopLevelMeter();
+    stopStreamTracks(localStream);
+    localStream = null;
     teardownPromise = (async () => {
       const savedId = interactionId;
+      const savedToken = sessionToken;
       if (sendComplete && sendDcJson({ event_type: "interaction.complete" })) {
-        await new Promise((r) => setTimeout(r, COMPLETE_FLUSH_DELAY_MS));
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveCompletedWait = null;
+            resolve();
+          };
+          resolveCompletedWait = finish;
+          const timer = setTimeout(finish, COMPLETE_WAIT_TIMEOUT_MS);
+        });
       }
+      if (!lastAuthoritativeUsage) {
+        emitElapsedEstimate();
+      }
+      disconnected = true;
+      resolveCompletedWait = null;
       connectAbort?.abort();
       connectAbort = null;
       if (cancelDcOpen) {
@@ -512,7 +608,6 @@ export async function createDuplexWebRtcSession(
         cancelDcOpen = null;
         rejectPending(new Error("WebRTC session disconnected before opening."));
       }
-      stopLevelMeter();
       try {
         dataChannel?.close();
       } catch {
@@ -539,7 +634,7 @@ export async function createDuplexWebRtcSession(
       transcripts.clear();
       events.onTrack(null);
       events.onLevel(0);
-      fireRevoke(savedId);
+      fireRevoke(savedId, savedToken);
       events.onDisconnected();
     })();
     return teardownPromise;
@@ -547,7 +642,7 @@ export async function createDuplexWebRtcSession(
 
   return {
     async connect() {
-      if (disconnected) return;
+      if (closing || disconnected) return;
       connectAbort = new AbortController();
       const overallTimer = setTimeout(() => connectAbort?.abort(), CONNECT_TIMEOUT_MS);
       const startedAt = performance.now();
@@ -583,8 +678,9 @@ export async function createDuplexWebRtcSession(
           throw new Error(brokerData.detail || `Failed to create Duplex session (HTTP ${sessionResp.status})`);
         }
         interactionId = brokerData.interaction_id;
-        if (disconnected) {
-          fireRevoke(interactionId);
+        sessionToken = typeof brokerData.session_token === "string" ? brokerData.session_token : "";
+        if (closing || disconnected) {
+          fireRevoke(interactionId, sessionToken);
           return;
         }
 
@@ -596,7 +692,7 @@ export async function createDuplexWebRtcSession(
             autoGainControl: true,
           },
         });
-        if (disconnected) {
+        if (closing || disconnected) {
           stopStreamTracks(acquiredStream);
           return;
         }
@@ -620,7 +716,7 @@ export async function createDuplexWebRtcSession(
         audioEl.muted = !soundEnabled;
 
         peer.ontrack = (ev) => {
-          if (disconnected) return;
+          if (closing || disconnected) return;
           const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
           if (audioEl) {
             audioEl.srcObject = remoteStream;
@@ -633,7 +729,7 @@ export async function createDuplexWebRtcSession(
         };
 
         peer.onconnectionstatechange = () => {
-          if (disconnected) return;
+          if (closing || disconnected) return;
           if (peer.connectionState === "failed" || peer.connectionState === "closed") {
             events.onError("WebRTC connection to Gemini Live Duplex 1 closed.");
             void teardown(false);
@@ -664,12 +760,13 @@ export async function createDuplexWebRtcSession(
           dc.onopen = () => finish();
           dc.onerror = () => finish(new Error("WebRTC events DataChannel failed."));
           dc.onclose = () => {
+            resolveCompletedWait?.();
             if (!dcSettled) {
               const closeErr = new Error("WebRTC events DataChannel closed before opening.");
               events.onError(closeErr.message);
               finish(closeErr);
               void teardown(false);
-            } else if (!disconnected) {
+            } else if (!closing && !disconnected) {
               void teardown(false);
             }
           };
@@ -686,7 +783,7 @@ export async function createDuplexWebRtcSession(
         const offer = await peer.createOffer();
         await peer.setLocalDescription(offer);
         await waitForIceGathering(peer, ICE_GATHER_TIMEOUT_MS);
-        if (disconnected) return;
+        if (closing || disconnected) return;
         const localSdp = peer.localDescription?.sdp;
         if (!localSdp) {
           throw new Error("Failed to build local WebRTC SDP offer.");
@@ -712,11 +809,12 @@ export async function createDuplexWebRtcSession(
             sdpBody.error?.message || `WebRTC SDP exchange failed (HTTP ${sdpResp.status})`,
           );
         }
-        if (disconnected) return;
+        if (closing || disconnected) return;
         await peer.setRemoteDescription({ type: "answer", sdp: sdpBody.answer_sdp });
         await dcOpenPromise;
-        if (disconnected) return;
+        if (closing || disconnected) return;
 
+        startDurationTicker();
         events.onLatency(Math.round(performance.now() - startedAt));
         events.onPhase("listening");
       } catch (err) {

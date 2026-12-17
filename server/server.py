@@ -1363,6 +1363,7 @@ async def run_live_interaction_tool(request: Request):
             name=body.get("name"),
             call_id=body.get("call_id") or "",
             arguments=body.get("arguments"),
+            session_token=body.get("session_token"),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -1394,6 +1395,7 @@ async def revoke_live_interaction_token(request: Request):
         result = await revoke_duplex_token(
             interaction_id=body.get("interaction_id"),
             owner=owner,
+            session_token=body.get("session_token"),
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))

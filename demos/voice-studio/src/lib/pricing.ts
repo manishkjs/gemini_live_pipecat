@@ -204,6 +204,8 @@ export interface UsageTokenData {
   cache_details?: { text?: number; audio?: number; video?: number; image?: number };
   duplex_audio_seconds?: number | null;
   duplex_audio_video_seconds?: number | null;
+  /** True while Duplex duration reflects a local live clock tick awaiting Google's final usage. */
+  duplex_duration_estimated?: boolean | null;
 }
 
 export interface LiveCostBreakdown {
@@ -424,7 +426,7 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
     residualTokens: split.residualIn, residualOutputTokens: split.residualOut, residualUSD,
     unpricedTokens: { videoIn: card.videoInPerMillion != null || isDuration ? 0 : split.videoIn, videoOut: split.videoOut },
     incomplete,
-    estimated: cacheSplitEstimated || split.residualIn > 0 || split.residualOut > 0 ||
+    estimated: Boolean(usage.duplex_duration_estimated) || cacheSplitEstimated || split.residualIn > 0 || split.residualOut > 0 ||
       (!isDuration && (usage.prompt_token_count == null || usage.response_token_count == null)),
     tier: card.tier, rateCard: card,
   };

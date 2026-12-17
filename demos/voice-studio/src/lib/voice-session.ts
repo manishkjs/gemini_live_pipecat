@@ -1096,6 +1096,7 @@ const FALLBACK_CAUSES: Record<"avatar" | "voice", Record<string, string>> = {
     invalid_sample: "the recording could not be read",
     missing_sample: "no voice sample was recorded",
     expired_key: "the 7-day voice replication key expired",
+    rejected_voice_key: "AI Studio rejected the cloned voice key",
     rejected: "Vertex AI rejected the voice sample",
   },
 };

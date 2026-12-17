@@ -16,6 +16,7 @@ import {
   DEFAULT_SETTINGS,
   arePersonaToolsEditable,
   buildConnectUrl,
+  fallbackHeadline,
   isAvatarActive,
   isGeminiLive1Model,
   isGeminiLiveDuplexModel,
@@ -205,6 +206,23 @@ test('gemini-live-duplex-1 duration + thinking billing and UsageLedger revision 
 
   // Negative duration rejected.
   assert.equal(ledger.ingest({ response_id: 'duplex:bad', duplex_audio_seconds: -5 }), false);
+
+  // Live elapsed-second estimate marks estimated=true; authoritative update clears estimated=false.
+  const estCost = calculateTurnCost('gemini-live-duplex-1', {
+    duplex_audio_seconds: 10,
+    duplex_duration_estimated: true,
+  });
+  assert.ok(estCost && Math.abs(estCost.totalUSD - 0.015) < 1e-12 && estCost.estimated === true);
+  const authCost = calculateTurnCost('gemini-live-duplex-1', {
+    duplex_audio_seconds: 10,
+    duplex_duration_estimated: false,
+  });
+  assert.ok(authCost && Math.abs(authCost.totalUSD - 0.015) < 1e-12 && authCost.estimated === false);
+
+  // AI Studio voice key fallback headline must name AI Studio (never Vertex AI).
+  const keyHeadline = fallbackHeadline('voice', 'Aoede', 'rejected_voice_key');
+  assert.match(keyHeadline, /AI Studio rejected the cloned voice key/);
+  assert.doesNotMatch(keyHeadline, /Vertex AI/);
 });
 
 test('parseDuplexUsagePayload handles valid, empty, and malformed inputs', () => {
@@ -520,20 +538,64 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     assert.equal(audioCtxCreated, 2);
     assert.equal(audioCtxClosed, 2);
 
-    // 6. Concurrent disconnect() during 120ms close flush waits for full teardown before resolving.
+    // 6. Concurrent disconnect() awaits interaction.completed usage and coalesces full teardown.
     let disconnectedCount = 0;
+    const usageEvents = [];
+    const revokeBodies = [];
     const track6 = { kind: 'audio', enabled: true, stopped: false, stop() { this.stopped = true; } };
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
       value: { mediaDevices: { getUserMedia: async () => new FakeMediaStream([track6]) } },
     });
-    const ev6 = { ...mkEvents(), onDisconnected: () => { disconnectedCount += 1; } };
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/revoke')) {
+        revokeBodies.push(JSON.parse(String(init?.body || '{}')));
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (String(url).includes(':webrtc')) {
+        return { ok: true, status: 200, json: async () => ({ answer_sdp: 'v=0' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          interaction_id: 'int_dc_usage_12345678',
+          auth_token: 'auth_tokens/dc123',
+          session_token: 'sess_tok_proxy_ok',
+          webrtc_url: 'https://generativelanguage.googleapis.com/v1beta/interactions/int_dc_usage_12345678:webrtc',
+        }),
+      };
+    };
+    const ev6 = {
+      ...mkEvents(),
+      onDisconnected: () => { disconnectedCount += 1; },
+      onMetricUpdate: (type, val) => { if (type === 'usage') usageEvents.push(val); },
+    };
     const s6 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, ev6);
     const p6 = s6.connect();
     await new Promise((r) => setTimeout(r, 15));
     lastDc.readyState = 'open';
+    lastDc.send = (payload) => {
+      const parsed = JSON.parse(payload);
+      if (parsed.event_type === 'interaction.complete') {
+        setTimeout(() => {
+          lastDc.onmessage?.({
+            data: JSON.stringify({
+              event_type: 'interaction.completed',
+              usage: { total_audio_seconds: 12, total_input_tokens: 400, total_output_tokens: 80 },
+            }),
+          });
+        }, 25);
+      }
+    };
     lastDc.onopen();
     await p6;
+    // Wait for 1s live duration ticker to emit a running estimated cost mid-call.
+    await new Promise((r) => setTimeout(r, 1150));
+    assert.ok(usageEvents.length >= 1, 'live duration ticker must emit mid-call estimated usage');
+    assert.equal(usageEvents[0].duplex_duration_estimated, true);
+    assert.ok(usageEvents[0].duplex_audio_seconds >= 1);
+
     const d1 = s6.disconnect();
     const d2 = s6.disconnect();
     await d2;
@@ -541,6 +603,10 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     assert.equal(disconnectedCount, 1);
     await d1;
     assert.equal(disconnectedCount, 1);
+    const finalEv = usageEvents[usageEvents.length - 1];
+    assert.equal(finalEv.duplex_audio_seconds, 12);
+    assert.equal(finalEv.duplex_duration_estimated, false);
+    assert.equal(revokeBodies[0].session_token, 'sess_tok_proxy_ok');
 
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(unhandled, []);

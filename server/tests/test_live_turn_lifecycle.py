@@ -279,6 +279,42 @@ class TestSileroOnlyActivityEnd(_Harness):
         await self.llm._handle_user_stopped_speaking(UserStoppedSpeakingFrame())
         self.assertEqual(self.llm._session.send_realtime_input.await_count, 2)
 
+    async def test_pre_connect_and_reconnect_speech_stop_never_sends_unpaired_activity_end(self):
+        self.llm._vad_disabled = True
+        self.llm._ready_for_realtime_input = False
+        self.llm._session = None
+
+        with patch.object(GeminiLiveLLMService, "process_frame", new=AsyncMock()):
+            # Speech starts BEFORE WebSocket connects (session is None).
+            await self.llm.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            # WebSocket finishes connecting mid-speech.
+            sess1 = SimpleNamespace(send_realtime_input=AsyncMock(), send_client_content=AsyncMock())
+            self.llm._session = sess1
+            self.llm._ready_for_realtime_input = True
+            # Stop arrives without activity_start ever having been sent on sess1 -> must skip activity_end!
+            await self.llm.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess1.send_realtime_input.await_count, 0)
+
+            # Normal turn on sess1 sends paired activity_start then activity_end.
+            await self.llm.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess1.send_realtime_input.await_count, 1)
+            await self.llm.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess1.send_realtime_input.await_count, 2)
+
+            # Speech starts on sess1, then socket reconnects to sess2 before stop arrives.
+            await self.llm.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess1.send_realtime_input.await_count, 3)
+            sess2 = SimpleNamespace(send_realtime_input=AsyncMock(), send_client_content=AsyncMock())
+            self.llm._session = sess2
+            await self.llm.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess2.send_realtime_input.await_count, 0)
+
+            # Next turn on sess2 opens and closes cleanly.
+            await self.llm.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess2.send_realtime_input.await_count, 1)
+            await self.llm.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess2.send_realtime_input.await_count, 2)
+
 
 def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
     import struct

@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from typing import Any, Awaitable, Callable, Optional
@@ -158,11 +161,45 @@ class LiveInteractionRecord:
     persona_id: str
     voice: str
     auth_token_suffix: str
+    session_token_hash: str = ""
     handlers: dict[str, ToolHandler] = field(default_factory=dict)
     stateful_tools: bool = False
     hydrated_cross_instance: bool = False
     created_at: float = field(default_factory=time.monotonic)
     expires_at: float = field(default_factory=lambda: time.monotonic() + SESSION_TTL_SECS)
+
+
+def _hash_session_token(token: Optional[str]) -> str:
+    """Return SHA-256 hex digest for a non-empty per-session client token."""
+    cleaned = token.strip() if isinstance(token, str) else ""
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+
+def _is_record_authorized(
+    *,
+    owner: str,
+    record_owner: str,
+    session_token: Optional[str],
+    record_token_hash: str,
+) -> bool:
+    """Authorize tool/revoke access against the session's bound caller.
+
+    When IAP authenticated the session (`user:<email>`), identity must always match.
+    For non-IAP (`ip:<addr>`) sessions that carry a server-minted `session_token_hash`,
+    the caller must present the matching `session_token` — surviving multi-egress
+    proxy IP rotation while also isolating clients behind the same NAT.
+    """
+    if record_owner.startswith("user:"):
+        return owner == record_owner
+    if record_owner.startswith("ip:") and record_token_hash:
+        if not isinstance(session_token, str) or not session_token.strip():
+            return False
+        return hmac.compare_digest(_hash_session_token(session_token), record_token_hash)
+    if isinstance(session_token, str) and session_token.strip() and record_token_hash:
+        return hmac.compare_digest(_hash_session_token(session_token), record_token_hash)
+    return owner == record_owner
 
 
 def is_stateful_persona_arch(arch: Any) -> bool:
@@ -275,6 +312,7 @@ class LiveInteractionStore:
                         "persona_id": record.persona_id,
                         "voice": record.voice,
                         "auth_token_suffix": record.auth_token_suffix,
+                        "session_token_hash": record.session_token_hash,
                         "stateful_tools": bool(record.stateful_tools),
                     },
                     ttl_seconds=ttl,
@@ -364,6 +402,7 @@ class LiveInteractionStore:
             persona_id=persona_id,
             voice=str(data.get("voice") or "Fola"),
             auth_token_suffix=str(data.get("auth_token_suffix") or ""),
+            session_token_hash=str(data.get("session_token_hash") or ""),
             handlers=build_interaction_handlers(persona_id),
             stateful_tools=bool(data.get("stateful_tools", False)),
             hydrated_cross_instance=True,
@@ -371,7 +410,9 @@ class LiveInteractionStore:
             expires_at=now_mono + remaining,
         )
 
-    def get_owned(self, interaction_id: str, owner: str) -> LiveInteractionRecord:
+    def get_owned(
+        self, interaction_id: str, owner: str, *, session_token: Optional[str] = None
+    ) -> LiveInteractionRecord:
         now = time.monotonic()
         shared = self._get_shared_store()
         if shared is not None:
@@ -380,11 +421,25 @@ class LiveInteractionStore:
                 with self._lock:
                     self._records.pop(interaction_id, None)
                 raise KeyError("Interaction session not found or expired.")
-            if str(shared_data["owner"]) != owner:
+            if not _is_record_authorized(
+                owner=owner,
+                record_owner=str(shared_data["owner"]),
+                session_token=session_token,
+                record_token_hash=str(shared_data.get("session_token_hash") or ""),
+            ):
                 raise PermissionError("Interaction session belongs to another caller.")
             with self._lock:
                 local_rec = self._records.get(interaction_id)
-                if local_rec is not None and local_rec.expires_at > now and local_rec.owner == owner:
+                if (
+                    local_rec is not None
+                    and local_rec.expires_at > now
+                    and _is_record_authorized(
+                        owner=owner,
+                        record_owner=local_rec.owner,
+                        session_token=session_token,
+                        record_token_hash=local_rec.session_token_hash,
+                    )
+                ):
                     return local_rec
             hydrated = self._record_from_shared_data(interaction_id, shared_data)
             if hydrated.expires_at <= time.monotonic():
@@ -392,7 +447,16 @@ class LiveInteractionStore:
             with self._lock:
                 self._purge_expired_locked(time.monotonic())
                 existing = self._records.get(interaction_id)
-                if existing is not None and existing.expires_at > time.monotonic() and existing.owner == owner:
+                if (
+                    existing is not None
+                    and existing.expires_at > time.monotonic()
+                    and _is_record_authorized(
+                        owner=owner,
+                        record_owner=existing.owner,
+                        session_token=session_token,
+                        record_token_hash=existing.session_token_hash,
+                    )
+                ):
                     return existing
                 if len(self._records) < self._max_sessions:
                     self._records[interaction_id] = hydrated
@@ -403,11 +467,18 @@ class LiveInteractionStore:
             if rec is None or rec.expires_at <= now:
                 self._records.pop(interaction_id, None)
                 raise KeyError("Interaction session not found or expired.")
-            if rec.owner != owner:
+            if not _is_record_authorized(
+                owner=owner,
+                record_owner=rec.owner,
+                session_token=session_token,
+                record_token_hash=rec.session_token_hash,
+            ):
                 raise PermissionError("Interaction session belongs to another caller.")
             return rec
 
-    def pop_owned(self, interaction_id: str, owner: str) -> Optional[LiveInteractionRecord]:
+    def pop_owned(
+        self, interaction_id: str, owner: str, *, session_token: Optional[str] = None
+    ) -> Optional[LiveInteractionRecord]:
         now = time.monotonic()
         shared = self._get_shared_store()
         with self._lock:
@@ -416,14 +487,24 @@ class LiveInteractionStore:
                 self._records.pop(interaction_id, None)
                 rec = None
             if rec is not None:
-                if rec.owner != owner:
+                if not _is_record_authorized(
+                    owner=owner,
+                    record_owner=rec.owner,
+                    session_token=session_token,
+                    record_token_hash=rec.session_token_hash,
+                ):
                     raise PermissionError("Interaction session belongs to another caller.")
                 self._records.pop(interaction_id, None)
         if rec is None and shared is not None:
             shared_data = self._read_shared(interaction_id)
             if shared_data is None:
                 return None
-            if str(shared_data["owner"]) != owner:
+            if not _is_record_authorized(
+                owner=owner,
+                record_owner=str(shared_data["owner"]),
+                session_token=session_token,
+                record_token_hash=str(shared_data.get("session_token_hash") or ""),
+            ):
                 raise PermissionError("Interaction session belongs to another caller.")
             rec = self._record_from_shared_data(interaction_id, shared_data)
         if shared is not None:
@@ -734,6 +815,7 @@ async def create_duplex_session(
         expires_at_iso = str(token_resp.get("expires_at") or token_payload["expire_time"])
 
         target_store = store or _DEFAULT_STORE
+        session_token = secrets.token_urlsafe(24)
         now = time.monotonic()
         try:
             evicted = await asyncio.to_thread(
@@ -745,6 +827,7 @@ async def create_duplex_session(
                     persona_id=persona_id,
                     voice=resolved_voice,
                     auth_token_suffix=_extract_token_suffix(auth_token),
+                    session_token_hash=_hash_session_token(session_token),
                     handlers=handlers,
                     stateful_tools=stateful_tools,
                     created_at=now,
@@ -771,6 +854,7 @@ async def create_duplex_session(
     return {
         "interaction_id": interaction_id,
         "auth_token": auth_token,
+        "session_token": session_token,
         "expires_at": expires_at_iso,
         "model": DUPLEX_MODEL,
         "voice": resolved_voice,
@@ -788,6 +872,7 @@ async def execute_duplex_tool(
     name: str,
     call_id: str,
     arguments: Any,
+    session_token: Optional[str] = None,
     store: Optional[LiveInteractionStore] = None,
 ) -> dict[str, Any]:
     """Execute one declared tool handler for an owner-verified Duplex interaction."""
@@ -803,7 +888,9 @@ async def execute_duplex_tool(
         raise ValueError("Tool arguments must be a JSON object.")
 
     target_store = store or _DEFAULT_STORE
-    record = await asyncio.to_thread(target_store.get_owned, clean_id, owner)
+    record = await asyncio.to_thread(
+        target_store.get_owned, clean_id, owner, session_token=session_token
+    )
     if record.stateful_tools and record.hydrated_cross_instance:
         raise LiveInteractionError(
             409,
@@ -856,6 +943,7 @@ async def revoke_duplex_token(
     *,
     interaction_id: str,
     owner: str,
+    session_token: Optional[str] = None,
     project_id: Optional[str] = None,
     store: Optional[LiveInteractionStore] = None,
     http_client: Optional[httpx.AsyncClient] = None,
@@ -863,7 +951,9 @@ async def revoke_duplex_token(
     """Remove the session record and best-effort revoke its ephemeral auth token."""
     clean_id = validate_interaction_id(interaction_id)
     target_store = store or _DEFAULT_STORE
-    record = await asyncio.to_thread(target_store.pop_owned, clean_id, owner)
+    record = await asyncio.to_thread(
+        target_store.pop_owned, clean_id, owner, session_token=session_token
+    )
     if record is None or not record.auth_token_suffix:
         return {"revoked": False}
 
