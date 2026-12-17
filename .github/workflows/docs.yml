@@ -1,10 +1,10 @@
 name: Deploy docs to GitHub Pages
 
-# Builds ONLY docs-site/ and publishes to GitHub Pages.
-# This is completely separate from the Cloud Run application deploy.
+# Redirects legacy https://manishkjs.github.io/gemini_live_pipecat/* links to the
+# single canonical docs site at https://manishkjs.github.io/gemini-live/*.
 on:
   push:
-    branches: [ui-changes-sep, main]
+    branches: [main]
     paths:
       - 'docs-site/**'
       - '.github/workflows/docs.yml'
@@ -22,9 +22,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: docs-site
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,14 +29,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: docs-site/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Build site
-        run: npm run build
-      - name: Run CSS, asset, and base-path regression tests
-        run: npm test
+      - name: Run redirect unit tests
+        run: node --test docs-site/build-redirect.test.mjs
+      - name: Generate canonical redirect pages
+        run: node docs-site/build-redirect.mjs
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -55,17 +48,12 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
-      - name: Verify live CSS stylesheets return HTTP 200
+      - name: Verify live redirect targets canonical /gemini-live/
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
           node - <<'NODE'
-          const pageUrl = process.env.PAGE_URL;
-          const u = new URL(pageUrl);
-          const origin = u.origin;
-          const basePath = u.pathname.replace(/\/$/, '');
           const routes = ['', 'optimization/'];
-
           async function fetchWithRetry(url, attempts = 4) {
             let lastErr;
             for (let i = 1; i <= attempts; i++) {
@@ -82,32 +70,12 @@ jobs:
           }
 
           for (const route of routes) {
-            const url = `${origin}${basePath}/${route}`;
+            const url = `${process.env.PAGE_URL}${route}`;
+            const expected = `https://manishkjs.github.io/gemini-live/${route}`;
             const html = await (await fetchWithRetry(url)).text();
-            const hrefs = [];
-            for (const m of html.matchAll(/<link\b([^>]+)>/gi)) {
-              const attrs = m[1];
-              const rel = attrs.match(/\brel=["']([^"']+)["']/i)?.[1]?.toLowerCase().split(/\s+/) ?? [];
-              const href = attrs.match(/\bhref=["']([^"']+)["']/i)?.[1]?.trim();
-              if (rel.includes('stylesheet') && href && !/^https?:/i.test(href)) {
-                hrefs.push(href);
-              }
+            if (!html.includes(`url=${expected}`)) {
+              throw new Error(`Expected redirect meta to ${expected} on ${url}`);
             }
-            if (hrefs.length === 0) {
-              throw new Error(`No local stylesheets found on ${url}`);
-            }
-            for (const href of hrefs) {
-              const expectedPrefix = basePath ? `${basePath}/` : '/';
-              if (!href.startsWith(expectedPrefix)) {
-                throw new Error(`Cross-repo stylesheet "${href}" on ${url} (expected prefix "${expectedPrefix}")`);
-              }
-              const cssRes = await fetchWithRetry(`${origin}${href}`);
-              const cssBytes = (await cssRes.text()).length;
-              if (cssBytes === 0) {
-                throw new Error(`Empty stylesheet ${origin}${href}`);
-              }
-              console.log(`  200 (${cssBytes} bytes) ${origin}${href}`);
-            }
+            console.log(`  OK: ${url} -> ${expected}`);
           }
-          console.log('[verify-live] OK: all live CSS stylesheets returned HTTP 200.');
           NODE
