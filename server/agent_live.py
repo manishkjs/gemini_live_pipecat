@@ -146,20 +146,35 @@ _OUTAGE_HINTS = (
     "quota", "exhausted", "rate limit", "429", "unavailable", "deadline",
     "timeout", "timed out", "overloaded", "try again",
 )
+# Protocol / turn-state 1007 closes that are never caused by custom voice/avatar media.
+_NON_MEDIA_PROTOCOL_HINTS = (
+    "realtime_input", "activity_start", "activity_end", "unpaired",
+    "client_content", "tool_response", "function_call", "function_response",
+    "history_config", "blocking", "scheduling", "turn_complete",
+    "session_resumption",
+)
 _MEDIA_HINTS = {
     "avatar": ("avatar", "image"),
     "voice": ("voice", "wav", "audio", "replicated", "speech"),
 }
 
 
-def classify_custom_media_rejection(error: BaseException, *, avatar: bool, voice: bool) -> set:
+def classify_custom_media_rejection(
+    error: BaseException,
+    *,
+    avatar: bool,
+    voice: bool,
+    require_explicit_match: bool = False,
+) -> set:
     """Name the custom media ("avatar", "voice") a Live connection error blames.
 
     Only a 1007/1008 close can blame media, and never one that reads like an
-    outage (quota, overload, timeout): those must surface, not be hidden by a
-    silent swap to prebuilt media. A rejection that names a part blames just
-    that part, if the session has it; one that names nothing blames every
-    custom part the session sent.
+    outage (quota, overload, timeout) or a runtime protocol/turn-state error
+    (e.g. unpaired realtime_input.activity_end): those must surface or reconnect
+    cleanly, not be hidden by a silent swap to prebuilt media. A rejection that
+    names a part blames just that part, if the session has it; one that names
+    nothing blames every custom part only at setup time (when
+    ``require_explicit_match`` is False).
     """
     configured = {part for part, sent in (("avatar", avatar), ("voice", voice)) if sent}
     text = str(error)
@@ -170,8 +185,12 @@ def classify_custom_media_rejection(error: BaseException, *, avatar: bool, voice
     lowered = text.lower()
     if any(hint in lowered for hint in _OUTAGE_HINTS):
         return set()
+    if any(hint in lowered for hint in _NON_MEDIA_PROTOCOL_HINTS):
+        return set()
     named = {part for part, hints in _MEDIA_HINTS.items() if any(hint in lowered for hint in hints)}
-    return named & configured if named else configured
+    if named:
+        return named & configured
+    return set() if require_explicit_match else configured
 
 
 def _rejection_detail(error: BaseException) -> str:
@@ -938,9 +957,14 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 self._ttft_anchored_to_speech_end = False
                 self._ttft_reported_for_response = False
                 self._last_user_speech_activity_at = time.monotonic()
-            if getattr(self, "_vad_disabled", False) and not getattr(self, "_activity_start_sent_for_turn", False):
-                self._activity_start_sent_for_turn = True
-                await self._handle_user_started_speaking(frame)
+            if getattr(self, "_vad_disabled", False):
+                session = getattr(self, "_session", None)
+                if (
+                    not getattr(self, "_activity_start_sent_for_turn", False)
+                    or session is None
+                    or getattr(self, "_activity_window_open_session", None) is not session
+                ):
+                    await self._handle_user_started_speaking(frame)
         elif isinstance(frame, UserStartedSpeakingFrame):
             self.__dict__.update(_turn_had_audible_pcm=False, _trailing_silent_pcm_bytes=0, _suppressing_trailing_silence=False, _watchdog_closed_current_turn=False)
             if not getattr(self, "_suppress_delayed_server_interrupted", False):
@@ -970,9 +994,24 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
     async def _handle_user_started_speaking(self, frame):
         self._user_is_speaking = True
         if getattr(self, "_vad_disabled", False):
-            if getattr(self, "_activity_start_sent_for_turn", False) and isinstance(frame, UserStartedSpeakingFrame):
+            pre_session = getattr(self, "_session", None)
+            ready = bool(getattr(self, "_ready_for_realtime_input", False))
+            if pre_session is not None and getattr(self, "_activity_window_open_session", None) is pre_session:
+                return
+            if pre_session is None or not ready:
+                # Socket is not ready for realtime input yet (e.g. pre-connect speech or
+                # mid-reconnect): do not mark an activity window open so a subsequent stop
+                # cannot send an unpaired realtime_input.activity_end (WS 1007).
+                self._activity_start_sent_for_turn = False
                 return
             self._activity_start_sent_for_turn = True
+            await super()._handle_user_started_speaking(frame)
+            if (
+                getattr(self, "_session", None) is pre_session
+                and bool(getattr(self, "_ready_for_realtime_input", False))
+            ):
+                self._activity_window_open_session = pre_session
+            return
         await super()._handle_user_started_speaking(frame)
 
     async def _handle_user_stopped_speaking(self, frame):
@@ -982,8 +1021,32 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             if getattr(self, "_activity_end_sent_for_turn", False) and isinstance(frame, UserStoppedSpeakingFrame):
                 self._activity_end_sent_for_turn = False
                 return
+            session = getattr(self, "_session", None)
+            if session is None or getattr(self, "_activity_window_open_session", None) is not session:
+                # Never emit an unpaired realtime_input.activity_end when activity_start
+                # was not sent on this active WebSocket session (Gemini Live closes with 1007).
+                self._activity_window_open_session = None
+                if hasattr(self, "_user_audio_preroll_buffer"):
+                    self._user_audio_preroll_buffer = bytearray()
+                logger.debug(
+                    "[LiveVAD] Skipping unpaired activity_end (no active activity_start on current session)."
+                )
+                return
+            self._activity_window_open_session = None
             self._activity_end_sent_for_turn = True
         await super()._handle_user_stopped_speaking(frame)
+
+    async def _send_user_audio(self, frame):
+        if (
+            getattr(self, "_vad_disabled", False)
+            and getattr(self, "_user_is_speaking", False)
+            and getattr(self, "_session", None) is not None
+            and getattr(self, "_activity_window_open_session", None) is not getattr(self, "_session", None)
+        ):
+            # Speech started before this WebSocket session opened an activity window;
+            # skip sending raw PCM outside an activity_start..activity_end window.
+            return
+        await super()._send_user_audio(frame)
 
     async def _create_single_response(self, messages_list):
         self.__dict__.update(_turn_had_audible_pcm=False, _trailing_silent_pcm_bytes=0, _suppressing_trailing_silence=False, _watchdog_closed_current_turn=False)
@@ -1286,6 +1349,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
     async def _handle_session_ready(self, session):
         self._avatar_mp4_buffer = bytearray()
+        self._session_ready_for_media_check = True
         await super()._handle_session_ready(session)
         session_id = getattr(session, 'session_id', None) or getattr(session, 'id', None)
         if session_id:
@@ -1339,15 +1403,21 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             if "video" in s: return "video"
             return s
 
-        prompt_details = {}
-        if hasattr(usage, 'prompt_tokens_details') and usage.prompt_tokens_details:
-            for d in usage.prompt_tokens_details:
-                prompt_details[clean_modality(d.modality)] = d.token_count
+        def accumulate_details(details):
+            counts: dict[str, int] = {}
+            if not details:
+                return counts
+            for d in details:
+                val = getattr(d, "token_count", None)
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    continue
+                key = clean_modality(getattr(d, "modality", ""))
+                counts[key] = counts.get(key, 0) + val
+            return counts
 
-        response_details = {}
-        if hasattr(usage, 'response_tokens_details') and usage.response_tokens_details:
-            for d in usage.response_tokens_details:
-                response_details[clean_modality(d.modality)] = d.token_count
+        prompt_details = accumulate_details(getattr(usage, "prompt_tokens_details", None))
+        response_details = accumulate_details(getattr(usage, "response_tokens_details", None))
+        cache_details = accumulate_details(getattr(usage, "cache_tokens_details", None))
 
         prompt_tokens = int(getattr(usage, 'prompt_token_count', 0) or 0)
         response_tokens = int(getattr(usage, 'response_token_count', 0) or 0)
@@ -1359,6 +1429,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             "total_token_count": total_tokens,
             "prompt_details": prompt_details,
             "response_details": response_details,
+            "cache_details": cache_details,
             "cached_content_token_count": getattr(usage, "cached_content_token_count", None),
             "thoughts_token_count": getattr(usage, "thoughts_token_count", None),
             "tool_use_prompt_token_count": getattr(usage, "tool_use_prompt_token_count", None),
@@ -1395,9 +1466,14 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             # 1. Effective context tokens reached or exceeded the configured threshold
             # 2. OR prompt tokens dropped significantly (>150 tokens) while turn count > 1 (signature of FIFO eviction compaction)
             compression_detected = False
+            compaction_floor = max(1000, int(threshold * 0.8))
             if effective_context_tot >= threshold and not getattr(self, '_context_compression_triggered', False):
                 compression_detected = True
-            elif current_prompt > 0 and last_prompt > 1000 and current_prompt < (last_prompt - 150):
+            elif (
+                current_prompt > 0
+                and last_prompt >= compaction_floor
+                and current_prompt < (last_prompt - 150)
+            ):
                 compression_detected = True
                 logger.info(f"🗜️ [Context Compression] Compaction detected! Prompt tokens contracted from {last_prompt} to {current_prompt}")
 
@@ -1564,6 +1640,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         # blames, so each retry carries strictly less custom media: at most three
         # attempts, and anything that is not a media rejection surfaces at once.
         while True:
+            self._session_ready_for_media_check = False
             attempt = config.model_copy(deep=True)
             self._apply_custom_media(attempt, lang_code)
             try:
@@ -1573,10 +1650,23 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     raise
 
     async def _handle_connection_error(self, error):
-        # A rejection after setup: drop the blamed media so the reconnect Pipecat
-        # is about to make comes back with the prebuilt voice or avatar.
-        self._reject_custom_media(error)
+        # Reset per-turn activity tracking so the reconnected session accepts the next
+        # utterance cleanly. Only enforce strict explicit-match media rejection after
+        # setup has succeeded; Pipecat routes setup-time opens here too.
+        was_ready = bool(getattr(self, "_session_ready_for_media_check", False))
+        self._session_ready_for_media_check = False
+        self._activity_window_open_session = None
+        self._activity_start_sent_for_turn = False
+        self._activity_end_sent_for_turn = False
+        self._reject_custom_media(error, require_explicit_match=was_ready)
         return await super()._handle_connection_error(error)
+
+    async def _disconnect(self):
+        self._session_ready_for_media_check = False
+        self._activity_window_open_session = None
+        self._activity_start_sent_for_turn = False
+        self._activity_end_sent_for_turn = False
+        return await super()._disconnect()
 
     def _apply_custom_media(self, config, lang_code):
         self._apply_custom_voice(config, lang_code)
@@ -1654,7 +1744,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         config.avatar_config = AvatarConfig(avatar_name=name)
         logger.info(f"🎭 [Live Avatar] Configured prebuilt avatar_name='{name}' with response_modalities=[VIDEO]")
 
-    def _reject_custom_media(self, error) -> set:
+    def _reject_custom_media(self, error, *, require_explicit_match: bool = False) -> set:
         """Drop whichever custom media `error` blames and return what was dropped."""
         rejected = classify_custom_media_rejection(
             error,
@@ -1663,6 +1753,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 getattr(self, "_replicated_voice_sample", None)
                 or getattr(self, "_replicated_voice_key", None)
             ),
+            require_explicit_match=require_explicit_match,
         )
         detail = _rejection_detail(error)
         not_allowlisted = "not allowlisted" in detail.lower()
@@ -1675,6 +1766,11 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             )
         if "voice" in rejected:
             used_voice_key = bool(getattr(self, "_replicated_voice_key", None))
+            voice_code = (
+                "project_not_allowlisted"
+                if not_allowlisted
+                else ("rejected_voice_key" if used_voice_key else "rejected")
+            )
             self._fall_back_voice(
                 "This project is not allowlisted for cloned Live voices" if not_allowlisted
                 else (
@@ -1682,7 +1778,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     if used_voice_key
                     else f"Vertex AI rejected the voice sample ({detail})"
                 ),
-                code,
+                voice_code,
             )
         return rejected
 
@@ -1729,22 +1825,47 @@ class CustomGeminiLiveVertexLLMService(GeminiSessionLoggerMixin, GeminiLiveVerte
 
 class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService):
     @property
-    def _is_gemini_3(self) -> bool:
-        """Treat Gemini 3.x and 4.x Live identically for Pipecat 1.16 wire kicks.
+    def _is_gemini_live_1(self) -> bool:
+        """Return True when the configured model is `gemini-live-1`."""
+        model = (getattr(self._settings, "model", "") or "").strip().lower()
+        clean = model.removeprefix("models/").removesuffix("-aistudio")
+        return clean == "gemini-live-1"
 
-        Pipecat 1.16 checks ``version[0] == 3``, which returns False for
-        ``models/gemini-4-live`` (version ``(4, 0)``) and skips the
-        ``send_realtime_input(text=" ")`` inference kick after ``send_client_content``
-        with ``HistoryConfig(initial_history_in_client_content=True)``, leaving
-        initial greetings and idle triggers silent.
+    @property
+    def _is_gemini_3(self) -> bool:
+        """Treat Gemini 3.x, 4.x, and `gemini-live-1` identically for Pipecat wire kicks.
+
+        Pipecat 1.16 parses ``models/gemini-live-1`` as ``(1, 0)`` and checks
+        ``version[0] == 3``, which returns False for ``gemini-4-live`` and
+        ``gemini-live-1``, skipping the ``send_realtime_input(text=" ")`` kick.
         """
+        if self._is_gemini_live_1:
+            return True
         version = self._gemini_version
         return version is not None and version[0] >= 3
 
+    def _get_history_config(self):
+        """Omit ``setup.history_config`` on ``gemini-live-1`` BidiGenerateContent.
+
+        ``gemini-live-1`` does not support ``setup.history_config`` on
+        ``BidiGenerateContent`` yet and closes setup with WebSocket 1007 if sent.
+        """
+        if self._is_gemini_live_1:
+            return None
+        return super()._get_history_config()
+
+    @property
+    def _tools_default_to_non_blocking(self) -> bool:
+        """``gemini-live-1`` follows the 3.8+ default of NON_BLOCKING tools."""
+        if self._is_gemini_live_1:
+            return True
+        return super()._tools_default_to_non_blocking
+
     def _is_gemini_4_thinker_talker(self) -> bool:
-        """Return True when `gemini-4-live` routes to Thinker-Talker (`low`/`medium`/`high`)."""
-        model = (getattr(self._settings, "model", "") or "").lower()
-        if "gemini-4-live" not in model:
+        """Return True when merged Live (`gemini-4-live` / `gemini-live-1`) runs Thinker-Talker."""
+        model = (getattr(self._settings, "model", "") or "").strip().lower()
+        clean = model.removeprefix("models/").removesuffix("-aistudio")
+        if clean not in ("gemini-4-live", "gemini-live-1"):
             return False
         thinking = getattr(self._settings, "thinking", None)
         raw_level = None
@@ -1964,6 +2085,7 @@ class StartTriggerProcessor(FrameProcessor):
 VALID_THINKING_LEVELS = ("minimal", "low", "medium", "high")
 
 AI_STUDIO_LIVE_MODELS = {
+    "gemini-live-1",
     "gemini-4-live",
     "gemini-3.8-live-extended-thinking",
     "gemini-3.5-live-preview",
@@ -1974,6 +2096,10 @@ AI_STUDIO_LIVE_MODELS = {
     "gemini-2.5-flash-native-audio-preview-09-2025",
     "gemini-2.5-flash-native-audio-preview-12-2025",
 }
+LIVE_INTERACTIONS_ONLY_MODELS = frozenset({"gemini-live-duplex-1"})
+AI_STUDIO_EXTENDED_VOICE_MODELS = frozenset({"gemini-live-1", "gemini-4-live", "gemini-live-duplex-1"})
+AI_STUDIO_VOICE_KEY_MODELS = frozenset({"gemini-live-1", "gemini-4-live"})
+AI_STUDIO_PROACTIVE_AUDIO_MODELS = frozenset({"gemini-live-1", "gemini-4-live"})
 VERTEX_LIVE_MODELS = {
     "gemini-3.8-live",
     "gemini-3.8-live-preview",
@@ -2006,8 +2132,11 @@ def resolve_live_model_gateway(model: str) -> tuple[bool, str]:
       to `gemini-3.8-live` on Vertex AI.
     - On AI Studio, `gemini-3.8-live-aistudio` strips `-aistudio` and sends `gemini-3.8-live`.
     """
-    clean_model = model[:-9] if model.endswith("-aistudio") else model
-    if model.endswith("-aistudio") or clean_model in AI_STUDIO_LIVE_MODELS:
+    raw = (model or "").strip().lower()
+    has_aistudio_suffix = raw.endswith("-aistudio")
+    stripped = raw[:-9] if has_aistudio_suffix else raw
+    clean_model = stripped.removeprefix("models/").removeprefix("google/")
+    if has_aistudio_suffix or clean_model in AI_STUDIO_LIVE_MODELS or clean_model in LIVE_INTERACTIONS_ONLY_MODELS:
         clean_model = AI_STUDIO_RENAME_MAP.get(clean_model, clean_model)
         return True, clean_model
     clean_model = VERTEX_RENAME_MAP.get(clean_model, clean_model)
@@ -2160,7 +2289,7 @@ def resolve_live_voice_name(
     if use_external_tts:
         return None
     voice_name = (voice or "").strip() or "Aoede"
-    supports_extended = (clean_model or "").strip().lower() == "gemini-4-live"
+    supports_extended = (clean_model or "").strip().lower() in AI_STUDIO_EXTENDED_VOICE_MODELS
     is_clone_or_custom = voice_name.startswith("Custom") or "clone" in voice_name.lower()
     is_unsupported_extended = (
         not supports_extended
@@ -2950,18 +3079,31 @@ async def _run_agent_live_session(
     tools_schema = ToolsSchema(standard_tools=standard_tools)
 
     is_ai_studio, clean_model = resolve_live_model_gateway(model)
+    if clean_model in LIVE_INTERACTIONS_ONLY_MODELS:
+        raise ValueError(
+            f"{clean_model} requires the Live Interactions API (WebRTC/WebSocket) and is not supported on BidiGenerateContent."
+        )
+    if clean_model == "gemini-live-1":
+        if avatar_enabled:
+            raise ValueError(
+                "Live Avatar is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
+            )
+        if str(voice or "").strip() == "Custom-Live-Voice" or (custom_voice_audio and str(custom_voice_audio).strip()):
+            raise ValueError(
+                "Custom uploaded 24 kHz WAV cloning is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
+            )
     resolved_avatar_name = resolve_prebuilt_avatar_name(avatar_name, persona_id, voice, gender)
     is_custom_voice = voice_profiles.is_custom_clone_voice(voice)
     replicated_voice_key: Optional[str] = None
     replicated_voice_bytes: Optional[bytes] = None
     voice_clone_requested = False
 
-    # AI Studio `gemini-4-live` supports stateless `voicekey_...` replication natively in
-    # `SpeechConfig(voice_config=VoiceConfig(voice=<voicekey>))` (both Talker-Only and
+    # AI Studio `gemini-live-1` and `gemini-4-live` support stateless `voicekey_...` replication
+    # natively in `SpeechConfig(voice_config=VoiceConfig(voice=<voicekey>))` (both Talker-Only and
     # Thinker-Talker), whereas raw WAV `ReplicatedVoiceConfig` is Vertex AI `gemini-3.8-live` only.
     use_ai_studio_voice_key = (
         is_ai_studio
-        and clean_model == "gemini-4-live"
+        and clean_model in AI_STUDIO_VOICE_KEY_MODELS
         and not avatar_enabled
         and not custom_voice_audio
         and voice_profiles.is_gemini_clone_voice(voice)
@@ -2973,8 +3115,9 @@ async def _run_agent_live_session(
         if loaded_key and voice_profiles.is_valid_gemini_voice_key(loaded_key):
             replicated_voice_key = loaded_key
             logger.info(
-                "🎙️ [Live Voice Clone] Enabled AI Studio voicekey replication on gemini-4-live "
+                "🎙️ [Live Voice Clone] Enabled AI Studio voicekey replication on {} "
                 "(voice='{}', key_len={})",
+                clean_model,
                 voice,
                 len(replicated_voice_key),
             )
@@ -3080,7 +3223,7 @@ async def _run_agent_live_session(
 
         proactivity_cfg = (
             {"proactive_audio": True}
-            if (proactive_audio and clean_model == "gemini-4-live")
+            if (proactive_audio and clean_model in AI_STUDIO_PROACTIVE_AUDIO_MODELS)
             else None
         )
         settings = GeminiLiveLLMService.Settings(

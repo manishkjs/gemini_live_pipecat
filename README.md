@@ -262,8 +262,8 @@ gcloud run deploy v2v-demo \
   --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,GCP_LOCATION=us-central1,USE_VERTEXAI=true,VISIT_COUNTER_DB_ID=v2v-demo-visits,LANGSMITH_PROJECT=gemini-live-pipecat,LANGSMITH_TRACING=true" \
   --set-secrets="GEMINI_API_KEY=GEMINI_API_KEY:latest,LANGSMITH_API_KEY=LANGSMITH_API_KEY:latest"
 
-# Enable native Firestore TTL cleanup on expires_at for shared sessions, media blobs, and voice profile handles
-for CG in studio_sessions blobs studio_voice_profiles; do
+# Enable native Firestore TTL cleanup on expires_at for shared sessions, media blobs, voice profile handles, and Live Interactions
+for CG in studio_sessions blobs studio_voice_profiles studio_live_interactions; do
   gcloud firestore fields ttls update expires_at \
     --project="$PROJECT_ID" \
     --database="v2v-demo-visits" \

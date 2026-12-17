@@ -101,6 +101,15 @@ class SQLiteSharedStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_interactions (
+                    interaction_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    expires_wall REAL NOT NULL
+                )
+                """
+            )
 
     def create_session(
         self,
@@ -332,6 +341,46 @@ class SQLiteSharedStore:
         with self._lock, contextlib.closing(self._connect()) as conn:
             conn.execute("DELETE FROM voice_profiles")
 
+    def put_live_interaction(
+        self,
+        interaction_id: str,
+        payload: Dict[str, Any],
+        ttl_seconds: float,
+        now_wall: Optional[float] = None,
+    ) -> None:
+        now = time.time() if now_wall is None else now_wall
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("DELETE FROM live_interactions WHERE expires_wall <= ?", (now,))
+            conn.execute(
+                "INSERT OR REPLACE INTO live_interactions (interaction_id, payload_json, expires_wall) VALUES (?, ?, ?)",
+                (interaction_id, json.dumps(payload), now + ttl_seconds),
+            )
+
+    def get_live_interaction(
+        self,
+        interaction_id: str,
+        now_wall: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = time.time() if now_wall is None else now_wall
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT payload_json, expires_wall FROM live_interactions WHERE interaction_id = ?",
+                (interaction_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["expires_wall"] <= now:
+                conn.execute("DELETE FROM live_interactions WHERE interaction_id = ?", (interaction_id,))
+                return None
+            payload = json.loads(row["payload_json"])
+            if isinstance(payload, dict):
+                payload["expires_wall"] = float(row["expires_wall"])
+            return payload
+
+    def delete_live_interaction(self, interaction_id: str) -> None:
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("DELETE FROM live_interactions WHERE interaction_id = ?", (interaction_id,))
+
 
 class FirestoreSharedStore:
     """Cloud Run shared store backed by Firestore REST API with batched 500 KB blob chunking."""
@@ -378,6 +427,9 @@ class FirestoreSharedStore:
 
     def _profile_doc(self, profile_id: str) -> str:
         return f"{self._db_path}/documents/studio_voice_profiles/{_doc_key(profile_id)}"
+
+    def _interaction_doc(self, interaction_id: str) -> str:
+        return f"{self._db_path}/documents/studio_live_interactions/{_doc_key(interaction_id)}"
 
     def _request(self, method: str, url: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         import io
@@ -962,6 +1014,62 @@ class FirestoreSharedStore:
 
     def clear_voice_profiles(self) -> None:
         pass
+
+    def put_live_interaction(
+        self,
+        interaction_id: str,
+        payload: Dict[str, Any],
+        ttl_seconds: float,
+        now_wall: Optional[float] = None,
+    ) -> None:
+        now = time.time() if now_wall is None else now_wall
+        exp = float(now + ttl_seconds)
+        if not self._commit(
+            [
+                {
+                    "update": {
+                        "name": self._interaction_doc(interaction_id),
+                        "fields": self._encode_fields(
+                            {
+                                "payload_json": json.dumps(payload),
+                                "expires_wall": exp,
+                                "expires_at": _TimestampValue(exp),
+                            }
+                        ),
+                    }
+                }
+            ]
+        ):
+            raise SharedStoreError("Failed to persist live interaction record")
+
+    def get_live_interaction(
+        self,
+        interaction_id: str,
+        now_wall: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = time.time() if now_wall is None else now_wall
+        doc_path = self._interaction_doc(interaction_id)
+        doc = self._get_doc(doc_path)
+        if doc is None:
+            return None
+        data = self._decode_fields(doc)
+        expires_wall = float(data.get("expires_wall") or 0)
+        if expires_wall <= now:
+            try:
+                self._commit([{"delete": doc_path}])
+            except Exception:
+                pass
+            return None
+        raw = data.get("payload_json")
+        if not isinstance(raw, str):
+            return None
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            payload["expires_wall"] = expires_wall
+        return payload
+
+    def delete_live_interaction(self, interaction_id: str) -> None:
+        self._commit([{"delete": self._interaction_doc(interaction_id)}])
 
 
 def build_default_shared_store():

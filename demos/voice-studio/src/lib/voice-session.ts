@@ -459,8 +459,14 @@ export function normalizeAmbientVolume(value: number | undefined): number {
  * stored `avatarEnabled` flag is inert there: every UI surface, request
  * builder and event handler asks this one predicate instead of the raw flag.
  */
-export function isAvatarActive(settings: Pick<SessionSettings, "engine" | "avatarEnabled">): boolean {
-  return Boolean(settings.avatarEnabled) && settings.engine === "live";
+export function isAvatarActive(
+  settings: Pick<SessionSettings, "engine" | "avatarEnabled"> & { model?: string },
+): boolean {
+  if (!settings.avatarEnabled || settings.engine !== "live") return false;
+  if (settings.model && (isGeminiLive1Model(settings.model) || isGeminiLiveDuplexModel(settings.model))) {
+    return false;
+  }
+  return true;
 }
 
 export type PersonaVoiceDesign = {
@@ -621,6 +627,8 @@ export const LIVE_MODEL_GROUPS: { label: string; options: [string, string][] }[]
   {
     label: "AI Studio (Gemini Live)",
     options: [
+      ["gemini-live-1", "Gemini Live 1 (AI Studio · GA · 95% Cache)"],
+      ["gemini-live-duplex-1", "Gemini Live Duplex 1 (AI Studio · WebRTC Full-Duplex)"],
       ["gemini-4-live", "Gemini 4 Live (AI Studio · Optional Thinking)"],
       ["gemini-3.8-live-aistudio", "gemini-3.8-live (AI Studio)"],
       ["gemini-3.8-live-extended-thinking", "gemini-3.8-live-extended-thinking (AI Studio Thinking)"],
@@ -931,18 +939,47 @@ export const LIVE_VOICE_STYLE_PRESETS: readonly { label: string; value: string }
 
 const EXTENDED_LIBRARY_VOICE_ID_RE = /^[a-z]{2,3}-[a-z]{2}-[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
+function normalizeLiveModelId(model: string): string {
+  return (model || "").trim().toLowerCase().replace(/^models\//, "").replace(/-aistudio$/, "");
+}
+
 export function isGemini4LiveModel(model: string): boolean {
-  return (model || "").trim().toLowerCase().replace(/-aistudio$/, "") === "gemini-4-live";
+  return normalizeLiveModelId(model) === "gemini-4-live";
+}
+
+export function isGeminiLive1Model(model: string): boolean {
+  return normalizeLiveModelId(model) === "gemini-live-1";
+}
+
+export function isGeminiLiveDuplexModel(model: string): boolean {
+  return normalizeLiveModelId(model) === "gemini-live-duplex-1";
+}
+
+/** True for AI Studio Live models that support the 40 Daikon presets and 2,000+ Voice Library. */
+export function supportsAiStudioLiveVoiceLibrary(model: string): boolean {
+  const clean = normalizeLiveModelId(model);
+  return clean === "gemini-live-1" || clean === "gemini-live-duplex-1" || clean === "gemini-4-live";
+}
+
+/** True for AI Studio Live models that natively accept stateless `voicekey_...` voice replication. */
+export function supportsAiStudioLiveVoiceKey(model: string): boolean {
+  const clean = normalizeLiveModelId(model);
+  return clean === "gemini-live-1" || clean === "gemini-4-live";
+}
+
+/** True for AI Studio Live models that support `proactivity.proactive_audio` over BidiGenerateContent. */
+export function supportsLiveProactiveAudio(model: string): boolean {
+  const clean = normalizeLiveModelId(model);
+  return clean === "gemini-live-1" || clean === "gemini-4-live";
 }
 
 /**
  * Resolve the Live model when the user picks a new voice in the Live dropdown.
  *
- * `Gemini-Clone-Male` runs natively on both `gemini-4-live` (AI Studio stateless
- * `voicekey_`) and `gemini-3.8-live` (bundled 24 kHz WAV), so selecting it must
- * keep `gemini-4-live` instead of snapping back to `gemini-3.8-live`. Only raw
- * uploaded/recorded `Custom-Live-Voice` samples or older Live models that lack
- * voice cloning switch to `gemini-3.8-live`.
+ * `Gemini-Clone-Male` and `Gemini-Clone-Female` run natively on `gemini-live-1` and
+ * `gemini-4-live` (AI Studio stateless `voicekey_`), and `Gemini-Clone-Male` runs on
+ * `gemini-3.8-live` (bundled 24 kHz WAV). Raw uploaded/recorded `Custom-Live-Voice`
+ * samples require `gemini-3.8-live`.
  */
 export function resolveLiveModelForVoiceSelection(
   currentModel: string,
@@ -952,7 +989,7 @@ export function resolveLiveModelForVoiceSelection(
     return "gemini-3.8-live";
   }
   if (isGeminiClonedVoice(nextVoice)) {
-    return isGemini4LiveModel(currentModel) ? currentModel : "gemini-3.8-live";
+    return supportsAiStudioLiveVoiceKey(currentModel) ? currentModel : "gemini-3.8-live";
   }
   return currentModel;
 }
@@ -960,12 +997,11 @@ export function resolveLiveModelForVoiceSelection(
 /**
  * Reconcile the selected Live voice when the user picks a different Live model.
  *
- * - Daikon and Extended Voice Library voices require `gemini-4-live` -> fall back to `Aoede`.
- * - `Gemini-Clone-Male` runs natively on `gemini-4-live` (AI Studio `voicekey_`) and
- *   Vertex `gemini-3.8-live` (bundled WAV). Switching to any other Live model (such as
- *   `gemini-3.8-live-aistudio` or `gemini-3.1-flash-live-preview`) reconciles the voice
- *   to `Puck` so `buildConnectRequest` honors the selected model instead of silently
- *   rerouting back to Vertex `gemini-3.8-live`.
+ * - Daikon and Extended Voice Library voices require an AI Studio Live Voice Library model
+ *   (`gemini-live-1`, `gemini-live-duplex-1`, or `gemini-4-live`) -> fall back to `Aoede`.
+ * - `Gemini-Clone-*` runs natively on `gemini-live-1` / `gemini-4-live` (AI Studio `voicekey_`)
+ *   and Vertex `gemini-3.8-live` (bundled WAV). Switching to any other Live model (including
+ *   `gemini-live-duplex-1`, which does not support voice replication) reconciles to `Aoede`/`Puck`.
  * - `Custom-Live-Voice` requires Vertex `gemini-3.8-live` -> fall back to `Puck`.
  */
 export function reconcileVoiceForLiveModel(
@@ -973,14 +1009,14 @@ export function reconcileVoiceForLiveModel(
   currentVoice: string,
 ): string {
   if (
-    !isGemini4LiveModel(nextModel) &&
+    !supportsAiStudioLiveVoiceLibrary(nextModel) &&
     (isGemini4DaikonVoice(currentVoice) || isLibraryVoice(currentVoice))
   ) {
     return "Aoede";
   }
   const cleanModel = (nextModel || "").trim().toLowerCase();
   if (isGeminiClonedVoice(currentVoice)) {
-    const supportsClone = isGemini4LiveModel(cleanModel) || cleanModel === "gemini-3.8-live";
+    const supportsClone = supportsAiStudioLiveVoiceKey(cleanModel) || cleanModel === "gemini-3.8-live";
     return supportsClone ? currentVoice : currentVoice === "Gemini-Clone-Female" ? "Aoede" : "Puck";
   }
   if (isLiveCustomVoice(currentVoice)) {
@@ -1060,6 +1096,7 @@ const FALLBACK_CAUSES: Record<"avatar" | "voice", Record<string, string>> = {
     invalid_sample: "the recording could not be read",
     missing_sample: "no voice sample was recorded",
     expired_key: "the 7-day voice replication key expired",
+    rejected_voice_key: "AI Studio rejected the cloned voice key",
     rejected: "Vertex AI rejected the voice sample",
   },
 };
@@ -1222,7 +1259,7 @@ export function buildSessionInstructions(settings: SessionSettings): string {
   return `${prompt} Start in ${language}. If the caller speaks a whole turn in another language, or asks for one, switch to it from your next sentence without announcing it, and stay there until they switch again.`;
 }
 
-function validatedBackendUrl(backendUrl: string): URL {
+export function validatedBackendUrl(backendUrl: string): URL {
   const url = new URL(backendUrl.trim());
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new Error("Enter an HTTP or HTTPS server URL without credentials.");
@@ -1312,14 +1349,16 @@ export function buildConnectUrl(settings: SessionSettings): URL {
   const effectiveVadStr = effectiveVadMode === "gemini" ? "false" : "true";
   const ignoreBackgroundStr = settings.ignoreBackground ? "true" : "false";
   if (settings.engine === "live") {
-    const gemini4NativeClone =
-      isGemini4LiveModel(settings.model) &&
+    const aiStudioNativeClone =
+      supportsAiStudioLiveVoiceKey(settings.model) &&
       !isAvatarActive(settings) &&
       isGeminiClonedVoice(settings.voice);
     const requiresGemini38Live =
-      isAvatarActive(settings) ||
-      isLiveCustomVoice(settings.voice) ||
-      (isGeminiClonedVoice(settings.voice) && !gemini4NativeClone);
+      !isGeminiLive1Model(settings.model) &&
+      !isGeminiLiveDuplexModel(settings.model) &&
+      (isAvatarActive(settings) ||
+        isLiveCustomVoice(settings.voice) ||
+        (isGeminiClonedVoice(settings.voice) && !aiStudioNativeClone));
     const params: Record<string, string> = {
       bot_type: "gemini-live",
       model: requiresGemini38Live ? "gemini-3.8-live" : settings.model,
@@ -1354,7 +1393,7 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (settings.voiceStyle?.trim()) {
       params.voice_style = settings.voiceStyle.trim();
     }
-    if (settings.proactiveAudio && isGemini4LiveModel(params.model)) {
+    if (settings.proactiveAudio && supportsLiveProactiveAudio(params.model)) {
       params.proactive_audio = "true";
     }
     if (isAmbientMixerActive(settings)) {
@@ -1409,15 +1448,16 @@ const VALID_TOOL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.\-:]{0,63}$/;
 
 export function arePersonaToolsEditable(settings: SessionSettings): boolean {
   if (settings.engine !== "live") return true;
+  if (isGeminiLiveDuplexModel(settings.model)) return false;
   const personaId = String(settings.personaId || "");
   if (personaId !== "travel-concierge" && personaId !== "tara") return true;
-  const gemini4NativeClone =
-    isGemini4LiveModel(settings.model) &&
+  const aiStudioNativeClone =
+    supportsAiStudioLiveVoiceKey(settings.model) &&
     !isAvatarActive(settings) &&
     isGeminiClonedVoice(settings.voice);
   const requiresVertexGemini38 =
     isAvatarActive(settings) ||
-    (isGeminiClonedVoice(settings.voice) && !gemini4NativeClone) ||
+    (isGeminiClonedVoice(settings.voice) && !aiStudioNativeClone) ||
     Boolean(isLiveCustomVoice(settings.voice) && settings.customVoiceAudio?.trim());
   if (requiresVertexGemini38) return false;
   const rawModel = (settings.model || "gemini-3.8-live").trim();

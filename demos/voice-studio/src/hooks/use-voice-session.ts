@@ -9,6 +9,7 @@ import {
   getPersonaVoiceDesign,
   isAmbientMixerActive,
   isGeminiClonedVoice,
+  isGeminiLiveDuplexModel,
   reconcileVoiceForEngine,
   reconcileVoiceForLiveModel,
   reconcileVoiceForPersona,
@@ -30,6 +31,7 @@ import {
   type MessageMetrics,
   type UserEmotionReading,
 } from "@/lib/pipecat-session";
+import { createDuplexWebRtcSession } from "@/lib/live-interactions-webrtc";
 import {
   accumulateBackgroundGateStats,
   attachCascadeGateToTurn,
@@ -173,6 +175,7 @@ export function useVoiceSession() {
     complete: boolean;
     incomplete: boolean;
   }>({ minUSD: 0, maxUSD: 0, estimated: false, complete: true, incomplete: false });
+  const activeSessionIdRef = useRef<string | null>(null);
   const ledger = useRef(new UsageLedger());
   const [cascadeCost, setCascadeCost] = useState<CascadeCost | null>(null);
   const cascadeCostRevision = useRef(-1);
@@ -556,6 +559,7 @@ export function useVoiceSession() {
     phaseRevision.current = 0;
     setCallSlots({});
     setConfirmedBooking(null);
+    activeSessionIdRef.current = null;
     ledger.current = new UsageLedger();
     responseMetrics.current.clear();
     lastAssistantMetrics.current = null;
@@ -675,6 +679,7 @@ export function useVoiceSession() {
     }));
     setSettingsOpen(false);
     resetConversation();
+    activeSessionIdRef.current = activeSettings.sessionId ?? null;
     callStartedAt.current = null;
     starting.current = true;
     setAmbientMixerAttached(isAmbientMixerActive(activeSettings));
@@ -715,7 +720,11 @@ export function useVoiceSession() {
         ? { ...item, metrics: { ...item.metrics, ...metrics } } : item));
     };
     try {
-      const live = await createLiveSession(activeSettings, {
+      const sessionFactory =
+        targetEngine === "live" && isGeminiLiveDuplexModel(activeSettings.model)
+          ? createDuplexWebRtcSession
+          : createLiveSession;
+      const live = await sessionFactory(activeSettings, {
         onPhase: (value) => {
           if (run.current !== current) return;
           if (value !== "connecting" && value !== "idle" && callStartedAt.current === null) {
@@ -925,7 +934,12 @@ export function useVoiceSession() {
           });
         },
         onMetricUpdate: (type, val) => {
-          if (run.current !== current) return;
+          const isCurrentSessionUsage =
+            type === "usage" &&
+            typeof val?.session_id === "string" &&
+            val.session_id.length > 0 &&
+            val.session_id === activeSessionIdRef.current;
+          if (run.current !== current && !isCurrentSessionUsage) return;
           if (type === "cascade_cost") {
             if (targetEngine !== "cascade") return;
             const cost = readCascadeCost(val, activeSettings.sessionId!, cascadeCostRevision.current);
