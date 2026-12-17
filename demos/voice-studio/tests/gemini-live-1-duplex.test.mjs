@@ -538,10 +538,24 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     assert.equal(audioCtxCreated, 2);
     assert.equal(audioCtxClosed, 2);
 
-    // 6. Concurrent disconnect() awaits interaction.completed usage and coalesces full teardown.
+    // 6. Binary ArrayBuffer transcripts + live 1s ticker + immediate audioEl pause + interaction.completed usage.
     let disconnectedCount = 0;
+    let audioPausedAt = null;
     const usageEvents = [];
+    const transcriptMsgs = [];
     const revokeBodies = [];
+    const enc = new TextEncoder();
+    const toBuf = (obj) => {
+      const u8 = enc.encode(JSON.stringify(obj));
+      return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    };
+    globalThis.document = {
+      createElement: () => ({
+        setAttribute() {},
+        play: () => Promise.resolve(),
+        pause() { audioPausedAt = performance.now(); },
+      }),
+    };
     const track6 = { kind: 'audio', enabled: true, stopped: false, stop() { this.stopped = true; } };
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
@@ -569,34 +583,48 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     const ev6 = {
       ...mkEvents(),
       onDisconnected: () => { disconnectedCount += 1; },
+      onMessage: (role, text) => { transcriptMsgs.push({ role, text }); },
       onMetricUpdate: (type, val) => { if (type === 'usage') usageEvents.push(val); },
     };
     const s6 = await createDuplexWebRtcSession({ ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' }, ev6);
     const p6 = s6.connect();
     await new Promise((r) => setTimeout(r, 15));
     lastDc.readyState = 'open';
+    assert.equal(lastDc.binaryType, 'arraybuffer');
     lastDc.send = (payload) => {
       const parsed = JSON.parse(payload);
       if (parsed.event_type === 'interaction.complete') {
         setTimeout(() => {
+          // Deliver interaction.completed as binary ArrayBuffer (matching real API framing).
           lastDc.onmessage?.({
-            data: JSON.stringify({
+            data: toBuf({
               event_type: 'interaction.completed',
               usage: { total_audio_seconds: 12, total_input_tokens: 400, total_output_tokens: 80 },
             }),
           });
-        }, 25);
+        }, 40);
       }
     };
     lastDc.onopen();
     await p6;
+    // Emit binary UTF-8 ArrayBuffer transcripts (user + model).
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.delta', transcript_id: 'u1', text: 'Namaste', transcription_type: 'final' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.stop', transcript_id: 'u1' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' }) });
+    lastDc.onmessage?.({ data: toBuf({ event_type: 'output.transcript.delta', transcript_id: 'm1', text: 'Hello!', transcription_type: 'final' }) });
+    assert.deepEqual(transcriptMsgs, [{ role: 'user', text: 'Namaste' }, { role: 'assistant', text: 'Hello!' }]);
+
     // Wait for 1s live duration ticker to emit a running estimated cost mid-call.
     await new Promise((r) => setTimeout(r, 1150));
     assert.ok(usageEvents.length >= 1, 'live duration ticker must emit mid-call estimated usage');
     assert.equal(usageEvents[0].duplex_duration_estimated, true);
     assert.ok(usageEvents[0].duplex_audio_seconds >= 1);
 
+    const hangupAt = performance.now();
     const d1 = s6.disconnect();
+    // Remote audio element must pause immediately at hang-up (before 40ms/1500ms completed wait).
+    assert.ok(audioPausedAt !== null && audioPausedAt - hangupAt < 15);
     const d2 = s6.disconnect();
     await d2;
     assert.equal(track6.stopped, true);
@@ -607,6 +635,29 @@ test('createDuplexWebRtcSession cleans up on disconnect mid-connect, early dc.on
     assert.equal(finalEv.duplex_audio_seconds, 12);
     assert.equal(finalEv.duplex_duration_estimated, false);
     assert.equal(revokeBodies[0].session_token, 'sess_tok_proxy_ok');
+
+    // 7. Tokens-only terminal usage (0 seconds) preserves elapsed duration as estimated instead of wiping to 0.
+    const u7 = [];
+    const s7 = await createDuplexWebRtcSession(
+      { ...DEFAULT_SETTINGS, engine: 'live', model: 'gemini-live-duplex-1', voice: 'Fola', backendUrl: 'https://example.com' },
+      { ...mkEvents(), onMetricUpdate: (t, v) => { if (t === 'usage') u7.push(v); } },
+    );
+    const p7 = s7.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    lastDc.readyState = 'open';
+    lastDc.send = (payload) => {
+      if (JSON.parse(payload).event_type === 'interaction.complete') {
+        setTimeout(() => {
+          lastDc.onmessage?.({ data: toBuf({ event_type: 'interaction.completed', usage: { total_input_tokens: 500 } }) });
+        }, 15);
+      }
+    };
+    lastDc.onopen();
+    await p7;
+    await new Promise((r) => setTimeout(r, 1100));
+    await s7.disconnect();
+    const last7 = u7[u7.length - 1];
+    assert.ok(last7 && last7.duplex_audio_seconds >= 1 && last7.prompt_token_count === 500 && last7.duplex_duration_estimated === true);
 
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(unhandled, []);

@@ -32,6 +32,31 @@ const TOOL_FETCH_TIMEOUT_MS = 18000;
 const COMPLETE_WAIT_TIMEOUT_MS = 1500;
 const DURATION_TICK_INTERVAL_MS = 1000;
 const LEVEL_POLL_INTERVAL_MS = 75;
+let utf8Decoder: TextDecoder | null = null;
+function decodeUtf8(bytes: Uint8Array): string {
+  if (!utf8Decoder) {
+    utf8Decoder = new TextDecoder("utf-8");
+  }
+  return utf8Decoder.decode(bytes);
+}
+
+function decodeDataChannelPayload(data: unknown, onText: (text: string) => void): void {
+  if (typeof data === "string") {
+    onText(data);
+    return;
+  }
+  if (data instanceof ArrayBuffer) {
+    onText(decodeUtf8(new Uint8Array(data)));
+    return;
+  }
+  if (ArrayBuffer.isView(data)) {
+    onText(decodeUtf8(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)));
+    return;
+  }
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    void data.text().then(onText).catch(() => undefined);
+  }
+}
 
 interface BrokerSessionResponse {
   interaction_id: string;
@@ -180,6 +205,7 @@ export async function createDuplexWebRtcSession(
   let levelTimer: ReturnType<typeof setInterval> | null = null;
   let durationTimer: ReturnType<typeof setInterval> | null = null;
   let connectedAtMs: number | null = null;
+  let closedAtMs: number | null = null;
   let connectAbort: AbortController | null = null;
   let cancelDcOpen: ((err: Error) => void) | null = null;
   let resolveCompletedWait: (() => void) | null = null;
@@ -194,6 +220,7 @@ export async function createDuplexWebRtcSession(
   let usageRevision = 0;
   let lastUsageSignature = "";
   let lastAuthoritativeUsage: DuplexUsageSnapshot | null = null;
+  let hasAuthoritativeDuration = false;
   let modelSpeaking = false;
   let audioStreamActive = false;
   const transcripts = new Map<string, TranscriptEntry>();
@@ -274,23 +301,35 @@ export async function createDuplexWebRtcSession(
     });
   };
 
-  const emitUsage = (rawUsage: unknown) => {
+  const emitUsage = (rawUsage: unknown, nowMs = performance.now()) => {
     const parsed = parseDuplexUsagePayload(rawUsage);
     if (!parsed) return;
     lastAuthoritativeUsage = parsed;
-    emitUsageSnapshot(parsed, true);
+    if (parsed.audioSeconds > 0 || parsed.audioVideoSeconds > 0) {
+      hasAuthoritativeDuration = true;
+      emitUsageSnapshot(parsed, true);
+      return;
+    }
+    // Terminal or status payload with tokens only (0 seconds reported): keep the local
+    // elapsed duration estimate (if any) rather than wiping billed seconds to 0.
+    const elapsedSec = connectedAtMs !== null ? Math.max(0, Math.floor((nowMs - connectedAtMs) / 1000)) : 0;
+    if (!hasAuthoritativeDuration && elapsedSec > 0) {
+      emitUsageSnapshot({ ...parsed, audioSeconds: elapsedSec }, false);
+    } else {
+      emitUsageSnapshot(parsed, true);
+    }
   };
 
-  const emitElapsedEstimate = () => {
+  const emitElapsedEstimate = (nowMs = performance.now()) => {
     if (connectedAtMs === null) return;
-    const elapsedSec = Math.floor((performance.now() - connectedAtMs) / 1000);
+    const elapsedSec = Math.floor((nowMs - connectedAtMs) / 1000);
     if (elapsedSec <= 0) return;
     const authAudio = lastAuthoritativeUsage?.audioSeconds ?? 0;
     const authAv = lastAuthoritativeUsage?.audioVideoSeconds ?? 0;
     if (elapsedSec <= authAudio + authAv) return;
     emitUsageSnapshot(
       {
-        audioSeconds: elapsedSec,
+        audioSeconds: Math.max(authAudio, elapsedSec - authAv),
         audioVideoSeconds: authAv,
         inputTokens: lastAuthoritativeUsage?.inputTokens ?? 0,
         cachedInputTokens: lastAuthoritativeUsage?.cachedInputTokens ?? 0,
@@ -410,10 +449,11 @@ export async function createDuplexWebRtcSession(
     // While graceful disconnect is awaiting Google's authoritative `interaction.completed`
     // usage summary, accept usage & terminal events while dropping everything else.
     if (closing) {
+      const refNow = closedAtMs ?? performance.now();
       if (etype === "interaction.status_update" && ev.usage) {
-        emitUsage(ev.usage);
+        emitUsage(ev.usage, refNow);
       } else if (etype === "interaction.completed" || etype === "interaction.cancelled") {
-        if (ev.usage) emitUsage(ev.usage);
+        if (ev.usage) emitUsage(ev.usage, refNow);
         resolveCompletedWait?.();
       }
       return;
@@ -575,10 +615,20 @@ export async function createDuplexWebRtcSession(
   const teardown = (sendComplete: boolean): Promise<void> => {
     if (teardownPromise) return teardownPromise;
     closing = true;
+    closedAtMs = performance.now();
     stopDurationTicker();
     stopLevelMeter();
     stopStreamTracks(localStream);
     localStream = null;
+    if (audioEl) {
+      try {
+        audioEl.pause();
+        audioEl.srcObject = null;
+      } catch {
+        // Ignore audio element teardown errors.
+      }
+      audioEl = null;
+    }
     teardownPromise = (async () => {
       const savedId = interactionId;
       const savedToken = sessionToken;
@@ -596,8 +646,8 @@ export async function createDuplexWebRtcSession(
           const timer = setTimeout(finish, COMPLETE_WAIT_TIMEOUT_MS);
         });
       }
-      if (!lastAuthoritativeUsage) {
-        emitElapsedEstimate();
+      if (!hasAuthoritativeDuration && closedAtMs !== null) {
+        emitElapsedEstimate(closedAtMs);
       }
       disconnected = true;
       resolveCompletedWait = null;
@@ -622,15 +672,6 @@ export async function createDuplexWebRtcSession(
       pc = null;
       stopStreamTracks(localStream);
       localStream = null;
-      if (audioEl) {
-        try {
-          audioEl.pause();
-          audioEl.srcObject = null;
-        } catch {
-          // Ignore audio element teardown errors.
-        }
-        audioEl = null;
-      }
       transcripts.clear();
       events.onTrack(null);
       events.onLevel(0);
@@ -737,7 +778,24 @@ export async function createDuplexWebRtcSession(
         };
 
         const dc = peer.createDataChannel("events", { ordered: true });
+        try {
+          dc.binaryType = "arraybuffer";
+        } catch {
+          // Fake test DataChannels may not expose a writable binaryType property.
+        }
         dataChannel = dc;
+        peer.ondatachannel = (ev) => {
+          const remoteDc = ev.channel;
+          if (!remoteDc || remoteDc === dc) return;
+          try {
+            remoteDc.binaryType = "arraybuffer";
+          } catch {
+            // Ignore read-only binaryType on test stubs.
+          }
+          remoteDc.onmessage = (msgEv) => {
+            decodeDataChannelPayload(msgEv.data, handleServerEvent);
+          };
+        };
         let dcSettled = false;
         let dcOpenTimer: ReturnType<typeof setTimeout> | null = null;
         const dcOpenPromise = new Promise<void>((resolve, reject) => {
@@ -774,9 +832,7 @@ export async function createDuplexWebRtcSession(
         // Prevent unhandledRejection if dcOpenPromise rejects while SDP exchange is still in flight.
         void dcOpenPromise.catch(() => undefined);
         dc.onmessage = (ev) => {
-          if (typeof ev.data === "string") {
-            handleServerEvent(ev.data);
-          }
+          decodeDataChannelPayload(ev.data, handleServerEvent);
         };
 
         // 4. Create SDP offer, gather ICE candidates, exchange directly with Google's :webrtc edge.

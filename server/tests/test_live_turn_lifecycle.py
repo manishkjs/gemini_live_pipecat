@@ -315,6 +315,19 @@ class TestSileroOnlyActivityEnd(_Harness):
             await self.llm.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
             self.assertEqual(sess2.send_realtime_input.await_count, 2)
 
+            # Mid-speech error/disconnect (without a stop frame on sess2) MUST reset activity flags
+            # so the very next VAD start on sess3 is NOT silently skipped!
+            await self.llm.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess2.send_realtime_input.await_count, 3)
+            with patch.object(GeminiLiveLLMService, "_handle_connection_error", new=AsyncMock()):
+                await self.llm._handle_connection_error(RuntimeError("1011 internal"))
+            sess3 = SimpleNamespace(send_realtime_input=AsyncMock(), send_client_content=AsyncMock())
+            self.llm._session = sess3
+            await self.llm.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess3.send_realtime_input.await_count, 1)
+            await self.llm.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            self.assertEqual(sess3.send_realtime_input.await_count, 2)
+
 
 def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
     import struct

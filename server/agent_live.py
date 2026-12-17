@@ -957,8 +957,14 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 self._ttft_anchored_to_speech_end = False
                 self._ttft_reported_for_response = False
                 self._last_user_speech_activity_at = time.monotonic()
-            if getattr(self, "_vad_disabled", False) and not getattr(self, "_activity_start_sent_for_turn", False):
-                await self._handle_user_started_speaking(frame)
+            if getattr(self, "_vad_disabled", False):
+                session = getattr(self, "_session", None)
+                if (
+                    not getattr(self, "_activity_start_sent_for_turn", False)
+                    or session is None
+                    or getattr(self, "_activity_window_open_session", None) is not session
+                ):
+                    await self._handle_user_started_speaking(frame)
         elif isinstance(frame, UserStartedSpeakingFrame):
             self.__dict__.update(_turn_had_audible_pcm=False, _trailing_silent_pcm_bytes=0, _suppressing_trailing_silence=False, _watchdog_closed_current_turn=False)
             if not getattr(self, "_suppress_delayed_server_interrupted", False):
@@ -1343,6 +1349,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
     async def _handle_session_ready(self, session):
         self._avatar_mp4_buffer = bytearray()
+        self._session_ready_for_media_check = True
         await super()._handle_session_ready(session)
         session_id = getattr(session, 'session_id', None) or getattr(session, 'id', None)
         if session_id:
@@ -1633,6 +1640,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         # blames, so each retry carries strictly less custom media: at most three
         # attempts, and anything that is not a media rejection surfaces at once.
         while True:
+            self._session_ready_for_media_check = False
             attempt = config.model_copy(deep=True)
             self._apply_custom_media(attempt, lang_code)
             try:
@@ -1642,11 +1650,23 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     raise
 
     async def _handle_connection_error(self, error):
-        # A rejection after setup: only drop custom media if the error explicitly names it
-        # (never blame voice/avatar for mid-session protocol 1007 errors).
+        # Reset per-turn activity tracking so the reconnected session accepts the next
+        # utterance cleanly. Only enforce strict explicit-match media rejection after
+        # setup has succeeded; Pipecat routes setup-time opens here too.
+        was_ready = bool(getattr(self, "_session_ready_for_media_check", False))
+        self._session_ready_for_media_check = False
         self._activity_window_open_session = None
-        self._reject_custom_media(error, require_explicit_match=True)
+        self._activity_start_sent_for_turn = False
+        self._activity_end_sent_for_turn = False
+        self._reject_custom_media(error, require_explicit_match=was_ready)
         return await super()._handle_connection_error(error)
+
+    async def _disconnect(self):
+        self._session_ready_for_media_check = False
+        self._activity_window_open_session = None
+        self._activity_start_sent_for_turn = False
+        self._activity_end_sent_for_turn = False
+        return await super()._disconnect()
 
     def _apply_custom_media(self, config, lang_code):
         self._apply_custom_voice(config, lang_code)

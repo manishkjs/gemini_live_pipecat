@@ -159,6 +159,27 @@ class GeminiLive1RoutingAndCompatTests(unittest.TestCase):
         self.assertEqual(svc._voice_fallback_notice["code"], "rejected_voice_key")
         self.assertIn("AI Studio rejected the cloned voice key", svc._voice_fallback_notice["reason"])
 
+        # Setup-time generic 1007 (before _handle_session_ready) STILL falls back via _handle_connection_error,
+        # while post-ready generic 1007 preserves the cloned voice key.
+        from unittest.mock import AsyncMock
+
+        svc_setup = self._make_svc("models/gemini-live-1")
+        svc_setup._replicated_voice_key = "voicekey_SETUP"
+        svc_setup._fallback_voice_name = "Aoede"
+        svc_setup._session_ready_for_media_check = False
+        with patch.object(agent_live.GeminiLiveLLMService, "_handle_connection_error", new=AsyncMock()):
+            asyncio.run(svc_setup._handle_connection_error(SimpleNamespace(code=1007, details="Invalid argument.")))
+        self.assertIsNone(svc_setup._replicated_voice_key)
+        self.assertEqual(svc_setup._voice_fallback_notice["code"], "rejected_voice_key")
+
+        svc_ready = self._make_svc("models/gemini-live-1")
+        svc_ready._replicated_voice_key = "voicekey_READY"
+        svc_ready._fallback_voice_name = "Aoede"
+        svc_ready._session_ready_for_media_check = True
+        with patch.object(agent_live.GeminiLiveLLMService, "_handle_connection_error", new=AsyncMock()):
+            asyncio.run(svc_ready._handle_connection_error(SimpleNamespace(code=1007, details="Invalid argument.")))
+        self.assertEqual(svc_ready._replicated_voice_key, "voicekey_READY")
+
 
 class LiveInteractionsBrokerTests(unittest.TestCase):
     def test_normalizers_and_redaction(self) -> None:

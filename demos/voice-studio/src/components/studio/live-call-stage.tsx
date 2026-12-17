@@ -90,6 +90,7 @@ function TurnMetricChips({
   const split = metrics?.usage ? accumulateSplit(EMPTY_TOKEN_SPLIT, metrics.usage) : null;
   const inTok = split ? totalIn(split) : 0;
   const outTok = split ? totalOut(split) : 0;
+  const showCacheZero = !isCascade && supportsLiveCacheDiscount(model) && !isGeminiLiveDuplexModel(model);
   const cacheTok = (isCascade || supportsLiveCacheDiscount(model)) && split ? split.cachedIn : 0;
   const hasCost = typeof metrics?.turnCostUSD === "number" && metrics.turnCostUSD > 0;
   const hasCascadeStage = isCascade && (sttMs !== null || llmMs !== null || ttsMs !== null);
@@ -128,7 +129,7 @@ function TurnMetricChips({
       {split && (inTok > 0 || outTok > 0) && (
         <span className="chip">
           in {inTok.toLocaleString()} · out {outTok.toLocaleString()}
-          {cacheTok > 0 ? ` · cache ${cacheTok.toLocaleString()}` : ""} tok
+          {cacheTok > 0 || showCacheZero ? ` · cache ${cacheTok.toLocaleString()}` : ""} tok
         </span>
       )}
       {hasCost && metrics?.turnCostUSD !== undefined && (

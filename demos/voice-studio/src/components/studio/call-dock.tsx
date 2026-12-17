@@ -359,7 +359,7 @@ export default function CallDock({
                   liveCachedTok > 0
                     ? `${liveCachedTok.toLocaleString()} cached input tokens out of ${liveInTok.toLocaleString()} (${liveCachePct}%, 95% discount)`
                     : liveInTok > 0
-                      ? `0 cached tokens so far (${liveInTok.toLocaleString()} cumulative input). Implicit caching triggers automatically once a repeated per-turn session prefix is large enough (~4k+ tokens).`
+                      ? `0 cached tokens so far (${liveInTok.toLocaleString()} cumulative input). Gemini Live 1 enables implicit caching automatically on repeated session prefixes (no fixed published minimum; typically starts above ~4k tokens).`
                       : "Implicit context caching (95% discount when repeated session prefix warms up)"
                 }
               >
@@ -368,8 +368,8 @@ export default function CallDock({
                   {liveCachedTok > 0
                     ? `${formatTokens(liveCachedTok)} · ${liveCachePct}%`
                     : liveInTok > 0
-                      ? "0%"
-                      : "--"}
+                      ? "0 · 0%"
+                      : "0"}
                 </span>
               </div>
             )}
