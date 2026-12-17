@@ -8,7 +8,13 @@
  * Unsupported Live models show an unavailable rate; Cascade uses cascade-cost.ts.
  */
 
-export type LivePricingTier = "gemini-2.5" | "gemini-3.1" | "gemini-3.8" | "gemini-4";
+export type LivePricingTier =
+  | "gemini-2.5"
+  | "gemini-3.1"
+  | "gemini-3.8"
+  | "gemini-4"
+  | "gemini-live-1"
+  | "gemini-live-duplex-1";
 
 export interface LiveRateCard {
   tier: LivePricingTier;
@@ -18,6 +24,20 @@ export interface LiveRateCard {
   audioOutPerMillion: number;
   textInPerMillion: number;
   textOutPerMillion: number;
+  /** Implicit context-cache read rate per 1M text tokens (when discounted caching is supported). */
+  cachedTextInPerMillion?: number;
+  /** Implicit context-cache read rate per 1M audio tokens (when discounted caching is supported). */
+  cachedAudioInPerMillion?: number;
+  /** Implicit context-cache read rate per 1M image/video tokens (when discounted caching is supported). */
+  cachedVideoInPerMillion?: number;
+  /** Input image/video rate per 1M tokens (when priced). */
+  videoInPerMillion?: number;
+  /** Billing meter: token-billed (default) or duration + thinking tokens (`gemini-live-duplex-1`). */
+  billingMode?: "token" | "duration";
+  /** Audio-only session rate in USD per minute (duration-billed models). */
+  audioPerMinuteUSD?: number;
+  /** Audio + 1 FPS video session rate in USD per minute (duration-billed models). */
+  audioVideoPerMinuteUSD?: number;
   estHourlyUSD: string;
   description: string;
 }
@@ -67,6 +87,37 @@ export const LIVE_RATE_CARDS: Record<LivePricingTier, LiveRateCard> = {
     estHourlyUSD: "$3.00/1M audio in · $12.00/1M audio out",
     description: "Paid Tier: $3.00/1M audio in ($0.005/min), $12.00/1M audio out ($0.018/min) · $0.75/1M text in, $4.50/1M text out",
   },
+  "gemini-live-1": {
+    tier: "gemini-live-1",
+    displayName: "Gemini Live 1",
+    badge: "Live 1 · 95% cache",
+    audioInPerMillion: 3.00,
+    audioOutPerMillion: 12.00,
+    textInPerMillion: 0.75,
+    textOutPerMillion: 4.50,
+    videoInPerMillion: 1.00,
+    cachedTextInPerMillion: 0.0375,
+    cachedAudioInPerMillion: 0.15,
+    cachedVideoInPerMillion: 0.05,
+    billingMode: "token",
+    estHourlyUSD: "$3.00/1M audio in ($0.15 cached) · $12.00/1M audio out",
+    description: "Paid Tier: $0.75/$3.00/$1.00 in, $4.50/$12.00 out · 95% implicit cache ($0.0375 text, $0.15 audio, $0.05 video)",
+  },
+  "gemini-live-duplex-1": {
+    tier: "gemini-live-duplex-1",
+    displayName: "Gemini Live Duplex 1",
+    badge: "Duplex 1 · WebRTC",
+    audioInPerMillion: 0,
+    audioOutPerMillion: 0,
+    textInPerMillion: 1.50,
+    textOutPerMillion: 7.50,
+    cachedTextInPerMillion: 0.075,
+    billingMode: "duration",
+    audioPerMinuteUSD: 0.09,
+    audioVideoPerMinuteUSD: 0.105,
+    estHourlyUSD: "$0.09/min audio ($0.105/min + video) + thinking tokens",
+    description: "Paid Tier (v1beta): $0.09/min audio, $0.105/min audio+video · Thinking: $1.50/1M in ($0.075 cached), $7.50/1M out",
+  },
 };
 
 /**
@@ -80,6 +131,16 @@ export function getLiveRateCard(model: string): LiveRateCard | null {
   // No verified 3.5 Live rate card is configured here.
   if (clean.includes("3.5")) {
     return null;
+  }
+
+  // Gemini Live 1 (GA · BidiGenerateContent & Live Interactions · 95% implicit caching)
+  if (clean === "gemini-live-1") {
+    return LIVE_RATE_CARDS["gemini-live-1"];
+  }
+
+  // Gemini Live Duplex 1 (v1beta · Live Interactions WebRTC · duration + thinking tokens)
+  if (clean === "gemini-live-duplex-1") {
+    return LIVE_RATE_CARDS["gemini-live-duplex-1"];
   }
 
   // Gemini 4 Live (AI Studio merged Talker-Only + Thinker-Talker)
@@ -121,6 +182,12 @@ export function isLivePricingEligible(engine: string, model: string): boolean {
   return getLiveRateCard(model) !== null;
 }
 
+/** True when a Live model applies discounted implicit context-cache billing. */
+export function supportsLiveCacheDiscount(model: string): boolean {
+  const card = getLiveRateCard(model);
+  return card?.cachedTextInPerMillion != null;
+}
+
 export interface UsageTokenData {
   prompt_token_count?: number | null;
   response_token_count?: number | null;
@@ -129,50 +196,118 @@ export interface UsageTokenData {
   total_token_count?: number | null;
   prompt_details?: { text?: number; audio?: number; video?: number; image?: number };
   response_details?: { text?: number; audio?: number; video?: number; image?: number };
+  cache_details?: { text?: number; audio?: number; video?: number; image?: number };
+  duplex_audio_seconds?: number | null;
+  duplex_audio_video_seconds?: number | null;
 }
 
 export interface LiveCostBreakdown {
   audioInUSD: number;
   textInUSD: number;
-  /** Always `0` on Gemini Live (no context caching discounts; caching applies only to Cascade LLMs). */
+  videoInUSD: number;
+  /** Discounted cached input read cost (non-zero on `gemini-live-1` / `gemini-live-duplex-1` when cached hits occur). */
   cachedInUSD: number;
+  /** Savings relative to uncached input rates for the cached tokens billed at the discounted rate. */
+  cacheSavingsUSD: number;
+  /** Session-time billing cost in USD for duration-billed models (`gemini-live-duplex-1`). */
+  durationUSD: number;
   audioOutUSD: number;
   thoughtsUSD: number;
   textOutUSD: number;
   residualUSD: number;
   residualOutUSD: number;
   knownUSD: number;
+  /** True when `cachedIn > 0` on a cache-discounted model lacked per-modality `cache_details` on mixed-modality input. */
+  cacheSplitEstimated: boolean;
 }
 
 /**
  * Single source of truth for Gemini Live token-to-USD breakdown, shared by both
  * `calculateTurnCost` (session header / turn chips) and the Observability Drawer.
  *
- * Gemini Live API does NOT offer context caching discounts: every input token
- * (system instructions, tools, audio/text history) is billed at 100% standard
- * input rates regardless of `cached_content_token_count`. Implicit 90% prefix
- * caching discounts apply only to the Cascade LLM stage (`server/cascade_pricing.py`).
+ * Legacy Live models (`2.5`, `3.1`, `3.8`, `4`) do not offer context caching
+ * discounts (`cachedTextInPerMillion` omitted -> `cachedInUSD === 0`).
+ * `gemini-live-1` applies the 95% implicit cache read discount (`$0.0375` text,
+ * `$0.15` audio, `$0.05` image/video per 1M tokens).
+ * `gemini-live-duplex-1` bills session duration (`$0.09/min` audio, `$0.105/min`
+ * audio+video) plus background thinking tokens (`$1.50` in / `$0.075` cached / `$7.50` out).
  */
 export function computeLiveCostBreakdown(card: LiveRateCard, split: TokenSplit): LiveCostBreakdown {
-  const audioInUSD = (split.audioIn * card.audioInPerMillion) / 1_000_000;
-  const textInUSD = (split.textIn * card.textInPerMillion) / 1_000_000;
-  const cachedInUSD = 0;
+  let cText = 0;
+  let cAudio = 0;
+  let cVideo = 0;
+  let cacheSplitEstimated = false;
+
+  if (card.cachedTextInPerMillion != null && split.cachedIn > 0) {
+    const rawCText = split.cachedTextIn ?? 0;
+    const rawCAudio = split.cachedAudioIn ?? 0;
+    const rawCVideo = split.cachedVideoIn ?? 0;
+    const detailedSum = rawCText + rawCAudio + rawCVideo;
+    if (detailedSum > 0) {
+      cText = Math.min(split.textIn, rawCText);
+      cAudio = Math.min(split.audioIn, rawCAudio);
+      cVideo = Math.min(split.videoIn, rawCVideo);
+    } else {
+      let rem = split.cachedIn;
+      const mixed = (split.textIn > 0 ? 1 : 0) + (split.audioIn > 0 ? 1 : 0) + (split.videoIn > 0 ? 1 : 0) > 1;
+      cText = Math.min(split.textIn, rem);
+      rem -= cText;
+      cAudio = Math.min(split.audioIn, rem);
+      rem -= cAudio;
+      cVideo = Math.min(split.videoIn, rem);
+      cacheSplitEstimated = mixed;
+    }
+  }
+
+  const uncachedText = Math.max(0, split.textIn - cText);
+  const uncachedAudio = Math.max(0, split.audioIn - cAudio);
+  const uncachedVideo = Math.max(0, split.videoIn - cVideo);
+
+  const audioInUSD = (uncachedAudio * card.audioInPerMillion) / 1_000_000;
+  const textInUSD = (uncachedText * card.textInPerMillion) / 1_000_000;
+  const videoInUSD = card.videoInPerMillion != null ? (uncachedVideo * card.videoInPerMillion) / 1_000_000 : 0;
+
+  let cachedInUSD = 0;
+  let cacheSavingsUSD = 0;
+  if (card.cachedTextInPerMillion != null && (cText > 0 || cAudio > 0 || cVideo > 0)) {
+    const cTextRate = card.cachedTextInPerMillion;
+    const cAudioRate = card.cachedAudioInPerMillion ?? card.cachedTextInPerMillion;
+    const cVideoRate = card.cachedVideoInPerMillion ?? card.cachedTextInPerMillion;
+    cachedInUSD = (cText * cTextRate + cAudio * cAudioRate + cVideo * cVideoRate) / 1_000_000;
+    cacheSavingsUSD = (
+      cText * Math.max(0, card.textInPerMillion - cTextRate) +
+      cAudio * Math.max(0, card.audioInPerMillion - cAudioRate) +
+      cVideo * Math.max(0, (card.videoInPerMillion ?? 0) - cVideoRate)
+    ) / 1_000_000;
+  }
+
+  const durationUSD = card.billingMode === "duration"
+    ? (
+      ((split.duplexAudioSeconds ?? 0) * (card.audioPerMinuteUSD ?? 0)) +
+      ((split.duplexAudioVideoSeconds ?? 0) * (card.audioVideoPerMinuteUSD ?? 0))
+    ) / 60
+    : 0;
+
   const audioOutUSD = (split.audioOut * card.audioOutPerMillion) / 1_000_000;
   const thoughtsUSD = (split.thoughtsOut * card.textOutPerMillion) / 1_000_000;
   const textOutUSD = (split.textOut * card.textOutPerMillion) / 1_000_000;
   const residualUSD = (split.residualIn * card.textInPerMillion) / 1_000_000;
-  const residualOutUSD = (split.residualOut * card.audioOutPerMillion) / 1_000_000;
-  const knownUSD = audioInUSD + textInUSD + audioOutUSD + textOutUSD;
+  const residualOutUSD = (split.residualOut * (card.billingMode === "duration" ? card.textOutPerMillion : card.audioOutPerMillion)) / 1_000_000;
+  const knownUSD = audioInUSD + textInUSD + videoInUSD + cachedInUSD + durationUSD + audioOutUSD + textOutUSD;
   return {
     audioInUSD,
     textInUSD,
+    videoInUSD,
     cachedInUSD,
+    cacheSavingsUSD,
+    durationUSD,
     audioOutUSD,
     thoughtsUSD,
     textOutUSD,
     residualUSD,
     residualOutUSD,
     knownUSD,
+    cacheSplitEstimated,
   };
 }
 
@@ -231,8 +366,14 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
     usage.response_token_count,
     usage.thoughts_token_count,
     usage.total_token_count,
+    usage.duplex_audio_seconds,
+    usage.duplex_audio_video_seconds,
   ];
-  const details = [...Object.values(usage.prompt_details ?? {}), ...Object.values(usage.response_details ?? {})];
+  const details = [
+    ...Object.values(usage.prompt_details ?? {}),
+    ...Object.values(usage.response_details ?? {}),
+    ...Object.values(usage.cache_details ?? {}),
+  ];
   if ([...counters, ...details].some(n => n != null && (!Number.isSafeInteger(n) || n < 0))) return null;
   const split = accumulateSplit(EMPTY_TOKEN_SPLIT, usage);
   const attributedIn = split.audioIn + split.textIn + split.videoIn;
@@ -249,26 +390,30 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
     residualUSD,
     residualOutUSD,
     knownUSD,
+    cacheSplitEstimated,
   } = computeLiveCostBreakdown(card, split);
-  const incomplete = split.videoIn > 0 || split.videoOut > 0;
+  const incomplete = (split.videoIn > 0 && card.videoInPerMillion == null && card.billingMode !== "duration") || split.videoOut > 0;
   // Unknown modalities have a range when all present modalities are priced.
   // When unpriced modalities (video/image) are present, the total is incomplete
   // and must never be presented as a finite min/max range.
+  const minInRate = card.billingMode === "duration" ? card.textInPerMillion : Math.min(card.textInPerMillion, card.audioInPerMillion);
+  const maxInRate = card.billingMode === "duration" ? card.textInPerMillion : Math.max(card.textInPerMillion, card.audioInPerMillion);
+  const minOutRate = card.billingMode === "duration" ? card.textOutPerMillion : Math.min(card.textOutPerMillion, card.audioOutPerMillion);
+  const maxOutRate = card.billingMode === "duration" ? card.textOutPerMillion : Math.max(card.textOutPerMillion, card.audioOutPerMillion);
   const minUSD = incomplete ? null : knownUSD
-    + (split.residualIn * Math.min(card.textInPerMillion, card.audioInPerMillion)
-      + split.residualOut * Math.min(card.textOutPerMillion, card.audioOutPerMillion)) / 1_000_000;
+    + (split.residualIn * minInRate + split.residualOut * minOutRate) / 1_000_000;
   const maxUSD = incomplete ? null : knownUSD
-    + (split.residualIn * Math.max(card.textInPerMillion, card.audioInPerMillion)
-      + split.residualOut * Math.max(card.textOutPerMillion, card.audioOutPerMillion)) / 1_000_000;
+    + (split.residualIn * maxInRate + split.residualOut * maxOutRate) / 1_000_000;
+  const isDuration = card.billingMode === "duration";
   return {
     totalUSD: knownUSD + residualUSD + residualOutUSD,
     minUSD, maxUSD, audioInUSD, textInUSD, cachedInUSD, audioOutUSD, textOutUSD,
     thoughtsTokens: split.thoughtsOut, thoughtsUSD,
     residualTokens: split.residualIn, residualOutputTokens: split.residualOut, residualUSD,
-    unpricedTokens: { videoIn: split.videoIn, videoOut: split.videoOut },
+    unpricedTokens: { videoIn: card.videoInPerMillion != null || isDuration ? 0 : split.videoIn, videoOut: split.videoOut },
     incomplete,
-    estimated: split.residualIn > 0 || split.residualOut > 0 ||
-      usage.prompt_token_count == null || usage.response_token_count == null,
+    estimated: cacheSplitEstimated || split.residualIn > 0 || split.residualOut > 0 ||
+      (!isDuration && (usage.prompt_token_count == null || usage.response_token_count == null)),
     tier: card.tier, rateCard: card,
   };
 }
@@ -324,8 +469,15 @@ export function estimateTokens(text: string): number {
 export interface TokenSplit {
   textIn: number;
   audioIn: number;
-  /** Cached prompt tokens (`cached_content_token_count`), subset of `totalIn` (Cascade LLM only). */
+  /** Cached prompt tokens (`cached_content_token_count`), subset of `totalIn`. */
   cachedIn: number;
+  /** Per-modality cached prompt tokens when reported via `cache_tokens_details`. */
+  cachedTextIn?: number;
+  cachedAudioIn?: number;
+  cachedVideoIn?: number;
+  /** Cumulative billed session seconds for duration-billed models (`gemini-live-duplex-1`). */
+  duplexAudioSeconds?: number;
+  duplexAudioVideoSeconds?: number;
   /** Input video/image tokens (`prompt_tokens_details[VIDEO|IMAGE]`). */
   videoIn: number;
   /** Billed on input but unattributed to any modality by the server. */
@@ -374,6 +526,7 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
 
   const pd = (usage.prompt_details || {}) as Record<string, number>;
   const rd = (usage.response_details || {}) as Record<string, number>;
+  const cd = (usage.cache_details || {}) as Record<string, number>;
 
   const modality = (details: Record<string, number>, name: string) => Object.entries(details)
     .filter(([key]) => key.toLowerCase().replace(/^modality\./, "") === name)
@@ -388,9 +541,18 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
 
   const promptTotal = num(usage.prompt_token_count);
   const responseTotal = num(usage.response_token_count);
-  const cachedIn = Math.min(promptTotal || Number.MAX_SAFE_INTEGER, num(usage.cached_content_token_count));
+  const cachedTextIn = Math.min(textIn, modality(cd, "text"));
+  const cachedAudioIn = Math.min(audioIn, modality(cd, "audio"));
+  const cachedVideoIn = Math.min(videoIn, modality(cd, "video") + modality(cd, "image"));
+  const cachedFromDetails = cachedTextIn + cachedAudioIn + cachedVideoIn;
+  const cachedIn = Math.min(
+    promptTotal || Number.MAX_SAFE_INTEGER,
+    Math.max(num(usage.cached_content_token_count), cachedFromDetails),
+  );
+  const duplexAudioSeconds = num(usage.duplex_audio_seconds);
+  const duplexAudioVideoSeconds = num(usage.duplex_audio_video_seconds);
 
-  return {
+  const next: TokenSplit = {
     textIn: acc.textIn + textIn,
     audioIn: acc.audioIn + audioIn,
     cachedIn: acc.cachedIn + cachedIn,
@@ -403,6 +565,17 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
     thoughtsOut: acc.thoughtsOut + thoughtsOut,
     residualOut: acc.residualOut + Math.max(0, responseTotal - textOut - audioOut - videoOut),
   };
+  const nextCText = (acc.cachedTextIn ?? 0) + cachedTextIn;
+  const nextCAudio = (acc.cachedAudioIn ?? 0) + cachedAudioIn;
+  const nextCVideo = (acc.cachedVideoIn ?? 0) + cachedVideoIn;
+  const nextDurAudio = (acc.duplexAudioSeconds ?? 0) + duplexAudioSeconds;
+  const nextDurAv = (acc.duplexAudioVideoSeconds ?? 0) + duplexAudioVideoSeconds;
+  if (nextCText > 0 || acc.cachedTextIn !== undefined) next.cachedTextIn = nextCText;
+  if (nextCAudio > 0 || acc.cachedAudioIn !== undefined) next.cachedAudioIn = nextCAudio;
+  if (nextCVideo > 0 || acc.cachedVideoIn !== undefined) next.cachedVideoIn = nextCVideo;
+  if (nextDurAudio > 0 || acc.duplexAudioSeconds !== undefined) next.duplexAudioSeconds = nextDurAudio;
+  if (nextDurAv > 0 || acc.duplexAudioVideoSeconds !== undefined) next.duplexAudioVideoSeconds = nextDurAv;
+  return next;
 }
 
 /** Compact token count for dense UI: 847, 1.2k, 16.6k. */

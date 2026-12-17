@@ -11,9 +11,9 @@ import {
   isFastTtfbSeconds,
   resolveStreamingAssistantState,
 } from "@/lib/call-console";
-import { accumulateSplit, EMPTY_TOKEN_SPLIT, totalIn, totalOut } from "@/lib/pricing";
+import { accumulateSplit, EMPTY_TOKEN_SPLIT, supportsLiveCacheDiscount, totalIn, totalOut } from "@/lib/pricing";
 import type { Message } from "@/lib/studio-types";
-import { isAvatarActive, resolveNoiseLane } from "@/lib/voice-session";
+import { isAvatarActive, isGeminiLiveDuplexModel, resolveNoiseLane } from "@/lib/voice-session";
 import AvatarStagePanel from "./avatar-stage-panel";
 import { ArrowLeftIcon, SlidersIcon } from "./console-icons";
 import { OBSIDIAN_CARD_OPTICS } from "./glass-optics";
@@ -28,10 +28,12 @@ function TurnMetricChips({
   message,
   isStreamingAssistant,
   isCascade,
+  model,
 }: {
   readonly message: Message;
   readonly isStreamingAssistant: boolean;
   readonly isCascade: boolean;
+  readonly model: string;
 }) {
   const metrics = message.metrics;
   if (message.role === "user") {
@@ -88,7 +90,7 @@ function TurnMetricChips({
   const split = metrics?.usage ? accumulateSplit(EMPTY_TOKEN_SPLIT, metrics.usage) : null;
   const inTok = split ? totalIn(split) : 0;
   const outTok = split ? totalOut(split) : 0;
-  const cacheTok = isCascade && split ? split.cachedIn : 0;
+  const cacheTok = (isCascade || supportsLiveCacheDiscount(model)) && split ? split.cachedIn : 0;
   const hasCost = typeof metrics?.turnCostUSD === "number" && metrics.turnCostUSD > 0;
   const hasCascadeStage = isCascade && (sttMs !== null || llmMs !== null || ttsMs !== null);
 
@@ -188,7 +190,7 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
   const showAvatarSplit = isAvatarActive(settings);
   const isCascade = settings.engine === "cascade";
   const noiseLaneMode = resolveNoiseLane(settings);
-  const showNoiseScope = noiseLaneMode !== "off";
+  const showNoiseScope = noiseLaneMode !== "off" && !(!isCascade && isGeminiLiveDuplexModel(settings.model));
   const roleSubtitle = getPersonaCastRole(persona);
 
   const syncFlowOverflow = useCallback(() => {
@@ -398,6 +400,7 @@ export default function LiveCallStage({ studio, onOpenObservability }: LiveCallS
                   message={msg}
                   isStreamingAssistant={isStreamingAssistant}
                   isCascade={isCascade}
+                  model={settings.model}
                 />
               </div>
             );

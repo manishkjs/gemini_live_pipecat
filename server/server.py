@@ -1068,6 +1068,27 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
                     f"Gemini cloned voices require an AI Studio Gemini 3.8 TTS model (not supported on {effective_tts_model}). "
                     "Select a prebuilt or Voice Library voice, or switch to an AI Studio Gemini 3.8 TTS model."
                 )
+        elif bot_type == "gemini-live":
+            from agent_live import LIVE_INTERACTIONS_ONLY_MODELS, resolve_live_model_gateway
+
+            _, clean_live_model = resolve_live_model_gateway(params_dict.get("model") or "gemini-3.8-live")
+            if clean_live_model in LIVE_INTERACTIONS_ONLY_MODELS:
+                raise ValueError(
+                    f"{clean_live_model} requires the Live Interactions WebRTC API (/api/live-interactions/session), "
+                    "not BidiGenerateContent (/connect)."
+                )
+            if clean_live_model == "gemini-live-1":
+                if effective_avatar_enabled:
+                    raise ValueError(
+                        "Live Avatar is only supported on Vertex AI gemini-3.8-live (not gemini-live-1)."
+                    )
+                if (params_dict.get("voice") == "Custom-Live-Voice") or (
+                    custom_voice_audio and custom_voice_audio.strip()
+                ):
+                    raise ValueError(
+                        "Custom uploaded 24 kHz WAV cloning is only supported on Vertex AI gemini-3.8-live. "
+                        "On gemini-live-1, use Gemini-Clone-Male / Gemini-Clone-Female (AI Studio voice key) or a preset voice."
+                    )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid session configuration: {exc}")
 
@@ -1247,6 +1268,128 @@ async def get_audio_denoisers():
     from audio_denoisers import describe_denoisers
 
     return describe_denoisers()
+
+
+_MAX_LIVE_INTERACTION_BODY_BYTES = 256 * 1024
+
+
+def _verify_optional_browser_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin:
+        _, req_host = _resolve_request_scheme_and_host(request)
+        if not _is_origin_allowed(origin, req_host):
+            raise HTTPException(status_code=403, detail="Origin not allowed")
+
+
+@app.post("/api/live-interactions/session")
+async def create_live_interaction_session(request: Request):
+    """Create a Live Interactions API session (``gemini-live-duplex-1``) and mint an ephemeral token."""
+    import json
+    from live_interactions import DUPLEX_MODEL, LiveInteractionError, create_duplex_session
+
+    _verify_optional_browser_origin(request)
+    owner = _rate_limit_key(request)
+    connect_limit = _int_env("CONNECT_RATE_LIMIT_PER_MIN", 30)
+    if not _CONNECT_LIMITER.allow(owner, limit=connect_limit, window_secs=60.0):
+        raise HTTPException(status_code=429, detail="Too many session requests. Try again shortly.")
+
+    raw_body = await _read_bounded_body(request, max_bytes=_MAX_LIVE_INTERACTION_BODY_BYTES)
+    try:
+        body = json.loads(raw_body) if raw_body else {}
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object.")
+        for field in (
+            "model",
+            "persona_id",
+            "persona_tone",
+            "voice",
+            "language",
+            "thinking_level",
+            "prompt_source",
+            "system_instruction",
+            "voice_style",
+            "custom_voice_audio",
+        ):
+            if field in body and body[field] is not None and not isinstance(body[field], str):
+                raise ValueError(f"Invalid {field}: expected string.")
+        for field in ("avatar_enabled", "include_google_search"):
+            if field in body and not isinstance(body[field], bool):
+                raise ValueError(f"Invalid {field}: expected boolean.")
+
+        result = await create_duplex_session(
+            owner=owner,
+            model=body.get("model") or DUPLEX_MODEL,
+            persona_id=body.get("persona_id") or "custom",
+            tone=body.get("persona_tone") or "professional",
+            voice=body.get("voice"),
+            language=body.get("language") or "en-US",
+            thinking_level=body.get("thinking_level"),
+            prompt_source=body.get("prompt_source") or "preset",
+            system_instruction=body.get("system_instruction"),
+            voice_style=body.get("voice_style"),
+            avatar_enabled=bool(body.get("avatar_enabled", False)),
+            custom_voice_audio=body.get("custom_voice_audio"),
+            include_google_search=bool(body.get("include_google_search", False)),
+        )
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except LiveInteractionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/live-interactions/tool")
+async def run_live_interaction_tool(request: Request):
+    """Execute a declared persona tool for an owner-verified Live Interactions WebRTC session."""
+    import json
+    from live_interactions import execute_duplex_tool
+
+    _verify_optional_browser_origin(request)
+    owner = _rate_limit_key(request)
+    raw_body = await _read_bounded_body(request, max_bytes=_MAX_LIVE_INTERACTION_BODY_BYTES)
+    try:
+        body = json.loads(raw_body) if raw_body else {}
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object.")
+        result = await execute_duplex_tool(
+            interaction_id=body.get("interaction_id"),
+            owner=owner,
+            name=body.get("name"),
+            call_id=body.get("call_id") or "",
+            arguments=body.get("arguments"),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/live-interactions/revoke")
+async def revoke_live_interaction_token(request: Request):
+    """Best-effort revoke an ephemeral Live Interactions auth token on session close."""
+    import json
+    from live_interactions import revoke_duplex_token
+
+    _verify_optional_browser_origin(request)
+    owner = _rate_limit_key(request)
+    raw_body = await _read_bounded_body(request, max_bytes=16 * 1024)
+    try:
+        body = json.loads(raw_body) if raw_body else {}
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object.")
+        result = await revoke_duplex_token(
+            interaction_id=body.get("interaction_id"),
+            owner=owner,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
 _MAX_VOBIZ_BODY_BYTES = 64 * 1024
@@ -1444,6 +1587,13 @@ async def create_vobiz_outbound_call(request: Request):
         if tone not in ("professional", "signature"):
             tone = "professional"
         model = (body.get("model") or "").strip()[:128] or None
+        if model and engine == "live":
+            clean_vobiz_model = model.lower().removeprefix("models/").removesuffix("-aistudio")
+            if clean_vobiz_model == "gemini-live-duplex-1":
+                raise ValueError(
+                    "gemini-live-duplex-1 uses direct browser WebRTC and is not supported over Vobiz telephony. "
+                    "Use gemini-live-1, gemini-4-live, or gemini-3.8-live."
+                )
         voice = (body.get("voice") or "").strip()[:128] or None
         stt_model = (body.get("stt_model") or "").strip()[:128] or None
         tts_model = (body.get("tts_model") or "").strip()[:128] or None

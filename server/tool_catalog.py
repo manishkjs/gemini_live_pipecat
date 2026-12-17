@@ -126,22 +126,22 @@ def uses_per_card_live_tool_swap(
     if resolve_persona_architecture(persona_id) != ArchitecturePattern.JIT_TRAVEL_CARDS:
         return False
 
+    from agent_live import AI_STUDIO_VOICE_KEY_MODELS, resolve_live_model_gateway
     from live_tool_swapper import supports_context_update
     import voice_profiles
 
+    raw_model = (model or "gemini-3.8-live").strip()
+    if raw_model.startswith("google/"):
+        raw_model = raw_model[len("google/") :]
+    is_ai_studio, clean_model = resolve_live_model_gateway(raw_model)
+    native_voice_key = is_ai_studio and clean_model in AI_STUDIO_VOICE_KEY_MODELS and not avatar_enabled
     forces_vertex_38 = (
         avatar_enabled
-        or voice_profiles.is_gemini_clone_voice(voice)
+        or (voice_profiles.is_gemini_clone_voice(voice) and not native_voice_key)
         or (voice == "Custom-Live-Voice" and has_custom_voice_audio)
     )
     if forces_vertex_38:
         return supports_context_update("gemini-3.8-live", True)
-
-    raw_model = (model or "gemini-3.8-live").strip()
-    is_ai_studio = "aistudio" in raw_model.lower()
-    clean_model = raw_model.replace("-aistudio", "")
-    if clean_model.startswith("google/"):
-        clean_model = clean_model[len("google/") :]
     return supports_context_update(clean_model, not is_ai_studio)
 
 

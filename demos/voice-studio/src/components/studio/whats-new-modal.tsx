@@ -4,7 +4,7 @@ import { GlassButton, GlassCard } from "@/components/liquid-glass";
 import { CloseIcon } from "./console-icons";
 import { OBSIDIAN_MODAL_OPTICS } from "./glass-optics";
 
-export const WHATS_NEW_STORAGE_KEY = "voice_studio_whats_new_dismissed_v2";
+export const WHATS_NEW_STORAGE_KEY = "voice_studio_whats_new_dismissed_v3";
 
 export interface WhatsNewHighlight {
   readonly id: string;
@@ -22,9 +22,29 @@ export interface WhatsNewRelease {
 
 export const WHATS_NEW_TIMELINE: readonly WhatsNewRelease[] = [
   {
+    date: "2026-12-17",
+    label: "Dec 17, 2026",
+    isLatest: true,
+    items: [
+      {
+        id: "gemini-live-1",
+        title: "Gemini Live 1 (GA) with 95% implicit caching & voice cloning",
+        summary:
+          "Added models/gemini-live-1 over Pipecat BidiGenerateContent with 95% implicit cache-read discounts ($0.0375 text / $0.15 audio / $0.05 video per 1M), live cache badges in the dock and transcript, and native AI Studio voicekey cloning.",
+        tone: "live",
+      },
+      {
+        id: "gemini-live-duplex-1",
+        title: "Gemini Live Duplex 1 over direct browser WebRTC",
+        summary:
+          "Added full-duplex gemini-live-duplex-1 via the Live Interactions API: our server mints an ephemeral, owner-scoped auth token and the browser connects directly over WebRTC RTP with native AEC, live transcripts, server tool dispatch, and per-second duration billing ($0.09/min audio).",
+        tone: "accent",
+      },
+    ],
+  },
+  {
     date: "2026-12-16",
     label: "Dec 16, 2026",
-    isLatest: true,
     items: [
       {
         id: "vertex-bidi-tts",

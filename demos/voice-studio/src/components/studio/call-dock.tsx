@@ -15,8 +15,8 @@ import {
   resolveVoiceBubbleState,
   shouldShowDockSessionStats,
 } from "@/lib/call-console";
-import { formatTokens } from "@/lib/pricing";
-import { isAvatarActive } from "@/lib/voice-session";
+import { formatTokens, supportsLiveCacheDiscount, totalIn } from "@/lib/pricing";
+import { isAvatarActive, isGeminiLiveDuplexModel } from "@/lib/voice-session";
 import {
   ArrowLeftIcon,
   MicOffIcon,
@@ -146,6 +146,7 @@ export default function CallDock({
     persona,
     settings,
     tokenCount,
+    tokenSplit,
     sessionCostUSD,
     sessionCostBounds,
     cascadeCost,
@@ -194,11 +195,22 @@ export default function CallDock({
     }
   };
 
+  const isDuplex = !isCascade && isGeminiLiveDuplexModel(settings.model);
+  const showLiveCacheStat = !isCascade && supportsLiveCacheDiscount(settings.model);
+  const liveInTok = tokenSplit ? totalIn(tokenSplit) : 0;
+  const liveCachedTok = tokenSplit ? tokenSplit.cachedIn : 0;
+  const liveCachePct = liveInTok > 0 && liveCachedTok > 0
+    ? Math.round((Math.min(liveCachedTok, liveInTok) / liveInTok) * 100)
+    : 0;
+  const duplexBilledSec = (tokenSplit?.duplexAudioSeconds ?? 0) + (tokenSplit?.duplexAudioVideoSeconds ?? 0);
+
   const startLabel = isCascade
     ? "Start Cascade call"
-    : avatarLiveActive
-      ? "Start Live Avatar"
-      : "Start Gemini Live";
+    : isDuplex
+      ? "Start Duplex WebRTC"
+      : avatarLiveActive
+        ? "Start Live Avatar"
+        : "Start Gemini Live";
 
   const sessionCostLabel = formatSessionCents({
     engine: settings.engine,
@@ -331,9 +343,34 @@ export default function CallDock({
         {shouldShowDockSessionStats(active, isPostCall, consoleOpen) ? (
           <>
             <div className="dock-stat">
-              <span className="k">Tokens</span>
-              <span className="v">{formatTokens(tokenCount)}</span>
+              <span className="k">{isDuplex ? "Billed" : "Tokens"}</span>
+              <span className="v">
+                {isDuplex
+                  ? duplexBilledSec > 0
+                    ? `${duplexBilledSec}s`
+                    : "WebRTC"
+                  : formatTokens(tokenCount)}
+              </span>
             </div>
+            {showLiveCacheStat && (!isDuplex || liveCachedTok > 0) && (
+              <div
+                className="dock-stat"
+                title={
+                  liveCachedTok > 0
+                    ? `${liveCachedTok.toLocaleString()} cached input tokens out of ${liveInTok.toLocaleString()} (${liveCachePct}%, 95% discount)`
+                    : "Implicit context caching (95% discount when repeated prefix warms up)"
+                }
+              >
+                <span className="k">Cache</span>
+                <span className={`v${liveCachedTok > 0 ? " fast" : ""}`}>
+                  {liveCachedTok > 0
+                    ? `${formatTokens(liveCachedTok)} · ${liveCachePct}%`
+                    : liveInTok > 0
+                      ? "0%"
+                      : "--"}
+                </span>
+              </div>
+            )}
             <div className="dock-stat">
               <span className="k">Cost</span>
               <span className="v">{sessionCostLabel}</span>

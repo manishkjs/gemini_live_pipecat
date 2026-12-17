@@ -19,7 +19,7 @@ import {
   writeStoredLogHeight,
 } from "@/lib/log-resize";
 import type { Persona } from "@/lib/personas";
-import { computeLiveCostBreakdown, getLiveRateCard, totalIn, totalOut, type TokenSplit } from "@/lib/pricing";
+import { computeLiveCostBreakdown, getLiveRateCard, supportsLiveCacheDiscount, totalIn, totalOut, type TokenSplit } from "@/lib/pricing";
 import { diagnosticHeaders, hasDiagnosticAccess } from "@/lib/session-diagnostics";
 import type { Message } from "@/lib/studio-types";
 import type { UserEmotionReading } from "@/lib/pipecat-session";
@@ -432,12 +432,25 @@ export default function ObservabilityDrawer({
     const outTotal = totalOut(sessionTokenSplit);
     const denom = Math.max(1, sessionTokens || inTotal + outTotal);
     if (engine === "live") {
-      return [
+      const model = settings?.model ?? "";
+      const cacheDiscounted = supportsLiveCacheDiscount(model);
+      const cachePct = inTotal > 0 && sessionTokenSplit.cachedIn > 0
+        ? Math.round((Math.min(sessionTokenSplit.cachedIn, inTotal) / inTotal) * 100)
+        : 0;
+      const rows = [
         { label: "Audio in", value: sessionTokenSplit.audioIn, ratio: sessionTokenSplit.audioIn / denom },
         { label: "Text in", value: sessionTokenSplit.textIn, ratio: sessionTokenSplit.textIn / denom },
         { label: "Audio out", value: sessionTokenSplit.audioOut, ratio: sessionTokenSplit.audioOut / denom },
         { label: "Text out", value: sessionTokenSplit.textOut, ratio: sessionTokenSplit.textOut / denom },
       ].filter((r) => r.value > 0 || r.label === "Audio in" || r.label === "Audio out");
+      if (cacheDiscounted && (sessionTokenSplit.cachedIn > 0 || inTotal > 0)) {
+        rows.splice(Math.min(2, rows.length), 0, {
+          label: sessionTokenSplit.cachedIn > 0 ? `Cached in (${cachePct}% hit)` : "Cached in (0% hit)",
+          value: sessionTokenSplit.cachedIn,
+          ratio: sessionTokenSplit.cachedIn / Math.max(1, inTotal),
+        });
+      }
+      return rows;
     }
     return [
       { label: "Input", value: inTotal, ratio: inTotal / denom },
@@ -470,18 +483,52 @@ export default function ObservabilityDrawer({
         const b = computeLiveCostBreakdown(rate, sessionTokenSplit);
         const textInTotalUsd = b.textInUSD + b.residualUSD;
         const denom = Math.max(0.000001, b.knownUSD + b.residualUSD + b.residualOutUSD);
-        return [
+        const billedSec = (sessionTokenSplit.duplexAudioSeconds ?? 0) + (sessionTokenSplit.duplexAudioVideoSeconds ?? 0);
+        const rows = [
+          ...(rate.billingMode === "duration"
+            ? [{
+                key: "session-time",
+                label: billedSec > 0 ? `Session time (${billedSec}s · WebRTC)` : "Session time (WebRTC)",
+                value: formatCents(b.durationUSD),
+                ratio: b.durationUSD / denom,
+              }]
+            : []),
           { key: "audio-in", label: "Audio in", value: formatCents(b.audioInUSD), ratio: b.audioInUSD / denom },
-          { key: "text-in", label: "Text / tools in", value: formatCents(textInTotalUsd), ratio: textInTotalUsd / denom },
+          {
+            key: "text-in",
+            label: rate.billingMode === "duration" ? "Thinking in (uncached)" : "Text / tools in",
+            value: formatCents(textInTotalUsd),
+            ratio: textInTotalUsd / denom,
+          },
+          ...(b.cachedInUSD > 0
+            ? [{
+                key: "cached-in",
+                label: `Cached in (95% off · saved ${formatCents(b.cacheSavingsUSD)})`,
+                value: formatCents(b.cachedInUSD),
+                ratio: b.cachedInUSD / denom,
+              }]
+            : []),
           { key: "audio-out", label: "Audio out", value: formatCents(b.audioOutUSD), ratio: b.audioOutUSD / denom },
-          { key: "text-out", label: "Text / thoughts", value: formatCents(b.textOutUSD), ratio: b.textOutUSD / denom },
+          {
+            key: "text-out",
+            label: rate.billingMode === "duration" ? "Thinking out" : "Text / thoughts",
+            value: formatCents(b.textOutUSD),
+            ratio: b.textOutUSD / denom,
+          },
           {
             key: "residual-out",
             label: "Output (unattributed)",
             value: formatCents(b.residualOutUSD),
             ratio: b.residualOutUSD / denom,
           },
-        ].filter((r) => r.ratio > 0 || r.key === "audio-in" || r.key === "audio-out");
+        ];
+        return rows.filter(
+          (r) =>
+            r.ratio > 0 ||
+            (rate.billingMode === "duration"
+              ? r.key === "session-time"
+              : r.key === "audio-in" || r.key === "audio-out"),
+        );
       }
     }
 

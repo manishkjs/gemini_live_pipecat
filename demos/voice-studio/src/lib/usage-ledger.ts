@@ -18,7 +18,13 @@ export class UsageLedger {
 
   ingest(record: UsageRecord): boolean {
     if (record.phase === "interim") return false;
-    for (const value of [record.prompt_token_count, record.response_token_count, record.total_token_count]) {
+    for (const value of [
+      record.prompt_token_count,
+      record.response_token_count,
+      record.total_token_count,
+      record.duplex_audio_seconds,
+      record.duplex_audio_video_seconds,
+    ]) {
       if (value != null && (!Number.isSafeInteger(value) || value < 0)) return false;
     }
     if (record.event_id && this.seen.has(record.event_id)) return false;

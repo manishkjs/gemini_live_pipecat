@@ -49,6 +49,8 @@ import {
   isDenoiserBackend,
   isGemini4LiveModel,
   isGeminiClonedVoice,
+  isGeminiLive1Model,
+  isGeminiLiveDuplexModel,
   isLibraryVoice,
   isLiveCustomVoice,
   normalizeAmbientVolume,
@@ -56,9 +58,12 @@ import {
   reconcileVoiceForLiveModel,
   resolveEffectiveVadMode,
   resolveLiveModelForVoiceSelection,
+  supportsAiStudioLiveVoiceKey,
+  supportsAiStudioLiveVoiceLibrary,
   supportsCascadeAudioInput,
   supportsGemini38LibraryVoices,
   supportsGeminiClone,
+  supportsLiveProactiveAudio,
   usesExternalTts,
   type AmbientSound,
   type DenoiserBackend,
@@ -103,6 +108,11 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
   const isCascade = settings.engine === "cascade";
   const isLive = !isCascade;
   const isGemini4Live = isLive && isGemini4LiveModel(settings.model);
+  const isGeminiLive1 = isLive && isGeminiLive1Model(settings.model);
+  const isGeminiLiveDuplex = isLive && isGeminiLiveDuplexModel(settings.model);
+  const supportsVoiceLibrary = isLive && supportsAiStudioLiveVoiceLibrary(settings.model);
+  const supportsLiveVoiceKey = isLive && supportsAiStudioLiveVoiceKey(settings.model);
+  const supportsProactive = isLive && supportsLiveProactiveAudio(settings.model);
   const [isWide, setIsWide] = useState(false);
   const [modeLockFlash, setModeLockFlash] = useState<string | null>(null);
   const [bodyOverflowing, setBodyOverflowing] = useState(false);
@@ -116,7 +126,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
   const [g4LibraryLoading, setG4LibraryLoading] = useState(false);
 
   useEffect(() => {
-    if (!settingsOpen || !isGemini4Live) return;
+    if (!settingsOpen || !supportsVoiceLibrary) return;
     const controller = new AbortController();
     const url = buildLiveVoicesUrl(settings.backendUrl, settings.language);
     setG4LibraryLoading(true);
@@ -636,6 +646,20 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       if (resolvedVoice !== settings.voice) {
                         update("voice", resolvedVoice);
                       }
+                      if (
+                        settings.avatarEnabled &&
+                        (isGeminiLive1Model(nextModel) || isGeminiLiveDuplexModel(nextModel))
+                      ) {
+                        updateBool("avatarEnabled", false);
+                      }
+                      if (
+                        isGeminiLiveDuplexModel(nextModel) &&
+                        (!settings.thinkingLevel ||
+                          settings.thinkingLevel === "off" ||
+                          settings.thinkingLevel === "minimal")
+                      ) {
+                        update("thinkingLevel", "medium");
+                      }
                     }}
                   >
                     {LIVE_MODEL_GROUPS.map((group) => (
@@ -651,27 +675,62 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 </div>
 
                 {liveCard && (
-                  <div className="cfg-rate-strip" role="group" aria-label="Selected model token rates">
-                    <div className="cfg-rate-item">
-                      <span className="k">Audio In</span>
-                      <span className="v">${liveCard.audioInPerMillion.toFixed(2)}/1M</span>
-                    </div>
-                    <div className="cfg-rate-item">
-                      <span className="k">Audio Out</span>
-                      <span className="v">${liveCard.audioOutPerMillion.toFixed(2)}/1M</span>
-                    </div>
-                    <div className="cfg-rate-item">
-                      <span className="k">Text In</span>
-                      <span className="v">${liveCard.textInPerMillion.toFixed(2)}/1M</span>
-                    </div>
-                    <div className="cfg-rate-item">
-                      <span className="k">Text Out</span>
-                      <span className="v">${liveCard.textOutPerMillion.toFixed(2)}/1M</span>
-                    </div>
+                  <div className="cfg-rate-strip" role="group" aria-label="Selected model rates">
+                    {liveCard.billingMode === "duration" ? (
+                      <>
+                        <div className="cfg-rate-item">
+                          <span className="k">Audio Session</span>
+                          <span className="v">${(liveCard.audioPerMinuteUSD ?? 0).toFixed(2)}/min</span>
+                        </div>
+                        <div className="cfg-rate-item">
+                          <span className="k">Audio + Video</span>
+                          <span className="v">${(liveCard.audioVideoPerMinuteUSD ?? 0).toFixed(3)}/min</span>
+                        </div>
+                        <div className="cfg-rate-item">
+                          <span className="k">Thinking In</span>
+                          <span className="v">${liveCard.textInPerMillion.toFixed(2)}/1M</span>
+                        </div>
+                        <div className="cfg-rate-item">
+                          <span className="k">Thinking Out</span>
+                          <span className="v">${liveCard.textOutPerMillion.toFixed(2)}/1M</span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="cfg-rate-item">
+                          <span className="k">Audio In</span>
+                          <span className="v">${liveCard.audioInPerMillion.toFixed(2)}/1M</span>
+                        </div>
+                        <div className="cfg-rate-item">
+                          <span className="k">Audio Out</span>
+                          <span className="v">${liveCard.audioOutPerMillion.toFixed(2)}/1M</span>
+                        </div>
+                        <div className="cfg-rate-item">
+                          <span className="k">Text In</span>
+                          <span className="v">${liveCard.textInPerMillion.toFixed(2)}/1M</span>
+                        </div>
+                        <div className="cfg-rate-item">
+                          <span className="k">Text Out</span>
+                          <span className="v">${liveCard.textOutPerMillion.toFixed(2)}/1M</span>
+                        </div>
+                        {liveCard.cachedAudioInPerMillion != null && (
+                          <div className="cfg-rate-item">
+                            <span className="k">Cache (95% off)</span>
+                            <span className="v">${liveCard.cachedAudioInPerMillion.toFixed(2)}/1M audio</span>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 )}
 
-                {isGemini4Live && (
+                {isGeminiLiveDuplex && (
+                  <div className="cfg-help">
+                    Connects directly from your browser to Google&apos;s Live Interactions WebRTC edge using a short-lived, server-minted token (API key stays on the server). Optimized for English; billed per second while connected, plus background thinking tokens.
+                  </div>
+                )}
+
+                {supportsVoiceLibrary && (
                   <div className="cfg-grid-2">
                     <div className="cfg-field">
                       <label htmlFor="cfg-g4-voice-context">Voice Use Case / Style Group</label>
@@ -711,7 +770,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 <div className="cfg-grid-2">
                   <div className="cfg-field">
                     <label htmlFor="cfg-live-voice">
-                      {isGemini4Live ? "Voice (AI Studio Voice Library)" : "Voice"}
+                      {supportsVoiceLibrary ? "Voice (AI Studio Voice Library)" : "Voice"}
                     </label>
                     <select
                       id="cfg-live-voice"
@@ -730,7 +789,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                         }
                       }}
                     >
-                      {isGemini4Live ? (
+                      {supportsVoiceLibrary ? (
                         (() => {
                           const filteredDaikon = GEMINI_4_DAIKON_VOICES.filter((v) => {
                             if (g4VoiceContext !== "All" && v.context !== g4VoiceContext) return false;
@@ -768,10 +827,16 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                               {!hasSelected && settings.voice && (
                                 <option value={settings.voice}>{settings.voice} (Current)</option>
                               )}
-                              <optgroup label="Cloned Voices (AI Studio Voice Key)">
+                              <optgroup
+                                label={
+                                  supportsLiveVoiceKey
+                                    ? "Cloned Voices (AI Studio Voice Key)"
+                                    : "Cloned Voices (Not supported on Duplex 1)"
+                                }
+                              >
                                 {GEMINI_CLONE_VOICES.map(([val, lbl]) => (
-                                  <option key={val} value={val}>
-                                    {lbl}
+                                  <option key={val} value={val} disabled={!supportsLiveVoiceKey}>
+                                    {supportsLiveVoiceKey ? lbl : `${lbl} — switch to Gemini Live 1`}
                                   </option>
                                 ))}
                               </optgroup>
@@ -846,7 +911,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   </div>
                 </div>
 
-                {isGemini4Live && (() => {
+                {supportsVoiceLibrary && (() => {
                   const activeDaikon = GEMINI_4_DAIKON_VOICES.find((v) => v.id === settings.voice);
                   const activeLib = g4LibraryVoices.find((v) => v.id === settings.voice);
                   const matchedPreset = LIVE_VOICE_STYLE_PRESETS.find(
@@ -860,10 +925,16 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   return (
                     <div className="cfg-subcard">
                       <div className="cfg-subcard-head">
-                        <span className="cfg-subcard-title">Gemini 4 Live Voice &amp; Style</span>
+                        <span className="cfg-subcard-title">
+                          {isGeminiLive1
+                            ? "Gemini Live 1 Voice & Style"
+                            : isGeminiLiveDuplex
+                              ? "Gemini Live Duplex 1 Voice & Style"
+                              : "Gemini 4 Live Voice & Style"}
+                        </span>
                         <span className="mono-pill">
                           {isGeminiClonedVoice(settings.voice)
-                            ? "Male · Cloned Voice (voicekey)"
+                            ? `${settings.voice === "Gemini-Clone-Female" ? "Female" : "Manish"} · Cloned Voice (voicekey)`
                             : activeDaikon
                               ? `${activeDaikon.gender} · ${activeDaikon.accent} · ${activeDaikon.pitch}`
                               : activeLib
@@ -918,22 +989,24 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                           />
                         </div>
                       </div>
-                      <label className="cfg-toggle-row" htmlFor="cfg-g4-proactive-audio">
-                        <span>
-                          <strong>Proactive Audio</strong>
-                          <small className="cfg-help">
-                            Lets Gemini 4 Live stay quiet on irrelevant background chatter instead of answering every sound.
-                          </small>
-                        </span>
-                        <input
-                          type="checkbox"
-                          id="cfg-g4-proactive-audio"
-                          className="cfg-switch"
-                          checked={Boolean(settings.proactiveAudio)}
-                          disabled={active}
-                          onChange={(e) => updateBool("proactiveAudio", e.target.checked)}
-                        />
-                      </label>
+                      {supportsProactive && (
+                        <label className="cfg-toggle-row" htmlFor="cfg-g4-proactive-audio">
+                          <span>
+                            <strong>Proactive Audio</strong>
+                            <small className="cfg-help">
+                              Lets {isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} stay quiet on irrelevant background chatter instead of answering every sound.
+                            </small>
+                          </span>
+                          <input
+                            type="checkbox"
+                            id="cfg-g4-proactive-audio"
+                            className="cfg-switch"
+                            checked={Boolean(settings.proactiveAudio)}
+                            disabled={active}
+                            onChange={(e) => updateBool("proactiveAudio", e.target.checked)}
+                          />
+                        </label>
+                      )}
                     </div>
                   );
                 })()}
@@ -943,17 +1016,17 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     <div className="cfg-subcard-head">
                       <span className="cfg-subcard-title">
                         {settings.voice === "Gemini-Clone-Female" ? "Female" : "Manish"} ·{" "}
-                        {isGemini4Live
-                          ? "Gemini 4 Live Voice Clone (AI Studio voicekey)"
+                        {supportsLiveVoiceKey
+                          ? `${isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} Voice Clone (AI Studio voicekey)`
                           : "Gemini 3.8 Live Voice Clone (24 kHz 16-bit mono WAV)"}
                       </span>
                       <span className="mono-pill">
-                        {isGemini4Live ? "VoiceConfig.voice" : "ReplicatedVoiceConfig"}
+                        {supportsLiveVoiceKey ? "VoiceConfig.voice" : "ReplicatedVoiceConfig"}
                       </span>
                     </div>
                     <p className="cfg-help">
-                      {isGemini4Live
-                        ? "Uses the server-managed stateless voicekey natively on AI Studio models/gemini-4-live (supports Talker-Only, optional Thinking, delivery styles, and Proactive Audio)."
+                      {supportsLiveVoiceKey
+                        ? `Uses the server-managed stateless voicekey natively on AI Studio models/${isGeminiLive1 ? "gemini-live-1" : "gemini-4-live"} (supports Talker-Only, optional Thinking, delivery styles, and Proactive Audio).`
                         : "Uses the pre-bundled 24 kHz 16-bit mono reference WAV natively on google/gemini-3.8-live."}
                     </p>
                   </div>
@@ -1129,9 +1202,14 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     role="switch"
                     id="cfg-avatar-switch"
                     className="switch-btn"
-                    aria-checked={Boolean(settings.avatarEnabled)}
+                    aria-checked={Boolean(settings.avatarEnabled) && !isGeminiLive1 && !isGeminiLiveDuplex}
                     aria-labelledby="cfg-avatar-heading"
-                    disabled={active}
+                    disabled={active || isGeminiLive1 || isGeminiLiveDuplex}
+                    title={
+                      isGeminiLive1 || isGeminiLiveDuplex
+                        ? "Live Avatar is only supported on Vertex AI gemini-3.8-live"
+                        : undefined
+                    }
                     onClick={() => {
                       const nextVal = !settings.avatarEnabled;
                       updateBool("avatarEnabled", nextVal);
@@ -1783,13 +1861,19 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
           <section className="cfg-group">
             <h3 className="cfg-group-title">Advanced Configuration</h3>
 
+            {isGeminiLiveDuplex && (
+              <div className="cfg-help">
+                Direct browser WebRTC connects straight to Google: Pipecat server-side VAD, Split-Lane denoising, Caller Emotion Perception, and Ignore Background Speech are bypassed (server auto-VAD and browser echo cancellation stay active).
+              </div>
+            )}
+
             <div className="cfg-field">
               <label htmlFor="cfg-vad-mode">Voice Activity Detection (VAD) Mode</label>
               <select
                 id="cfg-vad-mode"
                 className="cfg-select"
                 value={vadValue}
-                disabled={active || vadLockedToSilero}
+                disabled={active || vadLockedToSilero || isGeminiLiveDuplex}
                 onChange={(e) => {
                   const nextMode = e.target.value as VadMode;
                   update("vadMode", nextMode);
@@ -1823,9 +1907,9 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 role="switch"
                 id="cfg-emotion-perception"
                 className="switch-btn"
-                aria-checked={Boolean(settings.emotionPerception)}
+                aria-checked={Boolean(settings.emotionPerception) && !isGeminiLiveDuplex}
                 aria-labelledby="lbl-emotion-perception"
-                disabled={active}
+                disabled={active || isGeminiLiveDuplex}
                 onClick={() =>
                   updateBool("emotionPerception", !Boolean(settings.emotionPerception))
                 }
@@ -1850,9 +1934,9 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 role="switch"
                 id="cfg-ignore-background"
                 className="switch-btn"
-                aria-checked={Boolean(settings.ignoreBackground)}
+                aria-checked={Boolean(settings.ignoreBackground) && !isGeminiLiveDuplex}
                 aria-labelledby="lbl-ignore-background"
-                disabled={active}
+                disabled={active || isGeminiLiveDuplex}
                 onClick={() => updateBool("ignoreBackground", !settings.ignoreBackground)}
               >
                 <span className="switch-track" aria-hidden="true">
@@ -2011,20 +2095,32 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   <select
                     id="cfg-thinking-level"
                     className="cfg-select"
-                    value={settings.thinkingLevel ?? "off"}
+                    value={
+                      isGeminiLiveDuplex && (!settings.thinkingLevel || settings.thinkingLevel === "off" || settings.thinkingLevel === "minimal")
+                        ? "medium"
+                        : (settings.thinkingLevel ?? "off")
+                    }
                     disabled={active}
                     onChange={(e) => update("thinkingLevel", e.target.value)}
                   >
-                    {THINKING_LEVELS.map(([val, lbl]) => (
-                      <option key={val} value={val}>
-                        {lbl}
-                      </option>
-                    ))}
+                    {THINKING_LEVELS.map(([val, lbl]) => {
+                      const unsupportedOnDuplex = isGeminiLiveDuplex && (val === "off" || val === "minimal");
+                      return (
+                        <option key={val} value={val} disabled={unsupportedOnDuplex}>
+                          {unsupportedOnDuplex ? `${lbl} (not supported on Duplex 1)` : lbl}
+                        </option>
+                      );
+                    })}
                   </select>
-                  {settings.model === "gemini-4-live" && (
+                  {(isGemini4Live || isGeminiLive1) && (
                     <div className="cfg-help">
-                      Gemini 4 Live is merged: Off / Minimal uses fast Talker-Only; Low / Medium /
+                      {isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} is merged: Off / Minimal uses fast Talker-Only; Low / Medium /
                       High routes to Thinker-Talker async reasoning.
+                    </div>
+                  )}
+                  {isGeminiLiveDuplex && (
+                    <div className="cfg-help">
+                      Gemini Live Duplex 1 requires Low, Medium (default), or High for parallel background reasoning.
                     </div>
                   )}
                 </div>

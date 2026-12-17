@@ -9,6 +9,7 @@ import {
   getPersonaVoiceDesign,
   isAmbientMixerActive,
   isGeminiClonedVoice,
+  isGeminiLiveDuplexModel,
   reconcileVoiceForEngine,
   reconcileVoiceForLiveModel,
   reconcileVoiceForPersona,
@@ -30,6 +31,7 @@ import {
   type MessageMetrics,
   type UserEmotionReading,
 } from "@/lib/pipecat-session";
+import { createDuplexWebRtcSession } from "@/lib/live-interactions-webrtc";
 import {
   accumulateBackgroundGateStats,
   attachCascadeGateToTurn,
@@ -715,7 +717,11 @@ export function useVoiceSession() {
         ? { ...item, metrics: { ...item.metrics, ...metrics } } : item));
     };
     try {
-      const live = await createLiveSession(activeSettings, {
+      const sessionFactory =
+        targetEngine === "live" && isGeminiLiveDuplexModel(activeSettings.model)
+          ? createDuplexWebRtcSession
+          : createLiveSession;
+      const live = await sessionFactory(activeSettings, {
         onPhase: (value) => {
           if (run.current !== current) return;
           if (value !== "connecting" && value !== "idle" && callStartedAt.current === null) {

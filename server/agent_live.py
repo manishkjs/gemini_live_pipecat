@@ -1339,15 +1339,21 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             if "video" in s: return "video"
             return s
 
-        prompt_details = {}
-        if hasattr(usage, 'prompt_tokens_details') and usage.prompt_tokens_details:
-            for d in usage.prompt_tokens_details:
-                prompt_details[clean_modality(d.modality)] = d.token_count
+        def accumulate_details(details):
+            counts: dict[str, int] = {}
+            if not details:
+                return counts
+            for d in details:
+                val = getattr(d, "token_count", None)
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    continue
+                key = clean_modality(getattr(d, "modality", ""))
+                counts[key] = counts.get(key, 0) + val
+            return counts
 
-        response_details = {}
-        if hasattr(usage, 'response_tokens_details') and usage.response_tokens_details:
-            for d in usage.response_tokens_details:
-                response_details[clean_modality(d.modality)] = d.token_count
+        prompt_details = accumulate_details(getattr(usage, "prompt_tokens_details", None))
+        response_details = accumulate_details(getattr(usage, "response_tokens_details", None))
+        cache_details = accumulate_details(getattr(usage, "cache_tokens_details", None))
 
         prompt_tokens = int(getattr(usage, 'prompt_token_count', 0) or 0)
         response_tokens = int(getattr(usage, 'response_token_count', 0) or 0)
@@ -1359,6 +1365,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             "total_token_count": total_tokens,
             "prompt_details": prompt_details,
             "response_details": response_details,
+            "cache_details": cache_details,
             "cached_content_token_count": getattr(usage, "cached_content_token_count", None),
             "thoughts_token_count": getattr(usage, "thoughts_token_count", None),
             "tool_use_prompt_token_count": getattr(usage, "tool_use_prompt_token_count", None),
@@ -1729,22 +1736,47 @@ class CustomGeminiLiveVertexLLMService(GeminiSessionLoggerMixin, GeminiLiveVerte
 
 class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService):
     @property
-    def _is_gemini_3(self) -> bool:
-        """Treat Gemini 3.x and 4.x Live identically for Pipecat 1.16 wire kicks.
+    def _is_gemini_live_1(self) -> bool:
+        """Return True when the configured model is `gemini-live-1`."""
+        model = (getattr(self._settings, "model", "") or "").strip().lower()
+        clean = model.removeprefix("models/").removesuffix("-aistudio")
+        return clean == "gemini-live-1"
 
-        Pipecat 1.16 checks ``version[0] == 3``, which returns False for
-        ``models/gemini-4-live`` (version ``(4, 0)``) and skips the
-        ``send_realtime_input(text=" ")`` inference kick after ``send_client_content``
-        with ``HistoryConfig(initial_history_in_client_content=True)``, leaving
-        initial greetings and idle triggers silent.
+    @property
+    def _is_gemini_3(self) -> bool:
+        """Treat Gemini 3.x, 4.x, and `gemini-live-1` identically for Pipecat wire kicks.
+
+        Pipecat 1.16 parses ``models/gemini-live-1`` as ``(1, 0)`` and checks
+        ``version[0] == 3``, which returns False for ``gemini-4-live`` and
+        ``gemini-live-1``, skipping the ``send_realtime_input(text=" ")`` kick.
         """
+        if self._is_gemini_live_1:
+            return True
         version = self._gemini_version
         return version is not None and version[0] >= 3
 
+    def _get_history_config(self):
+        """Omit ``setup.history_config`` on ``gemini-live-1`` BidiGenerateContent.
+
+        ``gemini-live-1`` does not support ``setup.history_config`` on
+        ``BidiGenerateContent`` yet and closes setup with WebSocket 1007 if sent.
+        """
+        if self._is_gemini_live_1:
+            return None
+        return super()._get_history_config()
+
+    @property
+    def _tools_default_to_non_blocking(self) -> bool:
+        """``gemini-live-1`` follows the 3.8+ default of NON_BLOCKING tools."""
+        if self._is_gemini_live_1:
+            return True
+        return super()._tools_default_to_non_blocking
+
     def _is_gemini_4_thinker_talker(self) -> bool:
-        """Return True when `gemini-4-live` routes to Thinker-Talker (`low`/`medium`/`high`)."""
-        model = (getattr(self._settings, "model", "") or "").lower()
-        if "gemini-4-live" not in model:
+        """Return True when merged Live (`gemini-4-live` / `gemini-live-1`) runs Thinker-Talker."""
+        model = (getattr(self._settings, "model", "") or "").strip().lower()
+        clean = model.removeprefix("models/").removesuffix("-aistudio")
+        if clean not in ("gemini-4-live", "gemini-live-1"):
             return False
         thinking = getattr(self._settings, "thinking", None)
         raw_level = None
@@ -1964,6 +1996,7 @@ class StartTriggerProcessor(FrameProcessor):
 VALID_THINKING_LEVELS = ("minimal", "low", "medium", "high")
 
 AI_STUDIO_LIVE_MODELS = {
+    "gemini-live-1",
     "gemini-4-live",
     "gemini-3.8-live-extended-thinking",
     "gemini-3.5-live-preview",
@@ -1974,6 +2007,10 @@ AI_STUDIO_LIVE_MODELS = {
     "gemini-2.5-flash-native-audio-preview-09-2025",
     "gemini-2.5-flash-native-audio-preview-12-2025",
 }
+LIVE_INTERACTIONS_ONLY_MODELS = frozenset({"gemini-live-duplex-1"})
+AI_STUDIO_EXTENDED_VOICE_MODELS = frozenset({"gemini-live-1", "gemini-4-live", "gemini-live-duplex-1"})
+AI_STUDIO_VOICE_KEY_MODELS = frozenset({"gemini-live-1", "gemini-4-live"})
+AI_STUDIO_PROACTIVE_AUDIO_MODELS = frozenset({"gemini-live-1", "gemini-4-live"})
 VERTEX_LIVE_MODELS = {
     "gemini-3.8-live",
     "gemini-3.8-live-preview",
@@ -2007,7 +2044,7 @@ def resolve_live_model_gateway(model: str) -> tuple[bool, str]:
     - On AI Studio, `gemini-3.8-live-aistudio` strips `-aistudio` and sends `gemini-3.8-live`.
     """
     clean_model = model[:-9] if model.endswith("-aistudio") else model
-    if model.endswith("-aistudio") or clean_model in AI_STUDIO_LIVE_MODELS:
+    if model.endswith("-aistudio") or clean_model in AI_STUDIO_LIVE_MODELS or clean_model in LIVE_INTERACTIONS_ONLY_MODELS:
         clean_model = AI_STUDIO_RENAME_MAP.get(clean_model, clean_model)
         return True, clean_model
     clean_model = VERTEX_RENAME_MAP.get(clean_model, clean_model)
@@ -2160,7 +2197,7 @@ def resolve_live_voice_name(
     if use_external_tts:
         return None
     voice_name = (voice or "").strip() or "Aoede"
-    supports_extended = (clean_model or "").strip().lower() == "gemini-4-live"
+    supports_extended = (clean_model or "").strip().lower() in AI_STUDIO_EXTENDED_VOICE_MODELS
     is_clone_or_custom = voice_name.startswith("Custom") or "clone" in voice_name.lower()
     is_unsupported_extended = (
         not supports_extended
@@ -2950,18 +2987,22 @@ async def _run_agent_live_session(
     tools_schema = ToolsSchema(standard_tools=standard_tools)
 
     is_ai_studio, clean_model = resolve_live_model_gateway(model)
+    if clean_model in LIVE_INTERACTIONS_ONLY_MODELS:
+        raise ValueError(
+            f"{clean_model} requires the Live Interactions API (WebRTC/WebSocket) and is not supported on BidiGenerateContent."
+        )
     resolved_avatar_name = resolve_prebuilt_avatar_name(avatar_name, persona_id, voice, gender)
     is_custom_voice = voice_profiles.is_custom_clone_voice(voice)
     replicated_voice_key: Optional[str] = None
     replicated_voice_bytes: Optional[bytes] = None
     voice_clone_requested = False
 
-    # AI Studio `gemini-4-live` supports stateless `voicekey_...` replication natively in
-    # `SpeechConfig(voice_config=VoiceConfig(voice=<voicekey>))` (both Talker-Only and
+    # AI Studio `gemini-live-1` and `gemini-4-live` support stateless `voicekey_...` replication
+    # natively in `SpeechConfig(voice_config=VoiceConfig(voice=<voicekey>))` (both Talker-Only and
     # Thinker-Talker), whereas raw WAV `ReplicatedVoiceConfig` is Vertex AI `gemini-3.8-live` only.
     use_ai_studio_voice_key = (
         is_ai_studio
-        and clean_model == "gemini-4-live"
+        and clean_model in AI_STUDIO_VOICE_KEY_MODELS
         and not avatar_enabled
         and not custom_voice_audio
         and voice_profiles.is_gemini_clone_voice(voice)
@@ -2973,8 +3014,9 @@ async def _run_agent_live_session(
         if loaded_key and voice_profiles.is_valid_gemini_voice_key(loaded_key):
             replicated_voice_key = loaded_key
             logger.info(
-                "🎙️ [Live Voice Clone] Enabled AI Studio voicekey replication on gemini-4-live "
+                "🎙️ [Live Voice Clone] Enabled AI Studio voicekey replication on {} "
                 "(voice='{}', key_len={})",
+                clean_model,
                 voice,
                 len(replicated_voice_key),
             )
@@ -3080,7 +3122,7 @@ async def _run_agent_live_session(
 
         proactivity_cfg = (
             {"proactive_audio": True}
-            if (proactive_audio and clean_model == "gemini-4-live")
+            if (proactive_audio and clean_model in AI_STUDIO_PROACTIVE_AUDIO_MODELS)
             else None
         )
         settings = GeminiLiveLLMService.Settings(

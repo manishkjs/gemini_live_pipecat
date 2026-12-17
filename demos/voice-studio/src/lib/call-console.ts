@@ -1,6 +1,6 @@
 import type { CascadeCost } from "./cascade-cost.ts";
 import type { Persona, PersonaId } from "./personas.ts";
-import { formatTokens, totalIn, totalOut, type TokenSplit } from "./pricing.ts";
+import { formatTokens, supportsLiveCacheDiscount, totalIn, totalOut, type TokenSplit } from "./pricing.ts";
 import type { Message, Phase } from "./studio-types.ts";
 import {
   isAvatarActive,
@@ -244,16 +244,20 @@ export function getPipelineNodes(
   const cleanLiveModel = settings.model.replace(/-aistudio$/, "");
   const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : cleanLiveModel;
   const thinkingMeta =
-    settings.thinkingLevel && settings.thinkingLevel !== "off"
-      ? `Thinking: ${settings.thinkingLevel}`
-      : cleanLiveModel === "gemini-4-live"
-        ? "Talker-only (thinking optional)"
-        : "Duplex native audio";
-  const voiceMeta = settings.voiceStyle?.trim()
-    ? `${vadLabel} · Styled`
-    : settings.proactiveAudio && cleanLiveModel === "gemini-4-live"
-      ? `${vadLabel} · Proactive`
-      : vadLabel;
+    cleanLiveModel === "gemini-live-duplex-1"
+      ? `WebRTC full-duplex · ${settings.thinkingLevel && !["off", "minimal"].includes(settings.thinkingLevel) ? `Thinking: ${settings.thinkingLevel}` : "Thinking: medium"}`
+      : settings.thinkingLevel && settings.thinkingLevel !== "off"
+        ? `Thinking: ${settings.thinkingLevel}`
+        : cleanLiveModel === "gemini-4-live" || cleanLiveModel === "gemini-live-1"
+          ? "Talker-only (thinking optional)"
+          : "Duplex native audio";
+  const voiceMeta = cleanLiveModel === "gemini-live-duplex-1"
+    ? "Server auto-VAD · Browser AEC"
+    : settings.voiceStyle?.trim()
+      ? `${vadLabel} · Styled`
+      : settings.proactiveAudio && (cleanLiveModel === "gemini-4-live" || cleanLiveModel === "gemini-live-1")
+        ? `${vadLabel} · Proactive`
+        : vadLabel;
   const AMBIENT_SHORT_LABELS: Record<string, string> = {
     callcenter: "Call Center",
     office: "Office",
@@ -270,7 +274,9 @@ export function getPipelineNodes(
     ? `16 kHz in · 24 kHz out · ${ambientTag}`
     : "16 kHz PCM in · 24 kHz out";
   return [
-    { kind: "Transport", title: "Pipecat WebSocket", meta: transportMeta },
+    cleanLiveModel === "gemini-live-duplex-1"
+      ? { kind: "Transport", title: "Live Interactions WebRTC", meta: "Direct Opus RTP · Ephemeral token" }
+      : { kind: "Transport", title: "Pipecat WebSocket", meta: transportMeta },
     { kind: "Model", title: modelTitle, meta: thinkingMeta },
     { kind: "Voice & VAD", title: formatVoiceShortLabel(settings.voice), meta: voiceMeta },
   ];
@@ -617,7 +623,9 @@ export function buildPostCallSummary(input: PostCallSummaryInput): PostCallSumma
       ? input.tokenSplit.cachedIn > 0
         ? input.tokenSplit.cachedIn
         : (llmStage?.cached_tokens ?? 0)
-      : 0;
+      : supportsLiveCacheDiscount(input.engineLabel)
+        ? input.tokenSplit.cachedIn
+        : 0;
   const cacheDenom = inTok > 0 ? inTok : (llmStage?.prompt_tokens ?? 0);
   const cacheSuffix =
     cachedTok > 0 && cacheDenom > 0
