@@ -6,6 +6,7 @@ stay 100% identical with zero duplicate declarations.
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 import json
 import re
@@ -16,19 +17,32 @@ from typing import Any, Dict, List, Optional, Tuple
 VALID_TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-:]{0,63}$")
 
 
+_LITERAL_SCHEMA_KEYS = frozenset({"default", "example", "examples", "enum", "const"})
+
+
+def _sort_key_safe(item: Tuple[Any, Any]) -> Tuple[str, str]:
+    """Return a deterministic sort key that never raises TypeError on mixed key types."""
+    key = item[0]
+    return (type(key).__name__, str(key))
+
+
 def _strip_additional_properties(value: Any) -> Any:
-    """Recursively remove JSON Schema ``additionalProperties`` rejected by Gemini FunctionDeclarations."""
+    """Recursively strip ``additionalProperties`` and canonicalize keys/required arrays for prefix caching."""
     if isinstance(value, dict):
         cleaned: Dict[str, Any] = {}
-        for k, v in value.items():
+        for k, v in sorted(value.items(), key=_sort_key_safe):
             if k == "additionalProperties":
                 continue
-            if k == "properties" and isinstance(v, dict):
+            if k in _LITERAL_SCHEMA_KEYS:
+                cleaned[k] = copy.deepcopy(v)
+            elif k == "properties" and isinstance(v, dict):
                 cleaned[k] = {
                     pk: _strip_additional_properties(pv)
-                    for pk, pv in v.items()
+                    for pk, pv in sorted(v.items(), key=_sort_key_safe)
                     if not (pk == "additionalProperties" and isinstance(pv, bool))
                 }
+            elif k == "required" and isinstance(v, list) and all(isinstance(r, str) for r in v):
+                cleaned[k] = sorted(set(v))
             else:
                 cleaned[k] = _strip_additional_properties(v)
         return cleaned
@@ -90,7 +104,9 @@ def normalize_tool_definitions(tools_raw: Any) -> List[Dict[str, Any]]:
             properties = {}
         if not isinstance(properties, dict):
             raise ValueError(f"Tool '{name}' properties must be an object")
-        properties = _strip_additional_properties(properties)
+        # Wrap under "properties" so parameter names like "default" or "enum" are treated
+        # as parameter-map entries rather than literal JSON Schema keywords.
+        properties = _strip_additional_properties({"properties": properties})["properties"]
 
         required = item.get("required", [])
         if required is None:
@@ -103,7 +119,7 @@ def normalize_tool_definitions(tools_raw: Any) -> List[Dict[str, Any]]:
                 "name": name,
                 "description": description,
                 "properties": properties,
-                "required": list(required),
+                "required": sorted(set(required)),
             }
         )
     return normalized

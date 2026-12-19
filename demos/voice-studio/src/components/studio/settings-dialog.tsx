@@ -35,6 +35,13 @@ import {
   LIVE_MODEL_GROUPS,
   LIVE_VOICE_STYLE_PRESETS,
   resolveNoiseLane,
+  clampContextCompressionTokens,
+  isExtendedThinkingOnlyLiveModel,
+  MAX_CONTEXT_COMPRESSION_TOKENS,
+  MIN_CONTEXT_COMPRESSION_TOKENS,
+  resolveEffectiveLiveModel,
+  resolveThinkingLevel,
+  supportsLiveThinkingLevel,
   THINKING_LEVELS,
   TTS_ACCENT_OPTIONS,
   TTS_PACE_OPTIONS,
@@ -378,7 +385,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
     hasCustomBackendOrigin(settings.backendUrl, getDefaultBackendUrl()),
   );
   const [compressionDraft, setCompressionDraft] = useState<string>(
-    String(Math.max(5000, settings.contextCompressionTokens ?? 5000)),
+    String(clampContextCompressionTokens(settings.contextCompressionTokens)),
   );
   const compressionFocusedRef = useRef(false);
 
@@ -388,7 +395,9 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
 
   useEffect(() => {
     if (!compressionFocusedRef.current) {
-      setCompressionDraft(String(Math.max(5000, settings.contextCompressionTokens ?? 5000)));
+      setCompressionDraft(
+        String(clampContextCompressionTokens(settings.contextCompressionTokens)),
+      );
     }
   }, [settings.contextCompressionTokens]);
 
@@ -652,14 +661,6 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       ) {
                         updateBool("avatarEnabled", false);
                       }
-                      if (
-                        isGeminiLiveDuplexModel(nextModel) &&
-                        (!settings.thinkingLevel ||
-                          settings.thinkingLevel === "off" ||
-                          settings.thinkingLevel === "minimal")
-                      ) {
-                        update("thinkingLevel", "medium");
-                      }
                     }}
                   >
                     {LIVE_MODEL_GROUPS.map((group) => (
@@ -729,6 +730,65 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     Connects directly from your browser to Google&apos;s Live Interactions WebRTC edge using a short-lived, server-minted token (API key stays on the server). Optimized for English; billed per second while connected, plus background thinking tokens.
                   </div>
                 )}
+
+                {(() => {
+                  const effectiveModel = resolveEffectiveLiveModel(settings);
+                  const thinkingSupported = supportsLiveThinkingLevel(effectiveModel);
+                  const extendedOnly = isExtendedThinkingOnlyLiveModel(effectiveModel);
+                  const effectiveThinking = thinkingSupported
+                    ? (resolveThinkingLevel({ model: effectiveModel, thinkingLevel: settings.thinkingLevel }) ?? "off")
+                    : "off";
+                  const forcedByMedia = effectiveModel !== settings.model;
+                  return (
+                    <div className="cfg-field">
+                      <label htmlFor="cfg-thinking-level">
+                        Thinking / Reasoning Level
+                      </label>
+                      <select
+                        id="cfg-thinking-level"
+                        className="cfg-select"
+                        value={effectiveThinking}
+                        disabled={active || !thinkingSupported}
+                        onChange={(e) => update("thinkingLevel", e.target.value)}
+                      >
+                        {THINKING_LEVELS.map(([val, lbl]) => {
+                          const unsupportedOnDuplex = isGeminiLiveDuplex && (val === "off" || val === "minimal");
+                          const unsupportedOnExtended = extendedOnly && (val === "off" || val === "minimal");
+                          const unsupported = unsupportedOnDuplex || unsupportedOnExtended;
+                          return (
+                            <option key={val} value={val} disabled={unsupported}>
+                              {unsupportedOnDuplex
+                                ? `${lbl} (not supported on Duplex 1)`
+                                : unsupportedOnExtended
+                                  ? `${lbl} (not supported on Extended Thinking)`
+                                  : lbl}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      {(isGemini4Live || isGeminiLive1) && thinkingSupported && (
+                        <div className="cfg-help">
+                          {isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} is merged: Minimal (default) / Off uses fast Talker-Only; Low / Medium /
+                          High routes to Thinker-Talker async reasoning.
+                        </div>
+                      )}
+                      {isGeminiLiveDuplex && (
+                        <div className="cfg-help">
+                          Gemini Live Duplex 1 requires Low, Medium (default), or High for parallel background reasoning.
+                        </div>
+                      )}
+                      {!thinkingSupported && (
+                        <div className="cfg-help">
+                          {forcedByMedia
+                            ? "Active avatar or 3.8-only clone voice routes through base Gemini 3.8 Live (thinking disabled)."
+                            : settings.model.includes("2.5")
+                              ? "Gemini 2.5 Live uses numeric thinking_budget rather than thinking_level (select Gemini Live 1 or Extended Thinking)."
+                              : "Base Gemini 3.8 Live does not accept thinking levels (select an Extended Thinking model or Gemini Live 1)."}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {supportsVoiceLibrary && (
                   <div className="cfg-grid-2">
@@ -2052,13 +2112,14 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 {settings.contextCompression && (
                   <div className="cfg-field">
                     <label htmlFor="cfg-compression-tokens">
-                      Trigger Tokens Threshold (min 5,000)
+                      Trigger Tokens Threshold (5,000–128,000)
                     </label>
                     <input
                       type="number"
                       id="cfg-compression-tokens"
                       className="cfg-input"
-                      min={5000}
+                      min={MIN_CONTEXT_COMPRESSION_TOKENS}
+                      max={MAX_CONTEXT_COMPRESSION_TOKENS}
                       step={500}
                       disabled={active}
                       value={compressionDraft}
@@ -2071,59 +2132,24 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                         const trimmed = raw.trim();
                         if (trimmed !== "") {
                           const num = Number(trimmed);
-                          if (Number.isSafeInteger(num) && num >= 5000) {
+                          if (
+                            Number.isSafeInteger(num) &&
+                            num >= MIN_CONTEXT_COMPRESSION_TOKENS &&
+                            num <= MAX_CONTEXT_COMPRESSION_TOKENS
+                          ) {
                             updateNumber("contextCompressionTokens", num);
                           }
                         }
                       }}
                       onBlur={() => {
                         compressionFocusedRef.current = false;
-                        const num = Number(compressionDraft.trim());
-                        const clamped =
-                          Number.isFinite(num) && num >= 5000 ? Math.round(num) : 5000;
+                        const clamped = clampContextCompressionTokens(compressionDraft);
                         setCompressionDraft(String(clamped));
                         updateNumber("contextCompressionTokens", clamped);
                       }}
                     />
                   </div>
                 )}
-
-                <div className="cfg-field">
-                  <label htmlFor="cfg-thinking-level">
-                    Gemini Live Thinking / Reasoning Level
-                  </label>
-                  <select
-                    id="cfg-thinking-level"
-                    className="cfg-select"
-                    value={
-                      isGeminiLiveDuplex && (!settings.thinkingLevel || settings.thinkingLevel === "off" || settings.thinkingLevel === "minimal")
-                        ? "medium"
-                        : (settings.thinkingLevel ?? "off")
-                    }
-                    disabled={active}
-                    onChange={(e) => update("thinkingLevel", e.target.value)}
-                  >
-                    {THINKING_LEVELS.map(([val, lbl]) => {
-                      const unsupportedOnDuplex = isGeminiLiveDuplex && (val === "off" || val === "minimal");
-                      return (
-                        <option key={val} value={val} disabled={unsupportedOnDuplex}>
-                          {unsupportedOnDuplex ? `${lbl} (not supported on Duplex 1)` : lbl}
-                        </option>
-                      );
-                    })}
-                  </select>
-                  {(isGemini4Live || isGeminiLive1) && (
-                    <div className="cfg-help">
-                      {isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} is merged: Off / Minimal uses fast Talker-Only; Low / Medium /
-                      High routes to Thinker-Talker async reasoning.
-                    </div>
-                  )}
-                  {isGeminiLiveDuplex && (
-                    <div className="cfg-help">
-                      Gemini Live Duplex 1 requires Low, Medium (default), or High for parallel background reasoning.
-                    </div>
-                  )}
-                </div>
               </>
             )}
 

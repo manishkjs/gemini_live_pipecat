@@ -694,5 +694,218 @@ class LiveInteractionsRouteTests(unittest.TestCase):
             self.assertIn("stateful", r_409.json()["detail"])
 
 
+class CacheDefaultsAndThinkingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from fastapi.testclient import TestClient
+        import server
+
+        cls.client = TestClient(server.app)
+
+    def test_build_thinking_config_per_model_family(self) -> None:
+        import agent_live
+
+        # Gemini 2.5 and base 3.8 Live must never emit thinking_level.
+        for model in (
+            "gemini-live-2.5-flash-native-audio",
+            "gemini-2.5-flash-native-audio-latest",
+            "gemini-live-2.5-flash",
+            "gemini-3.8-live",
+            "GEMINI-3.8-LIVE",
+        ):
+            self.assertEqual(agent_live.build_thinking_config(model, True, "minimal"), {}, model)
+            self.assertEqual(agent_live.build_thinking_config(model, True, "medium"), {}, model)
+
+        # 3.8 Extended Thinking promotes minimal to medium instead of downgrading.
+        for model in ("gemini-3.8-live-extended-thinking", "gemini-3.8-live-extended-thinking-preview"):
+            self.assertEqual(agent_live.build_thinking_config(model, True, "minimal"), {"thinking_level": "medium"})
+            self.assertEqual(agent_live.build_thinking_config(model, False, None), {"thinking_level": "medium"})
+            self.assertEqual(agent_live.build_thinking_config(model, True, "high"), {"thinking_level": "high"})
+
+        # Merged Live 1 / 4 Live bias minimal case-insensitively when thinking=True, and keep {} when False.
+        for model in ("gemini-live-1", "GEMINI-LIVE-1", "gemini-4-live"):
+            self.assertEqual(agent_live.build_thinking_config(model, True, None), {"thinking_level": "minimal"}, model)
+            self.assertEqual(agent_live.build_thinking_config(model, False, None), {}, model)
+
+        # Duplex is not matched by "gemini-live-1" substring.
+        self.assertEqual(
+            agent_live.build_thinking_config("gemini-live-duplex-1", True, None),
+            {"thinking_level": "medium"},
+        )
+
+    def test_normalize_context_compression_trigger_tokens(self) -> None:
+        import live_config
+
+        cases = [
+            (None, 16000),
+            (True, 16000),
+            (False, 16000),
+            ("", 16000),
+            ("   ", 16000),
+            ("abc", 16000),
+            (float("nan"), 16000),
+            (float("inf"), 16000),
+            (-100, 5000),
+            (0, 5000),
+            (3000, 5000),
+            (5000, 5000),
+            ("16000.7", 16001),
+            (128000, 128000),
+            (999999, 128000),
+            (10**400, 128000),
+            (-(10**400), 5000),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(live_config.normalize_context_compression_trigger_tokens(raw), expected, f"raw={raw!r}")
+
+    def test_canonical_tool_serialization_nested_and_deduped(self) -> None:
+        import json
+        import tool_catalog
+
+        raw_a = json.dumps([{
+            "name": "lookup",
+            "description": "Look up record",
+            "properties": {
+                "z": {
+                    "type": "object",
+                    "properties": {"y": {"type": "string"}, "x": {"type": "integer"}},
+                    "required": ["y", "x", "y"],
+                },
+                "a": {"type": "integer", "additionalProperties": False},
+            },
+            "required": ["z", "a", "a"],
+        }])
+        raw_b = json.dumps([{
+            "name": "lookup",
+            "description": "Look up record",
+            "properties": {
+                "a": {"type": "integer"},
+                "z": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "string"}},
+                    "required": ["x", "y"],
+                },
+            },
+            "required": ["a", "z"],
+        }])
+        norm_a = tool_catalog.normalize_tool_definitions(raw_a)
+        norm_b = tool_catalog.normalize_tool_definitions(raw_b)
+        self.assertEqual(json.dumps(norm_a), json.dumps(norm_b))
+        self.assertEqual(norm_a[0]["required"], ["a", "z"])
+        self.assertEqual(norm_a[0]["properties"]["z"]["required"], ["x", "y"])
+
+        # Mixed-type dict keys from direct Python callers do not raise TypeError.
+        mixed = tool_catalog._strip_additional_properties({1: "one", "a": "alpha"})
+        self.assertEqual(list(mixed.keys()), [1, "a"])
+
+        # Literal payload data under default/example/examples/enum/const is preserved verbatim.
+        with_default = tool_catalog.normalize_tool_definitions([{
+            "name": "cfg",
+            "properties": {
+                "opts": {
+                    "type": "object",
+                    "default": {"required": ["z", "a", "z"]},
+                    "example": {"required": ["b", "a"]},
+                    "enum": ["low", "high", "low"],
+                }
+            },
+        }])
+        self.assertEqual(with_default[0]["properties"]["opts"]["default"], {"required": ["z", "a", "z"]})
+        self.assertEqual(with_default[0]["properties"]["opts"]["example"], {"required": ["b", "a"]})
+        self.assertEqual(with_default[0]["properties"]["opts"]["enum"], ["low", "high", "low"])
+
+        # Top-level parameters named after schema keywords are still stripped & canonicalized,
+        # and literal default dicts are deep-copied instead of aliased.
+        src_default = {"required": ["z", "a"]}
+        kw_param = tool_catalog.normalize_tool_definitions([{
+            "name": "set_pref",
+            "properties": {
+                "default": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"b": {"type": "string"}, "a": {"type": "string"}},
+                    "required": ["b", "a", "b"],
+                    "default": src_default,
+                }
+            },
+        }])
+        default_schema = kw_param[0]["properties"]["default"]
+        self.assertNotIn("additionalProperties", default_schema)
+        self.assertEqual(default_schema["required"], ["a", "b"])
+        self.assertEqual(list(default_schema["properties"].keys()), ["a", "b"])
+        self.assertIsNot(default_schema["default"], src_default)
+
+    def test_connection_task_handler_writes_back_trigger_and_target(self) -> None:
+        from google.genai import types
+        import agent_live
+
+        class _Base:
+            async def _connection_task_handler(self, config):
+                return config
+
+        class _Combined(agent_live.GeminiSessionLoggerMixin, _Base):
+            _language_code = "en-US"
+            _transcription_language_code = "en-US"
+            persona_architecture = None
+            _system_instruction = ""
+
+            def _apply_custom_media(self, attempt, lang_code):
+                return None
+
+        for raw_trigger, exp_trigger, exp_target in [
+            (None, 16000, 12800),
+            (0, 16000, 12800),
+            (10000, 10000, 8000),
+            (999999, 128000, 102400),
+        ]:
+            cwc = types.ContextWindowCompressionConfig(trigger_tokens=raw_trigger)
+            cfg = types.LiveConnectConfig(context_window_compression=cwc)
+            asyncio.run(_Combined()._connection_task_handler(cfg))
+            self.assertEqual(cfg.context_window_compression.trigger_tokens, exp_trigger, f"raw={raw_trigger}")
+            self.assertEqual(
+                cfg.context_window_compression.sliding_window.target_tokens,
+                exp_target,
+                f"raw={raw_trigger}",
+            )
+
+    def test_bot_connect_normalizes_trigger_thinking_null_and_tools(self) -> None:
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+        import server
+
+        self.addCleanup(server.session_access._sessions.clear)
+
+        def _connect(query: str, body: dict) -> dict[str, list[str]]:
+            server.session_access._sessions.clear()
+            with patch.object(server._CONNECT_LIMITER, "allow", return_value=True):
+                resp = self.client.post(f"/connect?bot_type=gemini-live&model=gemini-live-1&{query}", json=body)
+            self.assertEqual(resp.status_code, 200, (query, body, resp.text))
+            return parse_qs(urlsplit(resp.json()["ws_url"]).query, keep_blank_values=True)
+
+        self.assertEqual(_connect("", {"context_compression_trigger_tokens": 3000})["context_compression_trigger_tokens"], ["5000"])
+        self.assertEqual(_connect("", {"context_compression_trigger_tokens": True})["context_compression_trigger_tokens"], ["16000"])
+        self.assertEqual(_connect("", {"context_compression_trigger_tokens": 999999})["context_compression_trigger_tokens"], ["128000"])
+        self.assertEqual(_connect("", {"context_compression_trigger_tokens": "abc"})["context_compression_trigger_tokens"], ["16000"])
+        self.assertEqual(_connect("context_compression_trigger_tokens=abc", {})["context_compression_trigger_tokens"], ["16000"])
+        self.assertEqual(_connect("context_compression_trigger_tokens=", {})["context_compression_trigger_tokens"], ["16000"])
+        self.assertEqual(_connect("context_compression_trigger_tokens=3000", {})["context_compression_trigger_tokens"], ["5000"])
+
+        q_null = _connect("thinking=true&thinking_level=low", {"thinking_level": None})
+        self.assertNotIn("thinking_level", q_null)
+        q_blank = _connect("thinking=true&thinking_level=low", {"thinking_level": "   "})
+        self.assertNotIn("thinking_level", q_blank)
+        q_query_blank = _connect("thinking=true&thinking_level=%20%20", {})
+        self.assertNotIn("thinking_level", q_query_blank)
+
+        q_tools = _connect(
+            "persona_id=custom",
+            {"tools": [{"name": "t", "properties": {"b": {"type": "string"}, "a": {"type": "string"}}, "required": ["b", "a", "a"]}]},
+        )
+        self.assertEqual(
+            q_tools["tools"][0],
+            '[{"name": "t", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "required": ["a", "b"]}]',
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

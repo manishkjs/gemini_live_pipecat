@@ -38,7 +38,7 @@ const TRANSPORT = {
   voice:                    { live: 'query:voice',                cascade: 'query:tts_voice',             probe: 'Puck' },
   model:                    { live: 'query:model',                cascade: null,                          probe: 'gemini-3.1-flash-live-preview' },
   tts:                      { live: 'query:tts',                  cascade: null,                          probe: true },
-  thinkingLevel:            { live: 'query:thinking_level',       cascade: null,                          probe: 'medium' },
+  thinkingLevel:            { live: 'query:thinking_level',       cascade: null,                          probe: 'medium', requires: { model: 'gemini-live-1' } },
   contextCompression:       { live: 'query:context_compression',  cascade: null,                          probe: true },
   contextCompressionTokens: { live: 'body:context_compression_trigger_tokens', cascade: null,             probe: 9000, requires: { contextCompression: true } },
   sttModel:                 { live: null,                         cascade: 'query:stt_model',             probe: 'chirp_3' },

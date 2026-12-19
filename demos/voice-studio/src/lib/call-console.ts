@@ -8,8 +8,11 @@ import {
   isGeminiClonedVoice,
   isLibraryVoice,
   isLiveCustomVoice,
+  resolveEffectiveLiveModel,
   resolveEffectiveVadMode,
   resolveNoiseLane,
+  resolveThinkingLevel,
+  supportsLiveThinkingLevel,
   type SessionSettings,
 } from "./voice-session.ts";
 
@@ -241,21 +244,31 @@ export function getPipelineNodes(
   }
 
   const avatarOn = isAvatarActive(settings);
-  const cleanLiveModel = settings.model.replace(/-aistudio$/, "");
-  const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : cleanLiveModel;
+  const effectiveLiveModel = resolveEffectiveLiveModel(settings).replace(/-aistudio$/, "");
+  const modelTitle = avatarOn ? "gemini-3.8-live + Avatar" : effectiveLiveModel;
+  const thinkingSupported = supportsLiveThinkingLevel(effectiveLiveModel);
+  const effectiveThinking = resolveThinkingLevel({
+    model: effectiveLiveModel,
+    thinkingLevel: settings.thinkingLevel,
+  });
+  const isMergedLive = effectiveLiveModel === "gemini-4-live" || effectiveLiveModel === "gemini-live-1";
   const thinkingMeta =
-    cleanLiveModel === "gemini-live-duplex-1"
-      ? `WebRTC full-duplex · ${settings.thinkingLevel && !["off", "minimal"].includes(settings.thinkingLevel) ? `Thinking: ${settings.thinkingLevel}` : "Thinking: medium"}`
-      : settings.thinkingLevel && settings.thinkingLevel !== "off"
-        ? `Thinking: ${settings.thinkingLevel}`
-        : cleanLiveModel === "gemini-4-live" || cleanLiveModel === "gemini-live-1"
-          ? "Talker-only (thinking optional)"
-          : "Duplex native audio";
-  const voiceMeta = cleanLiveModel === "gemini-live-duplex-1"
+    effectiveLiveModel === "gemini-live-duplex-1"
+      ? `WebRTC full-duplex · Thinking: ${effectiveThinking ?? "medium"}`
+      : !thinkingSupported
+        ? "Duplex native audio"
+        : isMergedLive && (!effectiveThinking || effectiveThinking === "minimal")
+          ? effectiveThinking === "minimal"
+            ? "Talker-only (thinking minimal)"
+            : "Talker-only (thinking optional)"
+          : effectiveThinking
+            ? `Thinking: ${effectiveThinking}`
+            : "Duplex native audio";
+  const voiceMeta = effectiveLiveModel === "gemini-live-duplex-1"
     ? "Server auto-VAD · Browser AEC"
     : settings.voiceStyle?.trim()
       ? `${vadLabel} · Styled`
-      : settings.proactiveAudio && (cleanLiveModel === "gemini-4-live" || cleanLiveModel === "gemini-live-1")
+      : settings.proactiveAudio && (effectiveLiveModel === "gemini-4-live" || effectiveLiveModel === "gemini-live-1")
         ? `${vadLabel} · Proactive`
         : vadLabel;
   const AMBIENT_SHORT_LABELS: Record<string, string> = {
@@ -274,7 +287,7 @@ export function getPipelineNodes(
     ? `16 kHz in · 24 kHz out · ${ambientTag}`
     : "16 kHz PCM in · 24 kHz out";
   return [
-    cleanLiveModel === "gemini-live-duplex-1"
+    effectiveLiveModel === "gemini-live-duplex-1"
       ? { kind: "Transport", title: "Live Interactions WebRTC", meta: "Direct Opus RTP · Ephemeral token" }
       : { kind: "Transport", title: "Pipecat WebSocket", meta: transportMeta },
     { kind: "Model", title: modelTitle, meta: thinkingMeta },

@@ -3,7 +3,9 @@ import { readToolInjection, type ToolInjectionEvent } from "@/lib/tool-injection
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 import {
+  clampContextCompressionTokens,
   DEFAULT_AMBIENT_VOLUME,
+  DEFAULT_CONTEXT_COMPRESSION_TOKENS,
   DEFAULT_SETTINGS,
   getDefaultBackendUrl,
   getPersonaVoiceDesign,
@@ -95,7 +97,7 @@ export function useVoiceSession() {
   const [settings, setSettings] = useState<SessionSettings>({
     ...DEFAULT_SETTINGS,
     contextCompression: true,
-    contextCompressionTokens: 5000,
+    contextCompressionTokens: DEFAULT_CONTEXT_COMPRESSION_TOKENS,
     sessionId: newSessionId(),
   });
   const [phase, setPhase] = useState<Phase>("idle");
@@ -332,7 +334,9 @@ export function useVoiceSession() {
 
   const triggerCompressionToast = useCallback((payload?: { tokens?: number; threshold?: number; message?: string }) => {
     if (compressionTimeout.current) clearTimeout(compressionTimeout.current);
-    const effectiveThreshold = Math.max(5000, payload?.threshold ?? settings.contextCompressionTokens ?? 5000);
+    const effectiveThreshold = clampContextCompressionTokens(
+      payload?.threshold ?? settings.contextCompressionTokens,
+    );
     setCompressionEvent({
       id: crypto.randomUUID(),
       tokens: payload?.tokens,

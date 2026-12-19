@@ -16,6 +16,12 @@ import time
 
 from rag_function import search_knowledge_base_schema, search_knowledge_base_handler
 from diagnostic_buffer import append_diagnostic_log, current_session_id
+from live_config import (
+    DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    MAX_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    MIN_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    normalize_context_compression_trigger_tokens,
+)
 from turn_telemetry import TurnTracker
 from processors.turn_telemetry import TurnBoundaryProcessor, TurnOriginMixin, ServerAudioTimingProcessor
 from response_identity import ResponseIdentity
@@ -1453,8 +1459,10 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
         # Check for context compression trigger
         if getattr(self, '_context_compression_enabled', False):
-            raw_threshold = getattr(self, '_context_compression_trigger_tokens', 5000) or 5000
-            threshold = max(5000, raw_threshold)
+            raw_threshold = getattr(self, '_context_compression_trigger_tokens', None)
+            threshold = normalize_context_compression_trigger_tokens(
+                None if not raw_threshold else raw_threshold
+            )
             current_tot = total_tokens
             current_prompt = prompt_tokens
             last_prompt = int(getattr(self, '_last_prompt_tokens', 0) or 0)
@@ -1630,8 +1638,15 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
         # Enforce sliding_window.target_tokens on context compression (80% of trigger_tokens)
         if getattr(config, "context_window_compression", None):
-            trigger = getattr(config.context_window_compression, "trigger_tokens", None) or 5000
-            target = int(trigger * 0.8)  # 4000 for 5000 trigger
+            raw_trigger = getattr(config.context_window_compression, "trigger_tokens", None)
+            trigger = (
+                DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS
+                if not raw_trigger
+                else normalize_context_compression_trigger_tokens(raw_trigger)
+            )
+            if raw_trigger != trigger:
+                config.context_window_compression.trigger_tokens = trigger
+            target = int(trigger * 0.8)  # 12800 for 16000 trigger
             config.context_window_compression.sliding_window = SlidingWindow(target_tokens=target)
             logger.info(f"🗜️ [Context Compression Config] Initialized with trigger_tokens={trigger}, target_tokens={target}")
 
@@ -2152,24 +2167,32 @@ def build_thinking_config(model: str, thinking: bool, thinking_level: Optional[s
     model apply its own default tier.
     See https://ai.google.dev/gemini-api/docs/thinking
     """
+    model_lower = (model or "").strip().lower()
     # Base Gemini 3.8 Live (`gemini-3.8-live` / `gemini-3.8-live-preview`) does not
     # support `thinking_level` (reasoning is served by the dedicated
-    # `gemini-3.8-live-extended-thinking*` models). Never emit `thinking_level`
-    # for the non-thinking 3.8 Live endpoint even if the UI toggle remained set.
-    if "3.8" in model and "thinking" not in model.lower():
+    # `gemini-3.8-live-extended-thinking*` models), and Gemini 2.5 uses numeric
+    # `thinking_budget` rather than `thinking_level`. Never emit `thinking_level`
+    # for either family even if the UI default is set to `minimal`.
+    if ("3.8" in model_lower and "thinking" not in model_lower) or "2.5" in model_lower:
         return {}
 
     # Models with "thinking" in the name reason by default; honour that even if
     # the client did not explicitly opt in.
-    if not thinking and "thinking" not in model.lower():
+    if not thinking and "thinking" not in model_lower:
         return {}
 
     level = (thinking_level or "").strip().lower()
     if level == "off":
         return {}
+    if "3.8" in model_lower and "thinking" in model_lower and level == "minimal":
+        level = "medium"
     if level not in VALID_THINKING_LEVELS:
-        # Lite and 3.1-class models are latency sensitive, so bias them low.
-        level = "minimal" if ("3.1" in model or "flash-lite" in model) else "medium"
+        # Lite, 3.1-class, and merged gemini-live-1 / gemini-4-live (Talker-Only) bias minimal.
+        level = (
+            "minimal"
+            if ("3.1" in model_lower or "flash-lite" in model_lower or "gemini-live-1" in model_lower or "gemini-4-live" in model_lower)
+            else "medium"
+        )
     return {"thinking_level": level}
 
 
@@ -3173,11 +3196,7 @@ async def _run_agent_live_session(
     cwc = {}
     if context_compression:
         cwc["enabled"] = True
-        trigger = 5000
-        if context_compression_trigger_tokens is not None:
-            # Google GenAI / Vertex Live API strictly validates trigger_tokens in [5000, 128000]
-            # (throws "1007 None. Context window trigger tokens must be within [5000, 128000]").
-            trigger = max(5000, min(128000, int(context_compression_trigger_tokens)))
+        trigger = normalize_context_compression_trigger_tokens(context_compression_trigger_tokens)
         cwc["trigger_tokens"] = trigger
         cwc["sliding_window"] = {"target_tokens": int(trigger * 0.8)}
 
@@ -3307,7 +3326,11 @@ async def _run_agent_live_session(
         )
 
     # Context compression tracking and notification flags
-    effective_trigger = (max(5000, min(128000, int(context_compression_trigger_tokens))) if context_compression_trigger_tokens is not None else 5000) if context_compression else None
+    effective_trigger = (
+        normalize_context_compression_trigger_tokens(context_compression_trigger_tokens)
+        if context_compression
+        else None
+    )
     llm._context_compression_enabled = context_compression
     llm._context_compression_trigger_tokens = effective_trigger
     llm._context_compression_triggered = False

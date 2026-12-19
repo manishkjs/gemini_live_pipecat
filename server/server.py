@@ -27,6 +27,10 @@ from fastapi.middleware.cors import CORSMiddleware
 load_dotenv(override=True)
 import diagnostic_buffer
 import iap_auth
+from live_config import (
+    DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    normalize_context_compression_trigger_tokens,
+)
 import voice_profiles
 import session_access
 
@@ -511,7 +515,7 @@ async def websocket_endpoint(
     skip_stt: bool = False,
     vad: bool = True,
     context_compression: bool = True,
-    context_compression_trigger_tokens: Optional[int] = 5000,
+    context_compression_trigger_tokens: Optional[int] = DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
     thinking: bool = False,
     thinking_level: Optional[str] = None,
     vad_mode: Optional[str] = None,
@@ -631,7 +635,7 @@ async def websocket_endpoint(
                 vad=vad,
                 vad_mode=vad_mode,
                 context_compression=context_compression,
-                context_compression_trigger_tokens=max(5000, context_compression_trigger_tokens) if context_compression_trigger_tokens is not None else 5000,
+                context_compression_trigger_tokens=normalize_context_compression_trigger_tokens(context_compression_trigger_tokens),
                 thinking=thinking,
                 thinking_level=thinking_level,
                 custom_voice_key=custom_voice_key,
@@ -959,6 +963,8 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             if managed_per_card:
                 serialized_tools = None
             else:
+                # Validate via normalize_tool_definitions, then strip/canonicalize keys and
+                # required arrays without injecting omitted empty fields (preserves wire contract).
                 cleaned_tools = (
                     _strip_additional_properties(tools_data)
                     if isinstance(tools_data, (dict, list))
@@ -1015,14 +1021,28 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
                 raise ValueError("Invalid ambient_typing_on_tools")
             params_dict["ambient_typing_on_tools"] = "true" if raw_typing in ("true", "1") else "false"
         if "context_compression_trigger_tokens" in body:
-            try:
-                raw_val = int(body["context_compression_trigger_tokens"])
-                # Preserve the existing minimum and invalid-value fallback.
-                params_dict["context_compression_trigger_tokens"] = str(max(5000, raw_val))
-            except (ValueError, TypeError, OverflowError):
-                params_dict["context_compression_trigger_tokens"] = "5000"
+            params_dict["context_compression_trigger_tokens"] = str(
+                normalize_context_compression_trigger_tokens(body["context_compression_trigger_tokens"])
+            )
+        elif "context_compression_trigger_tokens" in params_dict:
+            params_dict["context_compression_trigger_tokens"] = str(
+                normalize_context_compression_trigger_tokens(params_dict["context_compression_trigger_tokens"])
+            )
         if "thinking_level" in body:
-            params_dict["thinking_level"] = body["thinking_level"]
+            if body["thinking_level"] is None:
+                params_dict.pop("thinking_level", None)
+            else:
+                cleaned_tl = str(body["thinking_level"]).strip()
+                if cleaned_tl:
+                    params_dict["thinking_level"] = cleaned_tl
+                else:
+                    params_dict.pop("thinking_level", None)
+        elif "thinking_level" in params_dict:
+            cleaned_tl = str(params_dict["thinking_level"]).strip()
+            if cleaned_tl:
+                params_dict["thinking_level"] = cleaned_tl
+            else:
+                params_dict.pop("thinking_level", None)
         if "vad_mode" in body and body["vad_mode"]:
             params_dict["vad_mode"] = body["vad_mode"]
         from audio_denoisers import DENOISER_CHOICES, NOISE_LANE_MODES

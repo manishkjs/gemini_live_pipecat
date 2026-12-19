@@ -1006,8 +1006,8 @@ class WebsocketClientApp {
         connectUrl += `&tts_pace=${livePaceSlider?.value || "1.0"}`;
         connectUrl += `&context_compression=${contextCompressionToggle?.checked || false}`;
         if (contextCompressionToggle?.checked && compressionTokensInput?.value?.trim()) {
-          const val = parseInt(compressionTokensInput.value, 10);
-          connectUrl += `&context_compression_trigger_tokens=${Math.max(5000, isNaN(val) ? 5000 : val)}`;
+          const val = Number(compressionTokensInput.value.trim());
+          connectUrl += `&context_compression_trigger_tokens=${Math.min(128000, Math.max(5000, Number.isFinite(val) ? Math.round(val) : 16000))}`;
         }
         systemInstructions = geminiSystemInstructionsTextarea?.value || "";
       }

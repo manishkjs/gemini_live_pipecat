@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { buildConnectRequest, buildConnectUrl, buildBackendPageUrl, validateSocketUrl, THINKING_LEVELS, DEFAULT_SETTINGS } from '../src/lib/voice-session.ts';
+import {
+  buildConnectRequest,
+  buildConnectUrl,
+  buildBackendPageUrl,
+  clampContextCompressionTokens,
+  resolveThinkingLevel,
+  supportsLiveThinkingLevel,
+  validateSocketUrl,
+  THINKING_LEVELS,
+  DEFAULT_SETTINGS,
+  MIN_CONTEXT_COMPRESSION_TOKENS,
+  MAX_CONTEXT_COMPRESSION_TOKENS,
+  DEFAULT_CONTEXT_COMPRESSION_TOKENS,
+} from '../src/lib/voice-session.ts';
 import { PERSONAS } from '../src/lib/personas.ts';
 const settings = { ...DEFAULT_SETTINGS, backendUrl: 'https://voice.example.com', language: 'hi-IN' };
 
@@ -432,6 +445,7 @@ test('thinking level serializes correctly for Gemini Live', () => {
   const { url } = buildConnectRequest({
     ...settings,
     engine: 'live',
+    model: 'gemini-live-1',
     thinkingLevel: 'medium',
   });
   assert.equal(url.searchParams.get('thinking'), 'true');
@@ -440,7 +454,7 @@ test('thinking level serializes correctly for Gemini Live', () => {
 
 test('thinking level "off" sends no reasoning config at all', () => {
   for (const thinkingLevel of ['off', undefined]) {
-    const { url, body } = buildConnectRequest({ ...settings, engine: 'live', thinkingLevel });
+    const { url, body } = buildConnectRequest({ ...settings, engine: 'live', model: 'gemini-live-1', thinkingLevel });
     assert.equal(url.searchParams.get('thinking'), null);
     assert.equal(url.searchParams.get('thinking_level'), null);
     assert.equal(body.thinking_level, undefined);
@@ -450,7 +464,7 @@ test('thinking level "off" sends no reasoning config at all', () => {
 test('the deprecated thinking_budget is never sent for any level', () => {
   // Gemini 3 rejects requests carrying both thinking_budget and thinking_level.
   for (const thinkingLevel of ['off', 'minimal', 'low', 'medium', 'high']) {
-    const { url, body } = buildConnectRequest({ ...settings, engine: 'live', thinkingLevel });
+    const { url, body } = buildConnectRequest({ ...settings, engine: 'live', model: 'gemini-live-1', thinkingLevel });
     assert.equal(url.searchParams.get('thinking_budget'), null);
     assert.equal(body.thinking_budget, undefined);
   }
@@ -458,9 +472,83 @@ test('the deprecated thinking_budget is never sent for any level', () => {
 
 test('every advertised thinking level is accepted and round-trips', () => {
   for (const [value] of THINKING_LEVELS) {
-    const { url } = buildConnectRequest({ ...settings, engine: 'live', thinkingLevel: value });
+    const { url } = buildConnectRequest({ ...settings, engine: 'live', model: 'gemini-live-1', thinkingLevel: value });
     assert.equal(url.searchParams.get('thinking_level'), value === 'off' ? null : value);
   }
+});
+
+test('defaults pin context compression to 16000 and thinking level to minimal', () => {
+  assert.equal(settings.contextCompressionTokens, 16000);
+  assert.equal(settings.thinkingLevel, 'minimal');
+  assert.equal(MIN_CONTEXT_COMPRESSION_TOKENS, 5000);
+  assert.equal(MAX_CONTEXT_COMPRESSION_TOKENS, 128000);
+  assert.equal(DEFAULT_CONTEXT_COMPRESSION_TOKENS, 16000);
+});
+
+test('default thinkingLevel does not leak to 2.5 or base 3.8 and never downgrades extended thinking', () => {
+  const neutral = { ...settings, engine: 'live', voice: 'Aoede' };
+  for (const model of [
+    'gemini-3.8-live',
+    'gemini-3.8-live-aistudio',
+    'gemini-live-2.5-flash-native-audio',
+    'gemini-live-2.5-flash',
+    'gemini-2.5-flash-native-audio-latest',
+  ]) {
+    assert.equal(supportsLiveThinkingLevel(model), false, model);
+    const { url } = buildConnectRequest({ ...neutral, model });
+    assert.equal(url.searchParams.get('thinking'), null, `${model} must omit thinking`);
+    assert.equal(url.searchParams.get('thinking_level'), null, `${model} must omit thinking_level`);
+  }
+
+  for (const model of ['gemini-3.8-live-extended-thinking', 'gemini-3.8-live-extended-thinking-preview']) {
+    for (const thinkingLevel of ['minimal', 'off']) {
+      const { url } = buildConnectRequest({ ...neutral, model, thinkingLevel });
+      assert.equal(url.searchParams.get('thinking_level'), 'medium', `${model}/${thinkingLevel} must promote to medium`);
+    }
+  }
+
+  for (const model of ['gemini-live-1', 'gemini-4-live']) {
+    const { url } = buildConnectRequest({ ...neutral, model });
+    assert.equal(url.searchParams.get('thinking'), 'true', model);
+    assert.equal(url.searchParams.get('thinking_level'), 'minimal', model);
+  }
+
+  // Duplex resolves to medium without mutating stored thinkingLevel across round-trip switches.
+  const stored = { model: 'gemini-live-1', thinkingLevel: 'minimal' };
+  assert.equal(resolveThinkingLevel(stored), 'minimal');
+  assert.equal(resolveThinkingLevel({ ...stored, model: 'gemini-live-duplex-1' }), 'medium');
+  assert.equal(stored.thinkingLevel, 'minimal');
+  assert.equal(resolveThinkingLevel(stored), 'minimal');
+});
+
+test('clampContextCompressionTokens clamps finite values to [5000, 128000] and defaults invalid values to 16000', () => {
+  const cases = [
+    [3000, 5000],
+    [0, 5000],
+    [-100, 5000],
+    ['3000', 5000],
+    [5000, 5000],
+    [16000.7, 16001],
+    [128000, 128000],
+    [999999, 128000],
+    ['', 16000],
+    ['   ', 16000],
+    ['abc', 16000],
+    [NaN, 16000],
+    [Infinity, 16000],
+    [-Infinity, 16000],
+    [null, 16000],
+    [undefined, 16000],
+    [true, 16000],
+    [false, 16000],
+    [[], 16000],
+    [{}, 16000],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(clampContextCompressionTokens(input), expected, `input=${String(input)}`);
+  }
+  const { body } = buildConnectRequest({ ...settings, contextCompression: true, contextCompressionTokens: 999999 });
+  assert.equal(body.context_compression_trigger_tokens, 128000);
 });
 
 test('custom voices serialize by name and the cloning key never enters the URL', () => {

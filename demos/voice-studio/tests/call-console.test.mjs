@@ -416,6 +416,55 @@ test('getPipelineNodes reflects Gemini 4 Live merged thinking and voice library 
   assert.equal(live4Med[1].title, 'gemini-4-live');
   assert.equal(live4Med[1].meta, 'Thinking: medium');
 
+  const live1Min = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-live-1',
+    thinkingLevel: 'minimal',
+  });
+  assert.equal(live1Min[1].meta, 'Talker-only (thinking minimal)');
+
+  const live25 = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-2.5-flash-native-audio-latest',
+    thinkingLevel: 'minimal',
+  });
+  assert.equal(live25[1].meta, 'Duplex native audio');
+
+  // Wire === console parity when avatar or 3.8-only clone voice forces base gemini-3.8-live.
+  const extAvatar = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-3.8-live-extended-thinking',
+    voice: 'Aoede',
+    avatarEnabled: true,
+    thinkingLevel: 'high',
+  });
+  assert.equal(extAvatar[1].title, 'gemini-3.8-live + Avatar');
+  assert.equal(extAvatar[1].meta, 'Duplex native audio');
+
+  const extClone = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-3.8-live-extended-thinking-preview',
+    voice: 'Gemini-Clone-Female',
+    thinkingLevel: 'high',
+    proactiveAudio: true,
+  });
+  assert.equal(extClone[1].title, 'gemini-3.8-live');
+  assert.equal(extClone[1].meta, 'Duplex native audio');
+  assert.equal(extClone[2].meta.includes('Proactive'), false);
+
+  const extOff = cc.getPipelineNodes({
+    ...vs.DEFAULTS,
+    engine: 'live',
+    model: 'gemini-3.8-live-extended-thinking',
+    voice: 'Aoede',
+    thinkingLevel: 'off',
+  });
+  assert.equal(extOff[1].meta, 'Thinking: medium');
+
   // Gemini 4 Live voice library & style options
   assert.equal(vs.GEMINI_4_DAIKON_VOICES.length, 40);
   assert.equal(vs.isGemini4DaikonVoice('Fola'), true);
