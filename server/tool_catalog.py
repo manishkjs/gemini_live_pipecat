@@ -17,16 +17,16 @@ VALID_TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-:]{0,63}$")
 
 
 def _strip_additional_properties(value: Any) -> Any:
-    """Recursively remove JSON Schema ``additionalProperties`` rejected by Gemini FunctionDeclarations."""
+    """Recursively strip ``additionalProperties`` and sort keys for stable prefix-cache serialization."""
     if isinstance(value, dict):
         cleaned: Dict[str, Any] = {}
-        for k, v in value.items():
+        for k, v in sorted(value.items()):
             if k == "additionalProperties":
                 continue
             if k == "properties" and isinstance(v, dict):
                 cleaned[k] = {
                     pk: _strip_additional_properties(pv)
-                    for pk, pv in v.items()
+                    for pk, pv in sorted(v.items())
                     if not (pk == "additionalProperties" and isinstance(pv, bool))
                 }
             else:
@@ -103,7 +103,7 @@ def normalize_tool_definitions(tools_raw: Any) -> List[Dict[str, Any]]:
                 "name": name,
                 "description": description,
                 "properties": properties,
-                "required": list(required),
+                "required": sorted(required),
             }
         )
     return normalized
@@ -123,7 +123,10 @@ def uses_per_card_live_tool_swap(
         return False
     from persona_registry import ArchitecturePattern, resolve_persona_architecture
 
-    if resolve_persona_architecture(persona_id) != ArchitecturePattern.JIT_TRAVEL_CARDS:
+    if resolve_persona_architecture(persona_id) not in (
+        ArchitecturePattern.JIT_TRAVEL_CARDS,
+        ArchitecturePattern.AIRJET_AIRWAYS,
+    ):
         return False
 
     from agent_live import AI_STUDIO_VOICE_KEY_MODELS, resolve_live_model_gateway

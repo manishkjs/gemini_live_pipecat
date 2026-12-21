@@ -19,6 +19,9 @@ PERSONA_ALIASES = {
     "kabir": "storyteller",
     "aisha": "ai-companion",
     "tara": "travel-concierge",
+    "airjet": "airjet-airways",
+    "airjet-support": "airjet-airways",
+    "airline": "airjet-airways",
 }
 
 
@@ -93,6 +96,14 @@ PERSONA_VOICE_DESIGN_DEFAULTS: dict[str, dict[str, str]] = {
         "accent": "Indian",
         "pitch": "Default",
         "prompt": "Calm, bright young woman from Delhi booking flights on a phone call. Patient, clear with fares and dates.",
+    },
+    "airjet-airways": {
+        "voice": "Aoede",
+        "style": "Professional",
+        "pace": "Natural",
+        "accent": "Indian",
+        "pitch": "Default",
+        "prompt": "Calm, articulate Indian airline customer-support specialist at AirJet Airways. Polite, clear with PNR letters, flight times, and terminal details.",
     },
 }
 

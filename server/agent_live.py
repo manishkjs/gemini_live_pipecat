@@ -56,7 +56,10 @@ from pipecat.frames.frames import (
     CancelFrame,
     LLMMessagesAppendFrame,
     TextFrame,
+    TTSAudioRawFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     InputTransportMessageFrame,
@@ -1453,8 +1456,11 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
         # Check for context compression trigger
         if getattr(self, '_context_compression_enabled', False):
-            raw_threshold = getattr(self, '_context_compression_trigger_tokens', 5000) or 5000
-            threshold = max(5000, raw_threshold)
+            raw_threshold = (
+                getattr(self, '_context_compression_trigger_tokens', DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS)
+                or DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS
+            )
+            threshold = max(MIN_CONTEXT_COMPRESSION_TRIGGER_TOKENS, raw_threshold)
             current_tot = total_tokens
             current_prompt = prompt_tokens
             last_prompt = int(getattr(self, '_last_prompt_tokens', 0) or 0)
@@ -1462,15 +1468,26 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             video_out_tokens = int(response_details.get("video", 0) or 0)
             effective_context_tot = max(current_prompt, current_tot - video_out_tokens)
 
-            # Detect compression:
-            # 1. Effective context tokens reached or exceeded the configured threshold
-            # 2. OR prompt tokens dropped significantly (>150 tokens) while turn count > 1 (signature of FIFO eviction compaction)
+            # Detect multi-generation aggregated usage_metadata frames (gemini-live-1 sums
+            # all generations of a multi-tool turn into one packet, e.g. 8,069 x 3 = 24,207).
+            # A spike >= 1.55x the previous single-gen prompt must not trigger a fake
+            # "threshold exceeded" or "compaction detected" on the following 1-gen turn.
+            is_multi_gen_spike = (
+                last_prompt > 0
+                and current_prompt >= int(last_prompt * 1.55)
+                and (current_prompt - last_prompt) >= 2500
+            )
             compression_detected = False
             compaction_floor = max(1000, int(threshold * 0.8))
-            if effective_context_tot >= threshold and not getattr(self, '_context_compression_triggered', False):
+            if (
+                not is_multi_gen_spike
+                and effective_context_tot >= threshold
+                and not getattr(self, '_context_compression_triggered', False)
+            ):
                 compression_detected = True
             elif (
-                current_prompt > 0
+                not is_multi_gen_spike
+                and current_prompt > 0
                 and last_prompt >= compaction_floor
                 and current_prompt < (last_prompt - 150)
             ):
@@ -1512,7 +1529,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 if not handled:
                     await self._inject_transcription_logs()
 
-            if current_prompt > 0:
+            if current_prompt > 0 and not is_multi_gen_spike:
                 self._last_prompt_tokens = current_prompt
 
     async def _inject_transcription_logs(self):
@@ -1630,8 +1647,11 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
         # Enforce sliding_window.target_tokens on context compression (80% of trigger_tokens)
         if getattr(config, "context_window_compression", None):
-            trigger = getattr(config.context_window_compression, "trigger_tokens", None) or 5000
-            target = int(trigger * 0.8)  # 4000 for 5000 trigger
+            trigger = (
+                getattr(config.context_window_compression, "trigger_tokens", None)
+                or DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS
+            )
+            target = int(trigger * 0.8)  # 12800 for 16000 trigger
             config.context_window_compression.sliding_window = SlidingWindow(target_tokens=target)
             logger.info(f"🗜️ [Context Compression Config] Initialized with trigger_tokens={trigger}, target_tokens={target}")
 
@@ -1954,6 +1974,36 @@ async def dynamic_tool_handler(params: FunctionCallParams):
 from processors.user_idle import UserIdleProcessor
 
 
+_CACHED_PREAMBLE_RAM_CACHE: dict[str, tuple[bytes, int]] = {}
+
+
+def load_cached_preamble_wav(wav_path: str) -> Optional[tuple[bytes, int]]:
+    """Load a mono 16-bit PCM WAV file into RAM once and return ``(pcm_bytes, sample_rate)``."""
+    cached = _CACHED_PREAMBLE_RAM_CACHE.get(wav_path)
+    if cached is not None:
+        return cached
+    import wave
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                logger.warning(
+                    f"[StartTriggerProcessor] Unsupported preamble WAV format "
+                    f"(ch={wf.getnchannels()}, sw={wf.getsampwidth()}): {wav_path}"
+                )
+                return None
+            sample_rate = wf.getframerate()
+            pcm = wf.readframes(wf.getnframes())
+        if len(pcm) % 2:
+            pcm = pcm[:-1]
+        if not pcm:
+            return None
+        _CACHED_PREAMBLE_RAM_CACHE[wav_path] = (pcm, sample_rate)
+        return pcm, sample_rate
+    except Exception as exc:
+        logger.warning(f"[StartTriggerProcessor] Failed to load preamble WAV {wav_path}: {exc}")
+        return None
+
+
 class StartTriggerProcessor(FrameProcessor):
     """Handles client start_trigger and gates microphone audio during initial greeting.
 
@@ -1986,8 +2036,93 @@ class StartTriggerProcessor(FrameProcessor):
         self.opening_messages: list = []
         #: The persona's own greeting turn, when the language default would read as caller speech.
         self.greeting_text: Optional[str] = None
+        #: Optional pre-cached TTS preamble (played directly to output, bypassing the LLM).
+        self.cached_preamble_pcm: Optional[bytes] = None
+        self.cached_preamble_sample_rate: int = 24000
+        self.cached_preamble_text: Optional[str] = None
+        self.cached_preamble_context_note: Optional[str] = None
+        self.preamble_barge_in_lock_secs: float = 0.0
+        self.preamble_output: Any = None
+        self._preamble_active: bool = False
+        self._preamble_interrupted: bool = False
+        self._preamble_task: Optional[asyncio.Task] = None
+        self._opening_seeded: bool = False
         if self._mic_gated:
             logger.info("[StartTriggerProcessor] Client mic gating enabled for initial greeting turn.")
+
+    async def _cancel_preamble(self, *, notify_output: bool = True) -> None:
+        """Stop the cached TTS preamble playback task immediately."""
+        task = self._preamble_task
+        self._preamble_task = None
+        was_active = self._preamble_active
+        self._preamble_active = False
+        if task is not None and not task.done():
+            task.cancel()
+        if was_active and notify_output and self.preamble_output is not None:
+            try:
+                await self.preamble_output.queue_frame(InterruptionFrame())
+                await self.preamble_output.queue_frame(TTSStoppedFrame())
+            except Exception as exc:
+                logger.debug(f"[StartTriggerProcessor] Ignoring preamble cancel output error: {exc}")
+
+    async def _play_cached_preamble(self) -> None:
+        """Stream pre-cached 20ms PCM chunks straight to output (0 LLM tokens), then trigger opening."""
+        pcm = self.cached_preamble_pcm
+        sink = self.preamble_output
+        sr = self.cached_preamble_sample_rate or 24000
+        if not pcm or sink is None:
+            self._preamble_active = False
+            return
+        chunk_secs = 0.02
+        chunk_bytes = max(2, int(sr * 2 * chunk_secs)) & ~1
+        duration_secs = len(pcm) / float(sr * 2)
+        logger.info(
+            f"[StartTriggerProcessor] Playing cached TTS preamble ({duration_secs:.2f}s @ {sr} Hz, "
+            f"lock={self.preamble_barge_in_lock_secs:.1f}s) directly to output (bypassing LLM)."
+        )
+        t0 = time.monotonic()
+        try:
+            await sink.queue_frame(TTSStartedFrame())
+            if self.cached_preamble_text:
+                await sink.queue_frame(TTSTextFrame(text=self.cached_preamble_text, text_type="sentence"))
+            offset = 0
+            chunk_idx = 0
+            while offset < len(pcm) and self._preamble_active:
+                chunk = pcm[offset:offset + chunk_bytes]
+                offset += chunk_bytes
+                await sink.queue_frame(TTSAudioRawFrame(audio=chunk, sample_rate=sr, num_channels=1))
+                chunk_idx += 1
+                # Pace slightly ahead of real-time (~60ms jitter cushion) so barge-in cuts off immediately.
+                target_t = t0 + max(0.0, chunk_idx * chunk_secs - 0.06)
+                delay = target_t - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            if not self._preamble_active or self._preamble_interrupted:
+                return
+            self._preamble_active = False
+            await sink.queue_frame(TTSStoppedFrame())
+            logger.info("[StartTriggerProcessor] Cached TTS preamble finished cleanly; handing off to LLM opening.")
+            # Release gate if not gating the follow-up 1-line LLM greeting; otherwise reset watchdog to 12s.
+            self._gate_start_time = time.monotonic()
+            self._max_gate_duration = 12.0
+            if not self.gate_mic_on_greeting:
+                self.open_gate("cached TTS preamble completed")
+            greeting_text = self.greeting_text or default_greeting_text(self.language)
+            messages = (
+                [{"role": "user", "content": greeting_text}]
+                if self._opening_seeded
+                else [*self.opening_messages, {"role": "user", "content": greeting_text}]
+            )
+            self._opening_seeded = True
+            await self.push_frame(LLMMessagesAppendFrame(messages=messages))
+            await self.push_frame(LLMRunFrame())
+        except asyncio.CancelledError:
+            self._preamble_active = False
+            raise
+        except Exception as exc:
+            self._preamble_active = False
+            logger.warning(f"[StartTriggerProcessor] Cached TTS preamble playback error: {exc}")
+            self.open_gate("cached TTS preamble error")
 
     def open_gate(self, reason: str = "manual"):
         if self._mic_gated:
@@ -1998,9 +2133,16 @@ class StartTriggerProcessor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         await super().process_frame(frame, direction)
 
+        # 0. Cancel cached preamble cleanly on shutdown
+        if isinstance(frame, (CancelFrame, EndFrame)):
+            await self._cancel_preamble(notify_output=False)
+            await self.push_frame(frame, direction)
+            return
+
         # 1. Gate release on bot completion signals (travels upstream from output transport or downstream from LLM)
         if isinstance(frame, (BotStoppedSpeakingFrame, TTSStoppedFrame)):
-            self.open_gate(f"{type(frame).__name__} received")
+            if not self._preamble_active:
+                self.open_gate(f"{type(frame).__name__} received")
             await self.push_frame(frame, direction)
             return
 
@@ -2019,6 +2161,24 @@ class StartTriggerProcessor(FrameProcessor):
                 if not self.triggered:
                     self.triggered = True
                     self._gate_start_time = time.monotonic()
+                    if self.cached_preamble_pcm and self.preamble_output is not None:
+                        duration_secs = len(self.cached_preamble_pcm) / float((self.cached_preamble_sample_rate or 24000) * 2)
+                        self._mic_gated = True
+                        self._preamble_active = True
+                        self._preamble_interrupted = False
+                        self._max_gate_duration = max(12.0, duration_secs + 5.0)
+                        seed_messages = list(self.opening_messages)
+                        if self.cached_preamble_context_note:
+                            seed_messages.append({"role": "user", "content": self.cached_preamble_context_note})
+                        if seed_messages:
+                            self._opening_seeded = True
+                            await self.push_frame(LLMMessagesAppendFrame(messages=seed_messages))
+                        # Initialize GeminiLiveLLMService context so `_ready_for_realtime_input`
+                        # flips to True immediately (with `_inference_on_context_initialization=False`,
+                        # Pipecat sends `send_client_content(..., turn_complete=False)` with 0 speech).
+                        await self.push_frame(LLMRunFrame())
+                        self._preamble_task = asyncio.create_task(self._play_cached_preamble())
+                        return
                     greeting_text = self.greeting_text or default_greeting_text(self.language)
                     logger.info(
                         "[StartTriggerProcessor] start_trigger received. "
@@ -2026,6 +2186,7 @@ class StartTriggerProcessor(FrameProcessor):
                         greeting_text,
                     )
                     messages = [*self.opening_messages, {"role": "user", "content": greeting_text}]
+                    self._opening_seeded = True
                     await self.push_frame(LLMMessagesAppendFrame(messages=messages))
                     await self.push_frame(LLMRunFrame())
                 return
@@ -2036,9 +2197,18 @@ class StartTriggerProcessor(FrameProcessor):
                 await self.push_frame(frame, direction)
                 return
 
+            elapsed = time.monotonic() - self._gate_start_time
+            # Non-interruptible compliance lock (e.g. first 8s of GDPR greeting)
+            if self._preamble_active and elapsed < self.preamble_barge_in_lock_secs:
+                self._consecutive_speech_frames = 0
+                self._pre_buffer.clear()
+                return
+
             # Safety watchdog: auto-open if greeting exceeds max duration
-            if (time.monotonic() - self._gate_start_time) > self._max_gate_duration:
-                self.open_gate("watchdog timeout 12s expired")
+            if elapsed > self._max_gate_duration:
+                if self._preamble_active:
+                    await self._cancel_preamble(notify_output=True)
+                self.open_gate(f"watchdog timeout {self._max_gate_duration:.0f}s expired")
                 await self.push_frame(frame, direction)
                 return
 
@@ -2059,10 +2229,13 @@ class StartTriggerProcessor(FrameProcessor):
                 if self._consecutive_speech_frames >= 2:
                     logger.info(
                         f"[GreetingAudioGate] User voice barge-in detected during initial greeting! "
-                        f"(RMS={rms:.1f}, frames={self._consecutive_speech_frames}). "
+                        f"(RMS={rms:.1f}, frames={self._consecutive_speech_frames}, preamble={self._preamble_active}). "
                         "Broadcasting interruption and opening microphone gate."
                     )
                     self._mic_gated = False
+                    if self._preamble_active:
+                        self._preamble_interrupted = True
+                        await self._cancel_preamble(notify_output=True)
                     # Abort bot greeting playback immediately
                     await self.broadcast_interruption()
                     # Flush onset frames from pre_buffer so first syllable is preserved
@@ -2096,6 +2269,8 @@ AI_STUDIO_LIVE_MODELS = {
     "gemini-2.5-flash-native-audio-preview-09-2025",
     "gemini-2.5-flash-native-audio-preview-12-2025",
 }
+MIN_CONTEXT_COMPRESSION_TRIGGER_TOKENS = 5000
+DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS = 16000
 LIVE_INTERACTIONS_ONLY_MODELS = frozenset({"gemini-live-duplex-1"})
 AI_STUDIO_EXTENDED_VOICE_MODELS = frozenset({"gemini-live-1", "gemini-4-live", "gemini-live-duplex-1"})
 AI_STUDIO_VOICE_KEY_MODELS = frozenset({"gemini-live-1", "gemini-4-live"})
@@ -2168,8 +2343,12 @@ def build_thinking_config(model: str, thinking: bool, thinking_level: Optional[s
     if level == "off":
         return {}
     if level not in VALID_THINKING_LEVELS:
-        # Lite and 3.1-class models are latency sensitive, so bias them low.
-        level = "minimal" if ("3.1" in model or "flash-lite" in model) else "medium"
+        # Lite, 3.1-class, and merged Talker-Only/Thinker-Talker models bias minimal.
+        level = (
+            "minimal"
+            if ("3.1" in model or "flash-lite" in model or "gemini-live-1" in model or "gemini-4-live" in model)
+            else "medium"
+        )
     return {"thinking_level": level}
 
 
@@ -3173,29 +3352,55 @@ async def _run_agent_live_session(
     cwc = {}
     if context_compression:
         cwc["enabled"] = True
-        trigger = 5000
+        trigger = DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS
         if context_compression_trigger_tokens is not None:
             # Google GenAI / Vertex Live API strictly validates trigger_tokens in [5000, 128000]
             # (throws "1007 None. Context window trigger tokens must be within [5000, 128000]").
-            trigger = max(5000, min(128000, int(context_compression_trigger_tokens)))
+            trigger = max(MIN_CONTEXT_COMPRESSION_TRIGGER_TOKENS, min(128000, int(context_compression_trigger_tokens)))
+        # Guard against stale 5k browser settings on caching-capable merged Live models:
+        # a 5,000-token trigger (target 4,000) is smaller than a 5k-6k Sweet-1 static prefix,
+        # which evicts every single previous turn on Turn 1 ("goldfish amnesia") and locks cache at 1 block.
+        if clean_model in ("gemini-live-1", "gemini-4-live") and trigger < DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS:
+            logger.warning(
+                f"[Context Compression] Raising trigger_tokens {trigger} -> "
+                f"{DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS} on {clean_model} "
+                "(values below 16000 evict turns against >5k static prefixes and break caching)."
+            )
+            trigger = DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS
         cwc["trigger_tokens"] = trigger
         cwc["sliding_window"] = {"target_tokens": int(trigger * 0.8)}
 
     # Per-step tool swapping (context_update) is model-specific; when supported, per-card tool
     # groups own the session's declarations and ignore any static client tools override.
     bind_live_model = getattr(persona_architecture, "bind_live_model", None)
-    if bind_live_model is not None and bind_live_model(clean_model, vertex=not is_ai_studio):
-        if has_tool_override:
-            logger.warning(
-                f"[ToolSwap] Ignoring static tools override on {clean_model} (Vertex): "
-                f"persona '{persona_id}' manages tools per card via context_update."
+    if bind_live_model is not None:
+        if bind_live_model(clean_model, vertex=not is_ai_studio):
+            if has_tool_override:
+                logger.warning(
+                    f"[ToolSwap] Ignoring static tools override on {clean_model} (Vertex): "
+                    f"persona '{persona_id}' manages tools per card via context_update."
+                )
+            standard_tools = list(persona_architecture.get_tool_schemas())
+            tools_schema = ToolsSchema(standard_tools=standard_tools)
+            logger.info(
+                f"[ToolSwap] {clean_model} on Vertex: setup declares "
+                f"{[t.name for t in tools_schema.standard_tools]}; other tools arrive per step via context_update."
             )
-        standard_tools = list(persona_architecture.get_tool_schemas())
-        tools_schema = ToolsSchema(standard_tools=standard_tools)
-        logger.info(
-            f"[ToolSwap] {clean_model} on Vertex: setup declares "
-            f"{[t.name for t in tools_schema.standard_tools]}; other tools arrive per step via context_update."
-        )
+        elif not has_tool_override and persona_architecture.has_exclusive_tools("live"):
+            standard_tools = list(persona_architecture.get_tool_schemas("live"))
+            tools_schema = ToolsSchema(standard_tools=standard_tools)
+            logger.info(
+                f"[Persona] {persona_id} on {clean_model}: setup declares "
+                f"{len(standard_tools)} static tools {[t.name for t in standard_tools]}."
+            )
+        recomposed_instruction = persona_architecture.compose_system_prompt(system_instruction)
+        if recomposed_instruction != effective_instruction:
+            effective_instruction = recomposed_instruction
+            prompt_text = compose_live_system_prompt(
+                effective_instruction, gender, transcription_language, voice,
+                language_directive=not getattr(persona_architecture, "owns_language_policy", False),
+                voice_style=voice_style,
+            )
 
     if is_ai_studio:
         # Resolve API key from environment (Cloud Run --set-secrets) or Secret Manager
@@ -3307,7 +3512,7 @@ async def _run_agent_live_session(
         )
 
     # Context compression tracking and notification flags
-    effective_trigger = (max(5000, min(128000, int(context_compression_trigger_tokens))) if context_compression_trigger_tokens is not None else 5000) if context_compression else None
+    effective_trigger = cwc.get("trigger_tokens") if context_compression else None
     llm._context_compression_enabled = context_compression
     llm._context_compression_trigger_tokens = effective_trigger
     llm._context_compression_triggered = False
@@ -3339,6 +3544,15 @@ async def _run_agent_live_session(
     # completed user transcript can update persona telemetry without a tool.
     llm.persona_architecture = persona_architecture
     llm.persona_broadcast = broadcast_persona_event
+    attach_audio_out = getattr(persona_architecture, "attach_audio_output", None)
+    if callable(attach_audio_out):
+        async def _end_live_task() -> None:
+            await llm.push_frame(EndTaskFrame(), FrameDirection.UPSTREAM)
+        attach_audio_out(
+            transport.output(),
+            end_task_cb=_end_live_task,
+            voice=(None if is_live_voice_clone else voice_name),
+        )
 
     user_params = LLMUserAggregatorParams(
         user_turn_strategies=UserTurnStrategies(
@@ -3375,6 +3589,27 @@ async def _run_agent_live_session(
     if opening_messages is not None:
         start_trigger.opening_messages = list(opening_messages())
     start_trigger.greeting_text = getattr(persona_architecture, "greeting_text", None)
+    preamble_getter = getattr(persona_architecture, "get_cached_preamble", None)
+    preamble_cfg = preamble_getter() if callable(preamble_getter) else None
+    if isinstance(preamble_cfg, dict) and preamble_cfg.get("wav_path"):
+        loaded = load_cached_preamble_wav(preamble_cfg["wav_path"])
+        if loaded is not None:
+            pcm_bytes, pcm_sr = loaded
+            start_trigger.cached_preamble_pcm = pcm_bytes
+            start_trigger.cached_preamble_sample_rate = pcm_sr
+            start_trigger.cached_preamble_text = preamble_cfg.get("text")
+            start_trigger.cached_preamble_context_note = preamble_cfg.get("context_note")
+            start_trigger.preamble_barge_in_lock_secs = float(preamble_cfg.get("barge_in_lock_secs") or 0.0)
+            start_trigger.preamble_output = transport.output()
+            # Keep initial LLMRunFrame silent (seed context only + flip `_ready_for_realtime_input=True`)
+            # while the cached TTS preamble plays outside the LLM.
+            if hasattr(llm, "_inference_on_context_initialization"):
+                llm._inference_on_context_initialization = False
+            logger.info(
+                f"[StartTriggerProcessor] Armed cached TTS preamble for '{persona_id}' "
+                f"({len(pcm_bytes) / (pcm_sr * 2):.2f}s @ {pcm_sr} Hz, "
+                f"lock={start_trigger.preamble_barge_in_lock_secs:.1f}s)."
+            )
 
     from processors.background_speech_gate import (
         BackgroundSpeechEvaluator,

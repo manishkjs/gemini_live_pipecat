@@ -43,6 +43,16 @@ from persona_prompt_cards.tara_cards import (
     get_tara_root_system_instruction,
     get_tara_monolithic_system_instruction,
 )
+from persona_prompt_cards.airjet_cards import (
+    AirJetPhaseCard,
+    AIRJET_AIRWAYS_CARDS,
+    AIRJET_CARD_BY_ID,
+    get_airjet_phase_card,
+    format_airjet_prompt_card,
+    get_airjet_root_system_instruction,
+    get_airjet_monolithic_system_instruction,
+    get_airjet_cached_system_instruction,
+)
 from persona_prompt_cards.abhay_cards import (
     get_abhay_system_instruction,
     get_abhay_signature_instruction,
@@ -92,6 +102,15 @@ __all__ = [
     "format_tara_prompt_card",
     "get_tara_root_system_instruction",
     "get_tara_monolithic_system_instruction",
+    # AirJet Airways
+    "AirJetPhaseCard",
+    "AIRJET_AIRWAYS_CARDS",
+    "AIRJET_CARD_BY_ID",
+    "get_airjet_phase_card",
+    "format_airjet_prompt_card",
+    "get_airjet_root_system_instruction",
+    "get_airjet_monolithic_system_instruction",
+    "get_airjet_cached_system_instruction",
     # Other personas
     "get_abhay_system_instruction",
     "get_abhay_signature_instruction",
@@ -118,6 +137,8 @@ _PHASED = {
               get_kavya_root_system_instruction, get_kavya_monolithic_system_instruction),
     "travel-concierge": (TARA_TRAVEL_CARDS, get_tara_phase_card, format_tara_prompt_card,
               get_tara_root_system_instruction, get_tara_monolithic_system_instruction),
+    "airjet-airways": (AIRJET_CARD_BY_ID, get_airjet_phase_card, format_airjet_prompt_card,
+              get_airjet_root_system_instruction, get_airjet_monolithic_system_instruction),
 }
 _STATIC = {
     "car-negotiator": (get_abhay_system_instruction, get_abhay_signature_instruction),

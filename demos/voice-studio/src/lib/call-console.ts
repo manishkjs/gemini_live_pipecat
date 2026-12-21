@@ -71,6 +71,7 @@ export const PERSONA_UI_ACCENTS: Readonly<Record<PersonaId, string>> = {
   "groww-advisor": "#b39ddb",
   "lamborghini-concierge": "#d8b4fe",
   "travel-concierge": "#a5b4fc",
+  "airjet-airways": "#38bdf8",
   custom: "#94a3b8",
 };
 
@@ -84,6 +85,7 @@ export const PERSONA_CAST_ROLES: Readonly<Record<PersonaId, string>> = {
   "groww-advisor": "Mutual Fund Advisor",
   "lamborghini-concierge": "Lamborghini Concierge",
   "travel-concierge": "Travel Concierge",
+  "airjet-airways": "AirJet Airways",
   custom: "Custom Prompt",
 };
 
@@ -139,6 +141,16 @@ const STAGE_DETAIL_BY_PERSONA: Readonly<Record<PersonaId, readonly string[]>> = 
     "Lock in the selected flight and hotel pairing",
     "Verify traveller names and contact details before ticketing",
     "Issue the confirmed booking summary and PNR reference",
+  ],
+  "airjet-airways": [
+    "Greet the caller with pre-call context and route the request across 5 intents",
+    "Verify 6-character PNR with NATO readback and phonetic surname match",
+    "Check live flight status, disruptions, and read verbatim spoken update",
+    "Share verified departure or arrival terminal info without gate numbers",
+    "Confirm booking status and read PNR cleanly in NATO phonetics",
+    "Check refund status after disruption check and escalate beyond status",
+    "Answer domestic or international baggage policy and PNR weight allowance",
+    "Handle queued intents, wrap up politely, or transfer to a human agent",
   ],
   custom: [
     "Write or paste your custom system instructions in the prompt tab",

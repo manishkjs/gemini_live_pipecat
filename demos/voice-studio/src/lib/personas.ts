@@ -7,6 +7,7 @@ export type PersonaId =
   | "groww-advisor"
   | "lamborghini-concierge"
   | "travel-concierge"
+  | "airjet-airways"
   | "custom";
 
 /**
@@ -174,6 +175,25 @@ export const PERSONAS: Persona[] = [
     ],
     journey: ["Language", "Trip search", "Flight choice", "Travellers", "Name & age", "WhatsApp & email", "Review", "Payment link"],
     prompt: "You are Tara, a female Indian voice assistant for Book My Trip who books domestic India flights on a phone call. The backend owns this prompt: a lean base instruction, then eight prompt cards (language, trip search, flight choice, travellers, name, contact, review, payment) pushed by the server inside tool results, each with the live session state. Six tools: SelectLanguageTool, CheckAirportTool, SearchTool, FlightActionTool, TravellerDetailsTool, PaymentTool. Feminine verbs for herself, everyday spoken language (Hinglish for Hindi), one to three short sentences, never claims a booking before payment.",
+  },
+  {
+    id: "airjet-airways",
+    name: "AirJet Airways",
+    agentName: "AirJet Support",
+    color: "#38bdf8",
+    architectureLocked: true,
+    architectureNote: "AirJet Airways · 5 Intents · Zero-Trust PNR Verification · Live context_update & Prefix-Cache Laminated Manual",
+    portrait: "/personas/tara.webp",
+    defaultVoice: "Gemini-Clone-Female",
+    description: "Airline customer-support agent for AirJet Airways. Handles flight status, terminal info, booking status, refunds, and baggage with PNR + phonetic surname verification.",
+    userRole: "You’re calling AirJet Airways customer support about an upcoming flight or booking.",
+    opening: "Hi, I'd like to check my flight status for booking K7M2QD.",
+    phaseIds: [
+      "AIRJET_01_TRIAGE", "AIRJET_02_VERIFY", "AIRJET_03_FLIGHT_STATUS", "AIRJET_04_TERMINAL_INFO",
+      "AIRJET_05_BOOKING_STATUS", "AIRJET_06_REFUND_STATUS", "AIRJET_07_BAGGAGE_INFO", "AIRJET_08_WRAPUP",
+    ],
+    journey: ["Triage & intent", "Verify PNR & surname", "Flight status", "Terminal info", "Booking status", "Refund status", "Baggage info", "Wrap-up"],
+    prompt: "You are a calm, polite Indian English customer-support specialist for AirJet Airways, switching to polite formal Hindi only when requested. The backend owns this prompt: 8 prompt cards with per-card tool swaps on Vertex Gemini 3.8 Live, or a static Laminated Manual for 95% implicit prefix caching on Gemini Live 1 / Gemini 4 Live with pre-call context injected at the tail. Covers flight status, terminal info, booking status, refund status, and baggage info with zero-trust PNR + surname verification.",
   },
   {
     id: "custom", name: "Custom Agent", agentName: "your agent", color: "#bac4ca",

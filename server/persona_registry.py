@@ -27,7 +27,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import asyncio
 from enum import Enum
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from persona_identity import PERSONA_ALIASES, normalize_persona_id
 
@@ -48,6 +48,10 @@ class ArchitecturePattern(str, Enum):
     #: Tara's Book My Trip flight booking: the server pushes prompt cards inside tool
     #: results and, where the model supports it, swaps the declared tools per card.
     JIT_TRAVEL_CARDS = "jit_travel_cards"
+    #: AirJet Airways customer support: dual-mode Live (per-card context_update
+    #: on Vertex gemini-3.8-live; static Laminated Manual + tail pre-call context on
+    #: gemini-live-1 / gemini-4-live) and monolithic Cascade.
+    AIRJET_AIRWAYS = "airjet_airways"
 
 
 class PersonaConfig(NamedTuple):
@@ -92,6 +96,13 @@ PERSONA_REGISTRY: Dict[str, PersonaConfig] = {
     "travel-concierge": PersonaConfig(
         persona_id="travel-concierge",
         architecture=ArchitecturePattern.JIT_TRAVEL_CARDS,
+        is_ui_editable=False,
+    ),
+    # AirJet Airways customer support: 5 intents, zero-trust PNR + surname verification,
+    # 8 prompt cards on Vertex 3.8 Live or static Laminated Manual on caching Live models.
+    "airjet-airways": PersonaConfig(
+        persona_id="airjet-airways",
+        architecture=ArchitecturePattern.AIRJET_AIRWAYS,
         is_ui_editable=False,
     ),
     "custom": PersonaConfig("custom", ArchitecturePattern.MONOLITHIC_STATIC),
@@ -1138,6 +1149,708 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
         return list(TOOL_NAMES)
 
 
+_AIRJET_SILENT_TTS_TOOLS: frozenset[str] = frozenset(
+    {"verify_booking", "set_intent", "get_flight_status"}
+)
+_AIRJET_TTS_RAM_CACHE: Dict[Tuple[str, str], bytes] = {}
+_AIRJET_TTS_CACHE_MAX = 128
+
+
+class AirJetAirwaysArchitecture(BasePersonaArchitecture):
+    """AirJet Airways airline customer support.
+
+    Supports two Gemini Live transports automatically via ``bind_live_model``:
+    - Vertex ``gemini-3.8-live`` (``supports_context_update == True``): swaps per-card
+      tools and live system instruction via ``context_update`` before returning tool
+      results, and replaces ``prompt_card`` in the tool payload with a short pointer.
+    - AI Studio ``gemini-live-1`` / ``gemini-4-live`` (and other non-``context_update``
+      models): keeps all sorted ``TOOL_NAMES`` declared statically from token 0, emits
+      the 100% static Laminated Manual from ``compose_system_prompt()``, sets
+      ``engine.static_manual_mode = True``, and places dynamic pre-call context at the
+      tail via ``opening_messages()`` so implicit prefix caching stays intact.
+    - Cascade: uses ``get_airjet_monolithic_system_instruction()`` with all tools.
+    """
+
+    pattern = ArchitecturePattern.AIRJET_AIRWAYS
+    from persona_prompt_cards.airjet_cards import GREETING_STUB as greeting_text
+    model_controls_conversation = True
+    owns_language_policy = True
+    speech_language_code = "en-IN"
+    transcription_language_codes = ("en-IN", "hi-IN")
+
+    def __init__(
+        self,
+        *,
+        scenario: str = "single_booking",
+        caller_name: Optional[str] = None,
+        airline_name: str = "AirJet Airways",
+        cache_tier: Optional[str] = None,
+    ) -> None:
+        import os
+        self._llm = None
+        self._broadcast = None
+        self._lock = asyncio.Lock()
+        self._engine = None
+        self._revision = 0
+        self._sessions = 0
+        self.swapper = None
+        self._setup_instruction: Optional[str] = None
+        self._scenario = scenario
+        self._caller_name = caller_name
+        self._airline_name = airline_name
+        raw_tier = (cache_tier if cache_tier is not None else os.getenv("AIRJET_CACHE_TIER", "")).strip().lower()
+        self._explicit_cache_tier = raw_tier if raw_tier in ("compact", "rich") else None
+        self._cache_tier = self._explicit_cache_tier or "rich"
+        self._output_sink = None
+        self._end_task_cb = None
+        self._voice_name: Optional[str] = None
+        self._want_selfserve: bool = False
+        self._want_policy: bool = False
+        self._farewell_played: bool = False
+
+    def configure(
+        self,
+        *,
+        scenario: Optional[str] = None,
+        caller_name: Optional[str] = None,
+        airline_name: Optional[str] = None,
+        cache_tier: Optional[str] = None,
+    ) -> None:
+        """Apply optional session configuration prior to starting a call."""
+        if scenario is not None:
+            self._scenario = scenario
+        if caller_name is not None:
+            self._caller_name = caller_name
+        if airline_name is not None:
+            self._airline_name = airline_name
+        if cache_tier is not None:
+            self._explicit_cache_tier = cache_tier
+            self._cache_tier = cache_tier
+        self._engine = None
+
+    def attach_audio_output(
+        self,
+        sink: Any,
+        *,
+        end_task_cb: Any = None,
+        voice: Optional[str] = None,
+    ) -> None:
+        """Attach transport output sink so terminal farewells play from cached WAV (0 LLM tokens)."""
+        self._output_sink = sink
+        self._end_task_cb = end_task_cb
+        self._voice_name = voice
+
+    def get_cached_preamble(self) -> Optional[Dict[str, Any]]:
+        """Return pre-cached 45s GDPR TTS preamble metadata (played outside the LLM)."""
+        import os
+        from pathlib import Path
+        if os.getenv("AIRJET_SKIP_COMPLIANCE_PREAMBLE", "").strip().lower() in {"1", "true", "yes"}:
+            return None
+        from persona_prompt_cards.airjet_cards import (
+            COMPLIANCE_GREETING_BARGE_IN_LOCK_SECS,
+            COMPLIANCE_GREETING_CONTEXT_NOTE,
+            COMPLIANCE_GREETING_EN,
+            COMPLIANCE_GREETING_WAV_RELPATH,
+        )
+        wav_path = Path(__file__).resolve().parent / COMPLIANCE_GREETING_WAV_RELPATH
+        if not wav_path.is_file():
+            return None
+        return {
+            "wav_path": str(wav_path),
+            "text": COMPLIANCE_GREETING_EN,
+            "context_note": COMPLIANCE_GREETING_CONTEXT_NOTE,
+            "barge_in_lock_secs": float(COMPLIANCE_GREETING_BARGE_IN_LOCK_SECS),
+        }
+
+    @property
+    def engine(self):
+        if self._engine is None:
+            from persona_prompt_cards.airjet_cards import VOCAL_TONE
+            from persona_tools.airjet_airways import AirJetAirwaysEngine
+            self._engine = AirJetAirwaysEngine(
+                scenario=self._scenario,
+                caller_name=self._caller_name,
+                airline_name=self._airline_name,
+                vocal_tone=VOCAL_TONE,
+                static_manual_mode=(self.swapper is None),
+            )
+        return self._engine
+
+    def has_exclusive_tools(self, engine: str = "live") -> bool:
+        return True
+
+    def compose_system_prompt(self, system_instruction: Optional[str], engine: str = "live") -> Optional[str]:
+        from persona_prompt_cards.airjet_cards import (
+            get_airjet_cached_system_instruction,
+            get_airjet_monolithic_system_instruction,
+            get_airjet_root_system_instruction,
+        )
+        if engine == "cascade":
+            return get_airjet_monolithic_system_instruction()
+        if self.swapper is not None:
+            return get_airjet_root_system_instruction()
+        return get_airjet_cached_system_instruction(
+            airline_name=self._airline_name,
+            tier=self._cache_tier,
+        )
+
+    # -- tools ---------------------------------------------------------------
+
+    def _external_tts_enabled(self) -> bool:
+        """Return True when deterministic spoken_text may be offloaded via SILENT + Flash-Lite TTS."""
+        import os
+        if self.swapper is None:
+            return False
+        if os.getenv("AIRJET_EXTERNAL_TTS_READOUT", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+            return False
+        return bool(os.getenv("GEMINI_API_KEY", "").strip())
+
+    def _wire_decls_for_swapper(self, names: Any) -> List[Dict[str, Any]]:
+        from persona_tools.airjet_airways import wire_declarations
+        decls = wire_declarations(names, terse=True)
+        if self._external_tts_enabled():
+            for d in decls:
+                if d["name"] in _AIRJET_SILENT_TTS_TOOLS:
+                    d["behavior"] = "NON_BLOCKING"
+        return decls
+
+    def bind_live_model(self, model: Optional[str], vertex: bool) -> bool:
+        """Enable externally orchestrated micro-cards on Vertex 3.8 Live; static cached mode elsewhere."""
+        from live_tool_swapper import LiveToolSwapper, supports_context_update
+        from persona_tools.airjet_airways import micro_tools_for_state
+        clean = (model or "").strip().lower().removeprefix("models/").removesuffix("-aistudio")
+        if not supports_context_update(model, vertex):
+            self.swapper = None
+            self.engine.static_manual_mode = True
+            self.engine.compact_responses = True
+            # Default to "rich" (~5.3k Sweet 1) on cache-capable Live 1 so caching activates
+            # on Turn 2 (~40%+ hit rate), and "compact" on non-caching models (e.g. 3.8-aistudio).
+            if self._explicit_cache_tier is None:
+                self._cache_tier = "rich" if clean == "gemini-live-1" else "compact"
+            return False
+        self.engine.static_manual_mode = False
+        self.engine.compact_responses = True
+        self._want_selfserve = False
+        self._want_policy = False
+        initial_tools = micro_tools_for_state(
+            self.engine.state.active_intent,
+            is_verified=self.engine.state.is_verified,
+        )
+        self.swapper = LiveToolSwapper(
+            self._wire_decls_for_swapper,
+            initial_tools,
+            label="AirJet/ToolSwap",
+        )
+        return True
+
+    def get_tool_schemas(self, engine: str = "live") -> List[Any]:
+        from persona_tools.airjet_airways import LIVE_CACHED_TOOL_NAMES, TOOL_NAMES, function_schemas
+        if engine == "cascade":
+            return function_schemas(list(TOOL_NAMES))
+        if self.swapper is not None:
+            return function_schemas(list(self.swapper.desired), terse=True)
+        return function_schemas(list(LIVE_CACHED_TOOL_NAMES))
+
+    def preview_tool_schemas(
+        self,
+        phase: Optional[str],
+        model: Optional[str] = "gemini-3.8-live",
+        vertex: bool = True,
+    ) -> List[Any]:
+        from live_tool_swapper import supports_context_update
+        from persona_prompt_cards.airjet_cards import get_airjet_phase_card
+        from persona_tools.airjet_airways import (
+            LIVE_CACHED_TOOL_NAMES,
+            function_schemas,
+            micro_tools_for_state,
+        )
+        if not supports_context_update(model, vertex):
+            return function_schemas(list(LIVE_CACHED_TOOL_NAMES))
+        card = get_airjet_phase_card(phase) if phase else None
+        card_num = card.number if card else 1
+        card_state = {
+            1: ("triage", False),
+            2: ("booking_status", False),
+            3: ("flight_status", True),
+            4: ("terminal_info", True),
+            5: ("booking_status", True),
+            6: ("refund_status", True),
+            7: ("baggage_info", True),
+            8: ("wrapup", True),
+        }
+        intent, verified = card_state.get(card_num, ("triage", False))
+        return function_schemas(
+            list(micro_tools_for_state(intent, is_verified=verified)),
+            terse=True,
+        )
+
+    def setup_tools(self, adapter: Any) -> Optional[List[Any]]:
+        if self.swapper is None:
+            return None
+        from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+        from persona_tools.airjet_airways import function_schemas
+        names = self.swapper.setup_tools()
+        tools = adapter.from_standard_tools(ToolsSchema(standard_tools=function_schemas(list(names), terse=True)))
+        if self._external_tts_enabled() and isinstance(tools, list):
+            for entry in tools:
+                if isinstance(entry, dict):
+                    for fd in entry.get("function_declarations") or ():
+                        if isinstance(fd, dict) and fd.get("name") in _AIRJET_SILENT_TTS_TOOLS:
+                            fd["behavior"] = "NON_BLOCKING"
+        return tools
+
+    def setup_system_instruction(self) -> Optional[str]:
+        instruction = self._live_instruction(setup=True)
+        if instruction is None:
+            self._setup_instruction = None
+            return None
+        self.swapper.instruction, self.swapper.pending_instruction = instruction, None
+        self._setup_instruction = instruction
+        return instruction
+
+    async def flush_pending_card(self) -> None:
+        if self.swapper is not None and self._llm is not None:
+            async with self._lock:
+                await self.swapper.flush(self._llm)
+
+    # -- cards & tail context ------------------------------------------------
+
+    def opening_messages(self) -> List[Dict[str, str]]:
+        """Inject dynamic pre-call context strictly at the tail on caching models.
+
+        Returns ``[]`` on ``context_update`` sessions where Card 1 and pre-call state
+        already ride in ``setup_system_instruction()``.
+        """
+        if self.swapper is not None:
+            return []
+        return [{"role": "user", "content": self.engine.opening_tail_context()}]
+
+    async def _resend_card(self, llm: Any, resend: str, tag: str) -> bool:
+        if llm is None or not hasattr(llm, "inject_directive"):
+            return False
+        async with self._lock:
+            text = self.engine.build_card(resend=resend, for_instruction=False)
+        return bool(await llm.inject_directive(text, tag=tag, speak_now=False))
+
+    async def on_session_ready(self, llm: Any, *, resumed: bool) -> None:
+        self._sessions += 1
+        if self._sessions == 1:
+            card = self.engine.active_card
+            await self._announce_card(card, await self._register_tools(card, via_setup=True))
+        elif (
+            self.swapper is not None
+            and self._setup_instruction is not None
+            and self._setup_instruction == self._live_instruction()
+        ):
+            from loguru import logger
+            logger.info(
+                f"[AirJet] ↻ RECONNECT ({'resumed' if resumed else 'new session'}) on card "
+                f"{self.engine.active_card}: setup carried the live system instruction."
+            )
+        elif not resumed and self.engine.active_card > 1:
+            if self.swapper is not None:
+                from loguru import logger
+                self.swapper.session_lost()
+                held = await self._refresh_live_instruction(llm)
+                logger.info(
+                    f"[AirJet] ↻ NEW SESSION (context lost) on card {self.engine.active_card}: "
+                    f"{'live system instruction re-sent' if held else 'falling back to card resend'}."
+                )
+                if held:
+                    return
+            await self._resend_card(llm, "new_session", "AirJet/Card resend (new session)")
+
+    async def on_context_compressed(self, llm: Any) -> bool:
+        held = self.swapper is not None and self.swapper.instruction is not None
+        if held or self.engine.static_manual_mode:
+            return True
+        sent = await self._resend_card(llm, "trim", "AirJet/Card resend (trim)")
+        return sent or getattr(llm, "_last_directive_status", None) == "pending"
+
+    # -- handlers ------------------------------------------------------------
+
+    async def _emit(self, payload: Dict[str, Any]) -> None:
+        if not self._broadcast:
+            return
+        try:
+            await self._broadcast(payload)
+        except Exception as exc:
+            from loguru import logger
+            logger.warning(f"[AirJet] UI event failed: {exc}")
+
+    @staticmethod
+    def _point_at_instruction(result: Dict[str, Any], card: int) -> Dict[str, Any]:
+        from persona_prompt_cards.airjet_cards import AIRJET_CARD_BY_NUMBER
+        title = AIRJET_CARD_BY_NUMBER[card].title
+        return {
+            **result,
+            "prompt_card": f"Prompt card {card} of 8 ({title}) is now in your system instruction. Follow it.",
+        }
+
+    def _live_instruction(self, setup: bool = False) -> Optional[str]:
+        if self.swapper is None:
+            return None
+        card = self.engine.active_card
+        from persona_prompt_cards.airjet_cards import get_airjet_micro_live_instruction
+        return get_airjet_micro_live_instruction(
+            card,
+            self.engine.slots(),
+            greeting=(setup and self._sessions == 0 and card == 1 and not self.engine.state.is_verified),
+            airline_name=self._airline_name,
+        )
+
+    async def _refresh_live_instruction(self, llm: Any) -> bool:
+        instruction = self._live_instruction()
+        if instruction is None:
+            return False
+        async with self._lock:
+            await self.swapper.register(llm, self.swapper.desired, system_instruction=instruction)
+        return self.swapper.instruction == instruction
+
+    def _desired_micro_tools(self) -> Tuple[str, ...]:
+        from persona_tools.airjet_airways import micro_tools_for_state
+        return micro_tools_for_state(
+            self.engine.state.active_intent,
+            is_verified=self.engine.state.is_verified,
+            want_selfserve=self._want_selfserve,
+            want_policy=self._want_policy,
+        )
+
+    async def on_user_transcript(self, text: str, broadcast: Any = None) -> None:
+        """External intent orchestrator for Vertex ``gemini-3.8-live`` (0 extra tool hops).
+
+        Detects caller intent hints from finalized input transcription and swaps only the
+        minimal 2-4 tools and micro-card via ``context_update`` without calling ``set_intent``.
+        """
+        if self.swapper is None or self._llm is None or not text:
+            return
+        from loguru import logger
+        from persona_tools.airjet_airways import (
+            _card_for_intent,
+            classify_intent_hint,
+            wants_policy_kb,
+            wants_selfserve_link,
+        )
+        hint = classify_intent_hint(text)
+        need_link = wants_selfserve_link(text)
+        need_policy = wants_policy_kb(text)
+        changed = False
+        async with self._lock:
+            if need_link and not self._want_selfserve:
+                self._want_selfserve = True
+                changed = True
+            if need_policy and not self._want_policy:
+                self._want_policy = True
+                changed = True
+            # Only narrow active_intent externally while unverified (or if still in triage)
+            # so verified follow-ups remain strictly tool-driven and auditable.
+            if hint and not self.engine.state.is_verified and hint in (
+                "booking_status", "flight_status", "terminal_info", "refund_status", "baggage_info", "policy"
+            ):
+                if hint != "policy" and self.engine.state.active_intent != hint:
+                    self.engine.state.active_intent = hint
+                    new_card = _card_for_intent(hint, is_verified=self.engine.state.is_verified)
+                    self.engine.active_card = new_card
+                    self.engine.state.active_card = new_card
+                    if hint not in self.engine._intent_history[-1:]:
+                        self.engine._intent_history.append(hint)
+                    changed = True
+                elif hint == "policy" and not self._want_policy:
+                    self._want_policy = True
+                    changed = True
+            if not changed:
+                return
+            desired = self._desired_micro_tools()
+            instruction = self._live_instruction(setup=False)
+            await self.swapper.register(self._llm, desired, system_instruction=instruction)
+            logger.info(
+                f"[AirJet/ExtOrch] hint={hint} link={self._want_selfserve} policy={self._want_policy} "
+                f"-> tools={list(desired)}"
+            )
+
+    async def _register_tools(
+        self,
+        number: int,
+        *,
+        via_setup: bool = False,
+        system_instruction: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from live_tool_swapper import ToolRegistration
+        from persona_tools.airjet_airways import LIVE_CACHED_TOOL_NAMES
+        if self.swapper is None:
+            return ToolRegistration(tuple(LIVE_CACHED_TOOL_NAMES), (), (), "sent", via="static").as_event(number)
+        if via_setup:
+            declared = self.swapper.active
+            return ToolRegistration(declared, declared, (), "sent", via="setup").as_event(number)
+        registration = await self.swapper.register(
+            self._llm,
+            self._desired_micro_tools(),
+            system_instruction=system_instruction,
+        )
+        return registration.as_event(number)
+
+    async def _announce_card(self, number: int, tools: Dict[str, Any]) -> None:
+        from diagnostic_buffer import current_session_id
+        from persona_prompt_cards.airjet_cards import AIRJET_CARD_BY_NUMBER
+        card = AIRJET_CARD_BY_NUMBER[number]
+        self._revision += 1
+        goal = next((line for line in card.directive.splitlines() if line.startswith("Goal:")), card.title)
+        await self._emit({
+            "type": "phase_transition",
+            "phase_id": card.phase_id,
+            "requested_phase_id": card.phase_id,
+            "title": card.title,
+            "directive": goal,
+            "session_id": current_session_id(),
+            "revision": self._revision,
+            "card_pushed": True,
+            "delivery_status": "sent",
+            "reason": "server advanced the airline support flow",
+            "slots": self.engine.slots(),
+            "tools": tools,
+        })
+
+    async def run_tool(self, name: str, args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        from loguru import logger
+        async with self._lock:
+            before = self.engine.active_card
+            tools_before = self._desired_micro_tools() if self.swapper is not None else ()
+            try:
+                result = self.engine.handle(name, args or {})
+            except Exception as exc:
+                logger.exception(f"[AirJet] {name} failed: {exc}")
+                result = self.engine.failure(name)
+            after = self.engine.active_card
+            tools_after = self._desired_micro_tools() if self.swapper is not None else ()
+            is_terminal = bool(result.get("end_call") or result.get("transferred"))
+            instruction = None if is_terminal else self._live_instruction()
+            tools = None
+            if not is_terminal:
+                if after != before or tools_after != tools_before:
+                    tools = await self._register_tools(after, system_instruction=instruction)
+                elif instruction is not None and instruction != self.swapper.instruction:
+                    await self.swapper.register(self._llm, self.swapper.desired, system_instruction=instruction)
+            if (
+                not self.engine.compact_responses
+                and instruction is not None
+                and self.swapper.instruction == instruction
+                and "prompt_card" in result
+            ):
+                result = self._point_at_instruction(result, after)
+        if tools is not None:
+            await self._announce_card(after, tools)
+        else:
+            await self._emit({"type": "call_state", "slots": self.engine.slots()})
+        return result
+
+    def _pick_cached_farewell_wav(
+        self,
+        result: Mapping[str, Any],
+    ) -> Optional[Tuple[str, bytes, int, str]]:
+        """Return ``(wav_path, pcm, sr, display_text)`` for terminal end_call/transfer events, or ``None``."""
+        import os
+        from pathlib import Path
+        from agent_live import load_cached_preamble_wav
+        if self._farewell_played:
+            return None
+        if os.getenv("AIRJET_SKIP_CACHED_FAREWELL", "").strip().lower() in {"1", "true", "yes"}:
+            return None
+        lang = "hi" if self.engine.state.language == "hi" else "en"
+        is_disruption = bool(
+            result.get("disruption_notice_sent")
+            or result.get("disruption_eligible")
+            or result.get("reason") == "disruption_recovery"
+            or result.get("queue") == "Disruption Recovery Desk"
+        )
+        if is_disruption:
+            fname = f"airjet_disruption_{lang}_24k.wav"
+            fallback_txt = str(result.get("spoken_text") or "Your flight is disrupted; transferring you to our Disruption Recovery Desk.")
+        elif result.get("transferred"):
+            queue = str(result.get("queue") or "").strip()
+            if queue and queue != "Customer Care Specialist":
+                return None
+            fname = f"airjet_transfer_{lang}_24k.wav"
+            fallback_txt = str(result.get("spoken_text") or "Transferring you to a customer care specialist now.")
+        elif result.get("end_call"):
+            fname = f"airjet_goodbye_{lang}_24k.wav"
+            fallback_txt = (
+                "एयरजेट एयरवेज़ को कॉल करने के लिए धन्यवाद। आपकी यात्रा शुभ हो। नमस्कार।"
+                if lang == "hi"
+                else "Thank you for calling AirJet Airways, and have a safe flight. Goodbye."
+            )
+        else:
+            return None
+        wav_path = Path(__file__).resolve().parent / "assets" / "greetings" / fname
+        if not wav_path.is_file():
+            return None
+        loaded = load_cached_preamble_wav(str(wav_path))
+        if loaded is None:
+            return None
+        pcm, sr = loaded
+        return (str(wav_path), pcm, sr, fallback_txt)
+
+    async def _stream_pcm_to_output(self, pcm: bytes, sr: int, text: str) -> None:
+        """Stream 20 ms paced PCM frames to ``self._output_sink`` with transcript text."""
+        import time
+        from pipecat.frames.frames import TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame
+        sink = self._output_sink
+        if sink is None or not pcm:
+            return
+        chunk_secs = 0.02
+        chunk_bytes = max(2, int(sr * 2 * chunk_secs)) & ~1
+        t0 = time.monotonic()
+        await sink.queue_frame(TTSStartedFrame())
+        if text:
+            await sink.queue_frame(TTSTextFrame(text=text, text_type="sentence"))
+        offset = 0
+        idx = 0
+        while offset < len(pcm):
+            await sink.queue_frame(TTSAudioRawFrame(audio=pcm[offset:offset + chunk_bytes], sample_rate=sr, num_channels=1))
+            offset += chunk_bytes
+            idx += 1
+            delay = (t0 + max(0.0, idx * chunk_secs - 0.06)) - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+        await sink.queue_frame(TTSStoppedFrame())
+
+    async def _try_offload_spoken_text_tts(self, text: str) -> bool:
+        """Synthesize (or reuse cached) 24 kHz Aoede PCM via Flash-Lite TTS and play it directly."""
+        import os
+        from loguru import logger
+        voice = (self._voice_name or "").strip()
+        if not self._external_tts_enabled() or self._output_sink is None or voice != "Aoede":
+            return False
+        cache_key = (voice, text)
+        pcm = _AIRJET_TTS_RAM_CACHE.get(cache_key)
+        if pcm is None:
+            api_key = os.getenv("GEMINI_API_KEY", "").strip()
+            if not api_key:
+                return False
+
+            def _synth() -> Optional[bytes]:
+                from google import genai
+                from google.genai import types
+                client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+                resp = client.models.generate_content(
+                    model="gemini-3.8-flash-lite-tts",
+                    contents=types.Content(parts=[types.Part(text=text)]),
+                    config=types.GenerateContentConfig(
+                        response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+                            )
+                        ),
+                    ),
+                )
+                for cand in getattr(resp, "candidates", None) or ():
+                    for part in getattr(getattr(cand, "content", None), "parts", None) or ():
+                        inline = getattr(part, "inline_data", None)
+                        if inline and inline.data:
+                            return bytes(inline.data)
+                return None
+
+            try:
+                pcm = await asyncio.wait_for(asyncio.to_thread(_synth), timeout=4.0)
+            except Exception as exc:
+                logger.warning(f"[AirJet/TTSOffload] Falling back to Gemini Live speech: {exc}")
+                return False
+            if not pcm:
+                return False
+            if len(_AIRJET_TTS_RAM_CACHE) >= _AIRJET_TTS_CACHE_MAX:
+                _AIRJET_TTS_RAM_CACHE.pop(next(iter(_AIRJET_TTS_RAM_CACHE)))
+            _AIRJET_TTS_RAM_CACHE[cache_key] = pcm
+
+        logger.info(
+            f"[AirJet/TTSOffload] Playing {len(pcm) / 48000:.2f}s readout via TTS (0 carried Live audio)."
+        )
+        asyncio.create_task(self._stream_pcm_to_output(pcm, 24000, text))
+        return True
+
+    async def _play_cached_farewell_and_close(
+        self,
+        wav_path: str,
+        pcm: bytes,
+        sr: int,
+        text: str,
+    ) -> None:
+        """Stream a pre-cached 24 kHz farewell WAV straight to output (0 LLM tokens) and close."""
+        from loguru import logger
+        if self._output_sink is None or self._farewell_played:
+            return
+        self._farewell_played = True
+        # Stop Gemini Live from generating a final spoken turn on the fattest prompt of the call.
+        if self._llm is not None:
+            self._llm._disconnecting = True
+        dur = len(pcm) / float(sr * 2)
+        logger.info(f"[AirJet] Playing cached farewell WAV ({dur:.2f}s, {wav_path}) — skipping final LLM turn.")
+        try:
+            await self._stream_pcm_to_output(pcm, sr, text)
+        except Exception as exc:
+            logger.warning(f"[AirJet] Cached farewell playback error: {exc}")
+        finally:
+            if callable(self._end_task_cb):
+                try:
+                    await asyncio.sleep(0.35)
+                    await self._end_task_cb()
+                except Exception as exc:
+                    logger.debug(f"[AirJet] end_task_cb error: {exc}")
+
+    def register_handlers(self, llm: Any, broadcast=None, engine: str = "live") -> List[str]:
+        from persona_tools.airjet_airways import TOOL_NAMES
+        self._llm = llm
+        self._broadcast = broadcast
+        use_nb = engine == "live" and self._external_tts_enabled()
+
+        def _make_handler(tool_name: str):
+            async def _handler(params):
+                result = await self.run_tool(tool_name, params.arguments)
+                if (
+                    engine == "live"
+                    and self._output_sink is not None
+                    and (result.get("end_call") or result.get("transferred"))
+                ):
+                    picked = self._pick_cached_farewell_wav(result)
+                    if picked is not None:
+                        asyncio.create_task(self._play_cached_farewell_and_close(*picked))
+                        return
+                spoken_text = result.get("spoken_text")
+                if (
+                    use_nb
+                    and tool_name in _AIRJET_SILENT_TTS_TOOLS
+                    and isinstance(spoken_text, str)
+                    and spoken_text.strip()
+                    and not result.get("end_call")
+                    and not result.get("transferred")
+                ):
+                    if await self._try_offload_spoken_text_tts(spoken_text):
+                        from pipecat.frames.frames import FunctionCallResultProperties
+                        silent_payload = {
+                            "ok": True,
+                            "verified": bool(result.get("verified", self.engine.state.is_verified)),
+                            "already_spoken_verbatim": True,
+                            "fact_summary": spoken_text[:180],
+                            "instruction": "Already read aloud verbatim to caller. Do NOT repeat unless asked.",
+                        }
+                        await params.result_callback(
+                            silent_payload,
+                            properties=FunctionCallResultProperties(run_llm=False),
+                        )
+                        return
+                await params.result_callback(result)
+            return _handler
+
+        for name in TOOL_NAMES:
+            if use_nb and name in _AIRJET_SILENT_TTS_TOOLS:
+                try:
+                    llm.register_function(name, _make_handler(name), cancel_on_interruption=False)
+                    continue
+                except TypeError:
+                    pass
+            llm.register_function(name, _make_handler(name))
+        return list(TOOL_NAMES)
+
+
 _ARCHITECTURE_IMPLEMENTATIONS = {
     ArchitecturePattern.MONOLITHIC_STATIC: MonolithicArchitecture,
     ArchitecturePattern.STATE_LADDER_NEGOTIATOR: NegotiatorLadderArchitecture,
@@ -1145,6 +1858,7 @@ _ARCHITECTURE_IMPLEMENTATIONS = {
     ArchitecturePattern.JIT_MF_ADVISOR: AnanyaMFAdvisorArchitecture,
     ArchitecturePattern.GLASS_BUDDY: KavyaGlassBuddyArchitecture,
     ArchitecturePattern.JIT_TRAVEL_CARDS: TaraTravelConciergeArchitecture,
+    ArchitecturePattern.AIRJET_AIRWAYS: AirJetAirwaysArchitecture,
 }
 
 

@@ -200,6 +200,143 @@ class TestGreetingAudioGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed_env["GOOGLE_CLOUD_PROJECT"], "my-gcp-proj")
         self.assertEqual(observed_env["GOOGLE_APPLICATION_CREDENTIALS"], "/tmp/creds.json")
 
+    def test_cached_tts_preamble_lock_and_instant_barge_in(self):
+        import asyncio
+        import time
+        import numpy as np
+        from pipecat.frames.frames import (
+            CancelFrame,
+            InputAudioRawFrame,
+            InputTransportMessageFrame,
+            InterruptionFrame,
+            LLMMessagesAppendFrame,
+            LLMRunFrame,
+            TTSAudioRawFrame,
+            TTSStartedFrame,
+            TTSStoppedFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
+        from agent_live import StartTriggerProcessor
+
+        async def _run():
+            proc = StartTriggerProcessor(language="en-IN", gate_mic_on_greeting=False)
+            downstream = []
+            sink_frames = []
+            interruptions = []
+
+            async def fake_push(frame, direction=FrameDirection.DOWNSTREAM):
+                downstream.append(frame)
+
+            async def fake_broadcast():
+                interruptions.append(True)
+
+            class FakeSink:
+                async def queue_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+                    sink_frames.append(frame)
+
+            proc.push_frame = fake_push
+            proc.broadcast_interruption = fake_broadcast
+            proc.preamble_output = FakeSink()
+            proc.opening_messages = [{"role": "user", "content": "[PRE_CALL] Caller: Aarav"}]
+            proc.cached_preamble_pcm = b"\x01\x00" * (24000 * 2)  # 2.0s @ 24 kHz
+            proc.cached_preamble_sample_rate = 24000
+            proc.cached_preamble_text = "Welcome to AirJet Airways GDPR preamble."
+            proc.cached_preamble_context_note = "[PREAMBLE_TTS_STARTED] Do not repeat."
+            proc.preamble_barge_in_lock_secs = 8.0
+            proc.greeting_text = "[CALL_CONNECTED]"
+
+            await proc.process_frame(InputTransportMessageFrame(message={"type": "start_trigger"}))
+            await asyncio.sleep(0.05)
+
+            # LLM receives seed context + 1 initial LLMRunFrame (silent because
+            # `_inference_on_context_initialization=False`), and NEVER receives TTSAudioRawFrame
+            appends = [f for f in downstream if isinstance(f, LLMMessagesAppendFrame)]
+            self.assertEqual(len(appends), 1)
+            self.assertEqual(len(appends[0].messages), 2)
+            self.assertEqual(len([f for f in downstream if isinstance(f, LLMRunFrame)]), 1)
+            self.assertEqual([f for f in downstream if isinstance(f, TTSAudioRawFrame)], [])
+            # Sink received TTSStartedFrame + audio chunks directly
+            self.assertTrue(any(isinstance(f, TTSStartedFrame) for f in sink_frames))
+            self.assertTrue(any(isinstance(f, TTSAudioRawFrame) for f in sink_frames))
+
+            loud = (np.full(320, 4000, dtype=np.int16)).tobytes()
+            quiet = (np.full(320, 10, dtype=np.int16)).tobytes()
+
+            # Within 8s lock: loud speech MUST be dropped (no barge-in!)
+            await proc.process_frame(InputAudioRawFrame(audio=loud, sample_rate=16000, num_channels=1))
+            await proc.process_frame(InputAudioRawFrame(audio=loud, sample_rate=16000, num_channels=1))
+            self.assertTrue(proc._preamble_active)
+            self.assertEqual(interruptions, [])
+            self.assertEqual([f for f in downstream if isinstance(f, InputAudioRawFrame)], [])
+
+            # Advance clock past 8s lock: quiet chunk enters pre_buffer, then 2 loud chunks barge in!
+            proc._gate_start_time = time.monotonic() - 8.5
+            await proc.process_frame(InputAudioRawFrame(audio=quiet, sample_rate=16000, num_channels=1))
+            await proc.process_frame(InputAudioRawFrame(audio=loud, sample_rate=16000, num_channels=1))
+            await proc.process_frame(InputAudioRawFrame(audio=loud, sample_rate=16000, num_channels=1))
+
+            self.assertFalse(proc._preamble_active)
+            self.assertFalse(proc._mic_gated)
+            self.assertEqual(len(interruptions), 1)
+            self.assertTrue(any(isinstance(f, InterruptionFrame) for f in sink_frames))
+            self.assertTrue(any(isinstance(f, TTSStoppedFrame) for f in sink_frames))
+            forwarded = [f for f in downstream if isinstance(f, InputAudioRawFrame)]
+            # Both pre-buffered chunks (quiet + first loud) + triggering loud chunk forwarded instantaneously
+            self.assertEqual(len(forwarded), 3)
+            # Still no second LLMRunFrame on barge-in (only the initial silent context-init run)
+            self.assertEqual(len([f for f in downstream if isinstance(f, LLMRunFrame)]), 1)
+
+            await proc.process_frame(CancelFrame())
+
+        asyncio.run(_run())
+
+    def test_cached_tts_preamble_natural_completion_triggers_opening_once(self):
+        import asyncio
+        from pipecat.frames.frames import (
+            InputTransportMessageFrame,
+            LLMMessagesAppendFrame,
+            LLMRunFrame,
+            TTSStoppedFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
+        from agent_live import StartTriggerProcessor
+
+        async def _run():
+            proc = StartTriggerProcessor(language="en-IN", gate_mic_on_greeting=False)
+            downstream = []
+            sink_frames = []
+
+            async def fake_push(frame, direction=FrameDirection.DOWNSTREAM):
+                downstream.append(frame)
+
+            class FakeSink:
+                async def queue_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+                    sink_frames.append(frame)
+
+            proc.push_frame = fake_push
+            proc.preamble_output = FakeSink()
+            proc.opening_messages = [{"role": "user", "content": "[PRE_CALL] Caller: Aarav"}]
+            proc.cached_preamble_pcm = b"\x01\x00" * (24000 // 20)  # 50ms
+            proc.cached_preamble_sample_rate = 24000
+            proc.cached_preamble_context_note = "[PREAMBLE_TTS_STARTED]"
+            proc.preamble_barge_in_lock_secs = 8.0
+            proc.greeting_text = "[CALL_CONNECTED]"
+
+            await proc.process_frame(InputTransportMessageFrame(message={"type": "start_trigger"}))
+            await asyncio.sleep(0.15)
+
+            self.assertFalse(proc._preamble_active)
+            self.assertFalse(proc._mic_gated)
+            self.assertTrue(any(isinstance(f, TTSStoppedFrame) for f in sink_frames))
+            appends = [f for f in downstream if isinstance(f, LLMMessagesAppendFrame)]
+            # Seed append (2 msgs) + completion append (only [CALL_CONNECTED], no duplicate opening!)
+            self.assertEqual(len(appends), 2)
+            self.assertEqual(appends[1].messages, [{"role": "user", "content": "[CALL_CONNECTED]"}])
+            # 1 silent init LLMRunFrame + 1 post-preamble opening LLMRunFrame
+            self.assertEqual(len([f for f in downstream if isinstance(f, LLMRunFrame)]), 2)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

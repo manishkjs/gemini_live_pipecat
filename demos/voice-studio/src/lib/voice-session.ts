@@ -419,7 +419,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   vad: true,
   vadMode: "both",
   contextCompression: false,
-  contextCompressionTokens: 5000,
+  contextCompressionTokens: 16000,
   toolsJson: "",
   thinkingLevel: "off",
   customVoiceKey: "",
@@ -561,6 +561,34 @@ export const PERSONA_VOICE_DESIGN_MAP: Record<string, PersonaVoiceDesign> = {
     ttsAccent: "Indian",
     ttsPitch: "Default",
     ttsVoicePrompt: "Calm, bright young woman from Delhi booking flights on a phone call. Patient, clear with fares and dates.",
+  },
+  "airjet-airways": {
+    ttsStyle: "Professional",
+    ttsPaceLabel: "Natural",
+    ttsAccent: "Indian",
+    ttsPitch: "Default",
+    ttsVoicePrompt: "Calm, articulate Indian airline customer-support specialist at AirJet Airways. Polite, clear with PNR letters, flight times, and terminal details.",
+  },
+  airjet: {
+    ttsStyle: "Professional",
+    ttsPaceLabel: "Natural",
+    ttsAccent: "Indian",
+    ttsPitch: "Default",
+    ttsVoicePrompt: "Calm, articulate Indian airline customer-support specialist at AirJet Airways. Polite, clear with PNR letters, flight times, and terminal details.",
+  },
+  "airjet-support": {
+    ttsStyle: "Professional",
+    ttsPaceLabel: "Natural",
+    ttsAccent: "Indian",
+    ttsPitch: "Default",
+    ttsVoicePrompt: "Calm, articulate Indian airline customer-support specialist at AirJet Airways. Polite, clear with PNR letters, flight times, and terminal details.",
+  },
+  airline: {
+    ttsStyle: "Professional",
+    ttsPaceLabel: "Natural",
+    ttsAccent: "Indian",
+    ttsPitch: "Default",
+    ttsVoicePrompt: "Calm, articulate Indian airline customer-support specialist at AirJet Airways. Polite, clear with PNR letters, flight times, and terminal details.",
   },
 };
 
@@ -1450,7 +1478,16 @@ export function arePersonaToolsEditable(settings: SessionSettings): boolean {
   if (settings.engine !== "live") return true;
   if (isGeminiLiveDuplexModel(settings.model)) return false;
   const personaId = String(settings.personaId || "");
-  if (personaId !== "travel-concierge" && personaId !== "tara") return true;
+  if (
+    personaId !== "travel-concierge" &&
+    personaId !== "tara" &&
+    personaId !== "airjet-airways" &&
+    personaId !== "airjet" &&
+    personaId !== "airjet-support" &&
+    personaId !== "airline"
+  ) {
+    return true;
+  }
   const aiStudioNativeClone =
     supportsAiStudioLiveVoiceKey(settings.model) &&
     !isAvatarActive(settings) &&

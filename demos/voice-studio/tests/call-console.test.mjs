@@ -95,11 +95,11 @@ test('formatCents and formatSessionCents express all costs strictly in cents (¢
   );
 });
 
-test('getScenarioStages covers all 9 personas with complete Tara 8-stage SOP and Custom setup stages', () => {
+test('getScenarioStages covers all 10 personas with complete Tara 8-stage SOP and Custom setup stages', () => {
   const cc = loadLib('lib/call-console.ts');
   const personasMod = loadLib('lib/personas.ts');
 
-  assert.equal(personasMod.PERSONAS.length, 9);
+  assert.equal(personasMod.PERSONAS.length, 10);
 
   for (const persona of personasMod.PERSONAS) {
     const stages = cc.getScenarioStages(persona);
