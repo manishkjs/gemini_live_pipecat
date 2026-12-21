@@ -15,6 +15,17 @@ export const OLD_PREFIX = '/gemini_live_pipecat';
 export const NEW_PREFIX = '/gemini-live';
 export const CANONICAL_ROOT = `${CANONICAL_ORIGIN}${NEW_PREFIX}/`;
 
+export const SUBSTACK_ROOT = 'https://manishkjs.substack.com/';
+
+/**
+ * Legacy routes that moved off GitHub Pages to external destinations (Substack).
+ */
+export const EXTERNAL_REDIRECTS = {
+  'blog/': SUBSTACK_ROOT,
+  'blog/we-blamed-the-llm-it-was-the-plumbing/':
+    'https://manishkjs.substack.com/p/we-blamed-the-llm-it-was-the-plumbing',
+};
+
 export const LEGACY_ROUTES = [
   '',
   'architecture/',
@@ -88,9 +99,9 @@ function escapeAttr(value) {
  * @param {{ route?: string; isCatchAll?: boolean }} [options]
  * @returns {string}
  */
-export function renderRedirectHtml({ route = '', isCatchAll = false } = {}) {
+export function renderRedirectHtml({ route = '', targetUrl, isCatchAll = false } = {}) {
   const cleanRoute = route.replace(/^\/+/, '');
-  const fallbackTarget = `${CANONICAL_ROOT}${cleanRoute}`;
+  const fallbackTarget = targetUrl ?? EXTERNAL_REDIRECTS[cleanRoute] ?? `${CANONICAL_ROOT}${cleanRoute}`;
   const escaped = escapeAttr(fallbackTarget);
   const inlineScript = isCatchAll
     ? `(() => {

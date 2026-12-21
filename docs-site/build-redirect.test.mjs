@@ -46,6 +46,14 @@ describe('buildRedirectSite', () => {
         optHtml.includes('href="https://manishkjs.github.io/gemini-live/optimization/"'),
         'Expected canonical optimization URL',
       );
+      const blogPostHtml = fs.readFileSync(
+        path.join(tmpDir, 'blog', 'we-blamed-the-llm-it-was-the-plumbing', 'index.html'),
+        'utf8',
+      );
+      assert.ok(
+        blogPostHtml.includes('url=https://manishkjs.substack.com/p/we-blamed-the-llm-it-was-the-plumbing'),
+        'Expected legacy blog post to redirect directly to Substack',
+      );
       assert.ok(
         optHtml.includes('content="0; url=https://manishkjs.github.io/gemini-live/optimization/"'),
         'Expected meta refresh redirect',
