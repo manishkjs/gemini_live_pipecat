@@ -5,6 +5,8 @@ warnings.filterwarnings("ignore", message=".*vertexai.preview.rag.*")
 import time
 import array
 import asyncio
+from dataclasses import dataclass
+import functools
 import inspect
 import math
 import sys
@@ -253,6 +255,17 @@ class CustomProtobufSerializer(ProtobufFrameSerializer):
 _AUDIO_STREAM_END = object()
 
 
+@dataclass(frozen=True, slots=True)
+class _AudioStreamEnd:
+    """Hybrid VAD flush sentinel carrying per-turn diagnostics for the empty-flush watchdog."""
+
+    vad_dur: float
+    turn_bytes: int
+    turn_peak: int
+    saw_interim: bool
+    watch_empty: bool
+
+
 def _env_flag(name: str, default: bool = True) -> bool:
     """Parse a boolean environment flag with a safe default."""
     raw = os.getenv(name)
@@ -262,13 +275,15 @@ def _env_flag(name: str, default: bool = True) -> bool:
 
 
 def _parse_bounded_float_env(name: str, default: float, *, low: float, high: float) -> float:
-    """Parse a float environment variable clamped to [low, high]."""
+    """Parse a finite float environment variable clamped to [low, high]."""
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return default
     try:
         value = float(raw)
     except ValueError:
+        return default
+    if not math.isfinite(value):
         return default
     if value < low:
         return low
@@ -288,8 +303,278 @@ def _parse_nonneg_int_env(name: str, default: int) -> int:
         return default
 
 
-def build_cascade_user_turn_strategies(smart_turn_stop_secs: Optional[float] = None):
-    """Build Pipecat UserTurnStrategies with a bounded SmartTurn silence ceiling.
+DEFAULT_CASCADE_USER_TURN_STOP_TIMEOUT_SECS = 1.8
+DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS = 2.5
+_MAX_CASCADE_PREFILL_VAD_SHIELD_SECS = 6.0
+DEFAULT_TRANSCRIBE_EMPTY_FLUSH_TIMEOUT_SECS = 1.5
+_TRANSCRIBE_EMPTY_FLUSH_MIN_PEAK = 300
+_TRANSCRIBE_EMPTY_FLUSH_MIN_DUR_SECS = 0.8
+_TRANSCRIBE_EMPTY_FLUSH_RECONNECT_AFTER = 3
+
+
+def _pcm16_peak(data: bytes) -> int:
+    """Return the peak absolute s16le sample amplitude (0..32768) without ``audioop``."""
+    usable = len(data) & ~1
+    if usable == 0:
+        return 0
+    samples = array.array("h")
+    samples.frombytes(data[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    lo = min(samples)
+    hi = max(samples)
+    return max(-lo, hi)
+
+
+def resolve_cascade_user_turn_stop_timeout_secs() -> float:
+    """Return bounded empty-turn timeout for Cascade ``LLMUserAggregatorParams``.
+
+    Pipecat defaults to 5.0s, which leaves the bot mute for 5 full seconds
+    whenever STT emits no transcript after a VAD barge-in. Keeping this above
+    ``ttfs_p99_latency`` (1.2s) avoids premature cutoffs while recovering fast.
+    """
+    return _parse_bounded_float_env(
+        "CASCADE_USER_TURN_STOP_TIMEOUT_SECS",
+        DEFAULT_CASCADE_USER_TURN_STOP_TIMEOUT_SECS,
+        low=1.0,
+        high=5.0,
+    )
+
+
+def _clamp_finite_shield_secs(value: float, default: float) -> float:
+    """Clamp a finite prefill-shield duration to ``[0.0, _MAX_CASCADE_PREFILL_VAD_SHIELD_SECS]``."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return min(_MAX_CASCADE_PREFILL_VAD_SHIELD_SECS, max(0.0, parsed))
+
+
+@functools.lru_cache(maxsize=1)
+def _make_prefill_shielded_vad_strategy_class():
+    from pipecat.frames.frames import (
+        EndFrame,
+        FunctionCallCancelFrame,
+        FunctionCallResultFrame,
+        FunctionCallsStartedFrame,
+    )
+    from pipecat.turns.user_start import VADUserTurnStartStrategy
+
+    class PrefillShieldedVADUserTurnStartStrategy(VADUserTurnStartStrategy):
+        """Suppresses inactive-turn raw VAD-only barge-in during bounded LLM prefill windows.
+
+        ``TranscriptionUserTurnStartStrategy`` remains active alongside this
+        strategy, so any real spoken word interrupts immediately while transient
+        noise/cough bursts right after a tool result or recovery prompt do not
+        cancel an in-flight LLM call at 0 tokens. Raw VAD barge-in re-arms as
+        soon as ``BotStartedSpeakingFrame`` arrives upstream from
+        ``transport.output()``, a real user turn starts (``handle_user_turn_started``),
+        the LLM prefill finishes with no active tools, or the hard ceiling expires.
+        """
+
+        def __init__(self, *, prefill_shield_secs: float = DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS, **kwargs):
+            super().__init__(**kwargs)
+            self._prefill_shield_secs = _clamp_finite_shield_secs(
+                prefill_shield_secs, DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS
+            )
+            self._shield_until: float = 0.0
+            self._arm_gen: int = 0
+            self._prefill_in_flight: int = 0
+            self._active_tools: set[str] = set()
+            self._suppressed_vad_start_until: float = 0.0
+
+        def arm(self, duration_secs: Optional[float] = None, *, bump_gen: bool = True) -> int:
+            if duration_secs is None:
+                dur = self._prefill_shield_secs
+            else:
+                if self._prefill_shield_secs <= 0.0:
+                    return 0
+                try:
+                    raw = float(duration_secs)
+                except (TypeError, ValueError):
+                    return 0
+                if not math.isfinite(raw):
+                    return 0
+                dur = min(_MAX_CASCADE_PREFILL_VAD_SHIELD_SECS, max(0.0, raw))
+            if dur <= 0.0:
+                return 0
+            if bump_gen:
+                self._arm_gen += 1
+            self._shield_until = max(self._shield_until, time.monotonic() + dur)
+            return self._arm_gen
+
+        def arm_prefill(self) -> int:
+            """Arm the shield for an in-flight LLM ``_process_context`` call."""
+            self._prefill_in_flight += 1
+            return self.arm(bump_gen=True)
+
+        def release_prefill(self, token: Optional[int] = None, *, llm_tools_idle: bool = False) -> None:
+            """Release an in-flight LLM ``_process_context`` prefill arm without leaking depth."""
+            self._prefill_in_flight = max(0, self._prefill_in_flight - 1)
+            if llm_tools_idle:
+                self.clear_prefill(token, llm_tools_idle=True)
+
+        def clear_prefill(self, token: Optional[int] = None, *, llm_tools_idle: bool = False) -> None:
+            """Clear the prefill shield without wiping an active tool or newer arm."""
+            if token is not None and token != self._arm_gen:
+                return
+            if llm_tools_idle:
+                self._active_tools.clear()
+            elif self._active_tools:
+                return
+            self._shield_until = 0.0
+
+        def clear(self) -> None:
+            self._arm_gen += 1
+            self._shield_until = 0.0
+            self._active_tools.clear()
+
+        def is_shielded(self) -> bool:
+            if self._prefill_shield_secs <= 0.0:
+                return False
+            return time.monotonic() < self._shield_until
+
+        def consume_suppressed_vad_start(self) -> bool:
+            """Return True once if a raw VAD start was suppressed shortly before a turn started."""
+            suppressed = time.monotonic() < self._suppressed_vad_start_until
+            self._suppressed_vad_start_until = 0.0
+            return suppressed
+
+        async def handle_user_turn_started(self) -> None:
+            # LLMUserAggregator.broadcast_interruption() pushes InterruptionFrame
+            # upstream/downstream without re-entering UserTurnController.process_frame(),
+            # so clear the shield whenever any strategy opens a real user turn.
+            self.clear()
+            await super().handle_user_turn_started()
+
+        async def process_frame(self, frame: Frame):
+            if isinstance(frame, FunctionCallsStartedFrame):
+                for fc in frame.function_calls:
+                    if getattr(fc, "tool_call_id", None):
+                        self._active_tools.add(fc.tool_call_id)
+                self.arm()
+            elif isinstance(frame, FunctionCallResultFrame):
+                tc_id = getattr(frame, "tool_call_id", "")
+                props = getattr(frame, "properties", None)
+                is_final = getattr(props, "is_final", True) is not False
+                was_active = bool(tc_id and tc_id in self._active_tools)
+                if is_final:
+                    self._active_tools.discard(tc_id)
+                will_run_llm = (
+                    is_final
+                    and getattr(frame, "result", None) is not None
+                    and getattr(frame, "run_llm", None) is not False
+                    and getattr(props, "run_llm", None) is not False
+                )
+                if was_active and will_run_llm:
+                    # Do not bump _arm_gen if the follow-up LLM _process_context is already
+                    # in flight; otherwise a delayed upstream FunctionCallResultFrame would
+                    # block that call's finally/release_prefill from clearing on error.
+                    self.arm(bump_gen=(self._prefill_in_flight == 0))
+                elif is_final and not self._active_tools and not will_run_llm:
+                    self.clear_prefill()
+            elif isinstance(frame, FunctionCallCancelFrame):
+                tc_id = getattr(frame, "tool_call_id", "")
+                was_active = bool(tc_id and tc_id in self._active_tools)
+                self._active_tools.discard(tc_id)
+                if was_active and bool(getattr(frame, "run_llm", False)):
+                    self.arm()
+                elif not self._active_tools:
+                    self.clear_prefill()
+            elif isinstance(frame, (BotStartedSpeakingFrame, InterruptionFrame, CancelFrame, EndFrame)):
+                # Note: LLMFullResponseStart/EndFrame and TTSStartedFrame flow downstream
+                # only (never reaching context_aggregator.user()); _MeteredGeminiLLMMixin
+                # handles LLM prefill arm/clear directly, and BotStartedSpeakingFrame
+                # travels upstream from transport.output().
+                self.clear()
+                self._suppressed_vad_start_until = 0.0
+            elif isinstance(frame, VADUserStartedSpeakingFrame):
+                remaining = self._shield_until - time.monotonic()
+                if self._prefill_shield_secs > 0.0 and remaining > 0.0:
+                    self._suppressed_vad_start_until = time.monotonic() + max(
+                        2.0, self._prefill_shield_secs
+                    )
+                    logger.debug(
+                        "Cascade VAD prefill shield suppressed raw VAD start ({:.2f}s remaining)",
+                        remaining,
+                    )
+                    return
+                self._shield_until = 0.0
+                self._suppressed_vad_start_until = 0.0
+            await super().process_frame(frame)
+
+    return PrefillShieldedVADUserTurnStartStrategy
+
+
+@functools.lru_cache(maxsize=1)
+def _make_shield_aware_turn_stop_strategy_class():
+    from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
+        TurnAnalyzerUserTurnStopStrategy,
+    )
+
+    class _ShieldAwareTurnAnalyzerUserTurnStopStrategy(TurnAnalyzerUserTurnStopStrategy):
+        """Preserves a just-completed SmartTurn verdict across a shielded transcript-start reset.
+
+        When the prefill shield suppresses ``VADUserStartedSpeakingFrame`` on a real
+        short barge-in, SmartTurn still marks ``_turn_complete = True`` and
+        ``_vad_stopped = True`` on ``VADUserStoppedSpeakingFrame``. The subsequent
+        finalized ``TranscriptionFrame`` triggers ``handle_user_turn_started()``,
+        whose default ``_reset()`` wipes both flags and causes Pipecat's no-VAD
+        fallback to sleep ``ttfs_p99_latency - stop_secs`` (~950ms). Remembering
+        that pre-start completion avoids that delay without affecting normal turns.
+        """
+
+        def __init__(self, *, vad_strategy: Any = None, **kwargs):
+            super().__init__(**kwargs)
+            self._vad_strategy = vad_strategy
+            self._pre_start_vad_complete_until: float = 0.0
+
+        async def handle_user_turn_started(self):
+            was_complete = bool(
+                self._turn_complete and self._vad_stopped and not self._vad_user_speaking
+            )
+            vad_suppressed = bool(
+                self._vad_strategy is not None
+                and self._vad_strategy.consume_suppressed_vad_start()
+            )
+            await super().handle_user_turn_started()
+            if was_complete and vad_suppressed:
+                window = max(0.5, float(getattr(self, "_stt_timeout", 1.2) or 1.2))
+                self._pre_start_vad_complete_until = time.monotonic() + window
+            else:
+                self._pre_start_vad_complete_until = 0.0
+
+        async def handle_user_turn_stopped(self):
+            self._pre_start_vad_complete_until = 0.0
+            await super().handle_user_turn_stopped()
+
+        async def _handle_vad_user_started_speaking(self, frame):
+            self._pre_start_vad_complete_until = 0.0
+            await super()._handle_vad_user_started_speaking(frame)
+
+        async def _handle_transcription(self, frame: TranscriptionFrame):
+            if (
+                frame.finalized
+                and not self._vad_user_speaking
+                and not self._vad_stopped
+                and time.monotonic() < self._pre_start_vad_complete_until
+            ):
+                self._pre_start_vad_complete_until = 0.0
+                self._vad_stopped = True
+                self._turn_complete = True
+            await super()._handle_transcription(frame)
+
+    return _ShieldAwareTurnAnalyzerUserTurnStopStrategy
+
+
+def build_cascade_user_turn_strategies(
+    smart_turn_stop_secs: Optional[float] = None,
+    prefill_shield_secs: Optional[float] = None,
+):
+    """Build Pipecat UserTurnStrategies with a bounded SmartTurn silence ceiling
+    and a bounded raw-VAD prefill shield.
 
     Pipecat's default LocalSmartTurnAnalyzerV3 uses SmartTurnParams(stop_secs=3.0),
     which stalls Hindi/Hinglish turns for 3 full seconds whenever SmartTurn returns
@@ -298,9 +583,7 @@ def build_cascade_user_turn_strategies(smart_turn_stop_secs: Optional[float] = N
     """
     from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
     from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
-    from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
-        TurnAnalyzerUserTurnStopStrategy,
-    )
+    from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy
     from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
     stop_secs = (
@@ -308,14 +591,31 @@ def build_cascade_user_turn_strategies(smart_turn_stop_secs: Optional[float] = N
         if smart_turn_stop_secs is not None
         else _parse_bounded_float_env("CASCADE_SMART_TURN_STOP_SECS", 0.75, low=0.3, high=3.0)
     )
+    shield_secs = (
+        _clamp_finite_shield_secs(prefill_shield_secs, DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS)
+        if prefill_shield_secs is not None
+        else _parse_bounded_float_env(
+            "CASCADE_PREFILL_VAD_SHIELD_SECS",
+            DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS,
+            low=0.0,
+            high=_MAX_CASCADE_PREFILL_VAD_SHIELD_SECS,
+        )
+    )
+    vad_strategy = _make_prefill_shielded_vad_strategy_class()(prefill_shield_secs=shield_secs)
+    stop_strategy_cls = _make_shield_aware_turn_stop_strategy_class()
     return UserTurnStrategies(
+        start=[
+            vad_strategy,
+            TranscriptionUserTurnStartStrategy(use_interim=True),
+        ],
         stop=[
-            TurnAnalyzerUserTurnStopStrategy(
+            stop_strategy_cls(
+                vad_strategy=vad_strategy,
                 turn_analyzer=LocalSmartTurnAnalyzerV3(
                     params=SmartTurnParams(stop_secs=stop_secs)
-                )
+                ),
             )
-        ]
+        ],
     )
 
 
@@ -547,6 +847,21 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         self._awaiting_current_final_since: Optional[float] = None
         self._pending_prior_final_deadlines: deque[float] = deque(maxlen=8)
         self._hybrid_vad_enabled = _env_flag("TRANSCRIBE_LIVE_HYBRID_VAD", default=True)
+        self._empty_flush_timeout_secs = _parse_bounded_float_env(
+            "TRANSCRIBE_LIVE_EMPTY_FLUSH_TIMEOUT_SECS",
+            DEFAULT_TRANSCRIBE_EMPTY_FLUSH_TIMEOUT_SECS,
+            low=0.8,
+            high=4.0,
+        )
+        self._flush_seq = 0
+        self._empty_flush_watchdog_task: Optional[asyncio.Task[Any]] = None
+        self._active_receive_task: Optional[asyncio.Task[Any]] = None
+        self._turn_vad_started_at: Optional[float] = None
+        self._turn_audio_bytes = 0
+        self._turn_audio_peak = 0
+        self._saw_final_this_turn = False
+        self._pending_audible_flush_unresolved = False
+        self._consecutive_empty_audible_flushes = 0
 
     def can_generate_metrics(self) -> bool:
         return True
@@ -599,8 +914,114 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
             except asyncio.QueueEmpty:
                 break
 
+    def _cancel_empty_flush_watchdog(self, *, clear_unresolved: bool = False) -> None:
+        self._flush_seq = getattr(self, "_flush_seq", 0) + 1
+        task = getattr(self, "_empty_flush_watchdog_task", None)
+        self._empty_flush_watchdog_task = None
+        if clear_unresolved:
+            self._pending_audible_flush_unresolved = False
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _record_empty_audible_flush_and_maybe_reconnect(self) -> int:
+        recv_task = getattr(self, "_active_receive_task", None)
+        if recv_task is None or recv_task.done():
+            return getattr(self, "_consecutive_empty_audible_flushes", 0)
+        consecutive = getattr(self, "_consecutive_empty_audible_flushes", 0) + 1
+        self._consecutive_empty_audible_flushes = consecutive
+        if consecutive >= _TRANSCRIBE_EMPTY_FLUSH_RECONNECT_AFTER:
+            self._consecutive_empty_audible_flushes = 0
+            self._pending_audible_flush_unresolved = False
+            logger.warning(
+                "Gemini Transcribe Live ({}) forcing stream reconnect after {} consecutive empty audible flushes",
+                getattr(self, "model_name", "Gemini Transcribe Live"),
+                _TRANSCRIBE_EMPTY_FLUSH_RECONNECT_AFTER,
+            )
+            recv_task.cancel()
+        return consecutive
+
+    def _arm_empty_flush_watchdog(self, flush: _AudioStreamEnd) -> None:
+        if getattr(self, "_stopping", False) or not flush.watch_empty:
+            return
+        recv_task = getattr(self, "_active_receive_task", None)
+        if recv_task is None or recv_task.cancelling() or recv_task.cancelled() or recv_task.done():
+            return
+        # If a previous audible flush received no final before this next flush was sent
+        # (e.g. caller repeating "Hello?" faster than the timeout), count it now so
+        # rapid repeats cannot mask a wedged stream indefinitely.
+        if getattr(self, "_pending_audible_flush_unresolved", False):
+            self._pending_audible_flush_unresolved = False
+            self._record_empty_audible_flush_and_maybe_reconnect()
+            if recv_task.cancelling() or recv_task.cancelled() or recv_task.done():
+                return
+        self._cancel_empty_flush_watchdog()
+        self._flush_seq = getattr(self, "_flush_seq", 0) + 1
+        is_audible = (
+            flush.turn_peak >= _TRANSCRIBE_EMPTY_FLUSH_MIN_PEAK
+            and flush.vad_dur >= _TRANSCRIBE_EMPTY_FLUSH_MIN_DUR_SECS
+        )
+        self._pending_audible_flush_unresolved = is_audible
+        self._empty_flush_watchdog_task = asyncio.create_task(
+            self._watch_empty_flush(
+                self._flush_seq,
+                flush.vad_dur,
+                flush.turn_bytes,
+                flush.turn_peak,
+                flush.saw_interim,
+            )
+        )
+
+    async def _watch_empty_flush(
+        self,
+        token: int,
+        vad_dur: float,
+        turn_bytes: int,
+        turn_peak: int,
+        saw_interim: bool,
+    ) -> None:
+        timeout = float(getattr(self, "_empty_flush_timeout_secs", DEFAULT_TRANSCRIBE_EMPTY_FLUSH_TIMEOUT_SECS))
+        if not math.isfinite(timeout) or timeout < 0.0:
+            timeout = DEFAULT_TRANSCRIBE_EMPTY_FLUSH_TIMEOUT_SECS
+        try:
+            await asyncio.sleep(timeout)
+        except asyncio.CancelledError:
+            return
+        if getattr(self, "_stopping", False) or getattr(self, "_flush_seq", 0) != token:
+            return
+        recv_task = getattr(self, "_active_receive_task", None)
+        if recv_task is None or recv_task.done():
+            self._pending_audible_flush_unresolved = False
+            return
+        self._pending_audible_flush_unresolved = False
+        is_audible = (
+            turn_peak >= _TRANSCRIBE_EMPTY_FLUSH_MIN_PEAK
+            and vad_dur >= _TRANSCRIBE_EMPTY_FLUSH_MIN_DUR_SECS
+        )
+        consecutive = (
+            getattr(self, "_consecutive_empty_audible_flushes", 0) + 1
+            if is_audible
+            else getattr(self, "_consecutive_empty_audible_flushes", 0)
+        )
+        logger.warning(
+            "Gemini Transcribe Live ({}) returned NO transcript {:.2f}s after audio_stream_end "
+            "(vad_dur={:.2f}s, bytes={}, peak_s16le={}, saw_interim={}, consecutive_empty_audible={})",
+            getattr(self, "model_name", "Gemini Transcribe Live"),
+            timeout,
+            vad_dur,
+            turn_bytes,
+            turn_peak,
+            saw_interim,
+            consecutive,
+        )
+        if is_audible:
+            self._record_empty_audible_flush_and_maybe_reconnect()
+
     async def _shutdown_stream(self) -> None:
         self._stopping = True
+        watchdog = getattr(self, "_empty_flush_watchdog_task", None)
+        self._cancel_empty_flush_watchdog(clear_unresolved=True)
+        if watchdog is not None and not watchdog.done():
+            await asyncio.gather(watchdog, return_exceptions=True)
         if self._streaming_task:
             await self.cancel_task(self._streaming_task)
             self._streaming_task = None
@@ -642,6 +1063,11 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         if isinstance(frame, AudioRawFrame):
             if not self._stopping:
+                if getattr(self, "_vad_speech_active", False) and frame.audio:
+                    self._turn_audio_bytes = getattr(self, "_turn_audio_bytes", 0) + len(frame.audio)
+                    peak = _pcm16_peak(frame.audio)
+                    if peak > getattr(self, "_turn_audio_peak", 0):
+                        self._turn_audio_peak = peak
                 self._enqueue_drop_oldest(frame)
             if self._audio_passthrough:
                 await self.push_frame(frame, direction)
@@ -650,7 +1076,12 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
         await super().process_frame(frame, direction)
         if isinstance(frame, VADUserStartedSpeakingFrame):
             now = time.time()
+            self._cancel_empty_flush_watchdog()
             self._vad_speech_active = True
+            self._turn_vad_started_at = time.monotonic()
+            self._turn_audio_bytes = 0
+            self._turn_audio_peak = 0
+            self._saw_final_this_turn = False
             awaiting_since = getattr(self, "_awaiting_current_final_since", None)
             if awaiting_since is not None:
                 # Only expect a late prior final if the server actually emitted an interim
@@ -668,17 +1099,31 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
             now = time.time()
             was_speaking = getattr(self, "_vad_speech_active", False)
             self._vad_speech_active = False
+            stopped_latency = self._latency_clock.speech_stopped(
+                decided_at=frame.timestamp or now,
+                stop_secs=frame.stop_secs or self._vad_stop_secs,
+            )
             sent_hybrid_end = False
             if (
                 was_speaking
                 and getattr(self, "_hybrid_vad_enabled", True)
                 and self._audio_queue is not None
             ):
-                sent_hybrid_end = self._enqueue_drop_oldest(_AUDIO_STREAM_END)
-            stopped_latency = self._latency_clock.speech_stopped(
-                decided_at=frame.timestamp or now,
-                stop_secs=frame.stop_secs or self._vad_stop_secs,
-            )
+                started_at = getattr(self, "_turn_vad_started_at", None)
+                vad_dur = max(0.0, (time.monotonic() - started_at) if started_at is not None else 0.0)
+                watch_empty = (
+                    stopped_latency is None
+                    and not getattr(self, "_saw_final_this_turn", False)
+                )
+                sent_hybrid_end = self._enqueue_drop_oldest(
+                    _AudioStreamEnd(
+                        vad_dur=vad_dur,
+                        turn_bytes=getattr(self, "_turn_audio_bytes", 0),
+                        turn_peak=getattr(self, "_turn_audio_peak", 0),
+                        saw_interim=getattr(self, "_saw_interim_this_turn", False),
+                        watch_empty=watch_empty,
+                    )
+                )
             if sent_hybrid_end:
                 # Hybrid VAD just flushed this utterance with audio_stream_end=True; any
                 # arrival inside the trailing silence window preceded that flush (late prior
@@ -729,6 +1174,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                         self.location,
                     )
                     consecutive_failures = 0
+                    self._consecutive_empty_audible_flushes = 0
                     meter = getattr(self, "_cascade_meter", None)
                     # Transcribe Live returns no usage_metadata, so the cost is estimated from
                     # the audio actually streamed on this connection (see cascade_pricing).
@@ -749,7 +1195,7 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                         while not self._stopping:
                             item = await self._audio_queue.get()
                             try:
-                                if item is _AUDIO_STREAM_END:
+                                if item is _AUDIO_STREAM_END or isinstance(item, _AudioStreamEnd):
                                     if sent_audio_since_flush:
                                         await session.send_realtime_input(audio_stream_end=True)
                                         sent_audio_since_flush = False
@@ -757,6 +1203,8 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                                             "Gemini Transcribe Live ({}): sent Hybrid VAD audio_stream_end",
                                             self.model_name,
                                         )
+                                        if isinstance(item, _AudioStreamEnd):
+                                            self._arm_empty_flush_watchdog(item)
                                 elif item and item.audio:
                                     await session.send_realtime_input(
                                         audio=types.Blob(
@@ -780,7 +1228,19 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                         # `finished`/`turn_complete`. Each final is therefore emitted as-is,
                         # immediately: debouncing only adds latency and overwrote back-to-back
                         # finals, and prefix de-duplication dropped repeated answers ("Yes.").
-                        async def emit_final(text_to_emit: str):
+                        async def emit_final(text_to_emit: str, *, is_prior_final: bool = False):
+                            if not is_prior_final:
+                                self._saw_final_this_turn = True
+                                self._cancel_empty_flush_watchdog(clear_unresolved=True)
+                                self._consecutive_empty_audible_flushes = 0
+                            else:
+                                wd = getattr(self, "_empty_flush_watchdog_task", None)
+                                if wd is None or wd.done():
+                                    # Prior turn's final arrived before the new turn flushed;
+                                    # resolve the prior unresolved audible flush without
+                                    # cancelling any active Turn-2 watchdog.
+                                    self._pending_audible_flush_unresolved = False
+                                    self._consecutive_empty_audible_flushes = 0
                             final_latency = self._latency_clock.final_latency(time.time())
                             if final_latency is not None:
                                 logger.info(f"STT final transcript (speech end -> final): {int(final_latency * 1000)}ms")
@@ -842,8 +1302,10 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                                         deadlines = getattr(self, "_pending_prior_final_deadlines", None)
                                         while deadlines and deadlines[0] < now:
                                             deadlines.popleft()
+                                        is_prior_final = False
                                         if deadlines:
                                             deadlines.popleft()
+                                            is_prior_final = True
                                         else:
                                             self._awaiting_current_final_since = None
                                             self._awaiting_had_interim = False
@@ -852,27 +1314,34 @@ class CustomGeminiTranscribeLiveService(TurnOriginMixin, STTService):
                                                 arrived_latency
                                             ):
                                                 self._latency_clock.reopen()
-                                        await emit_final(transcript_text)
+                                        await emit_final(transcript_text, is_prior_final=is_prior_final)
 
                     send_task = asyncio.create_task(send_audio())
                     receive_task = asyncio.create_task(receive_transcripts())
+                    self._active_receive_task = receive_task
                     try:
                         done, _ = await asyncio.wait(
                             [send_task, receive_task],
                             return_when=asyncio.FIRST_COMPLETED
                         )
                     finally:
+                        forced_reconnect = receive_task.cancelled() and not self._stopping
+                        self._active_receive_task = None
+                        self._cancel_empty_flush_watchdog(clear_unresolved=True)
                         # asyncio.wait never cancels its tasks, including when this worker
                         # itself is cancelled; without this the send loop stays parked on
                         # the audio queue forever.
                         for task in (send_task, receive_task):
                             task.cancel()
                         await asyncio.gather(send_task, receive_task, return_exceptions=True)
+                        if forced_reconnect:
+                            self._drain_audio_queue()
                         # Drop stale clock/flush state across session disconnects/reconnects.
                         self._pending_prior_final_deadlines.clear()
                         self._awaiting_current_final_since = None
                         self._awaiting_had_interim = False
                         self._saw_interim_this_turn = False
+                        self._saw_final_this_turn = False
                     for task in done:
                         if not task.cancelled() and task.exception():
                             raise task.exception()
@@ -2580,9 +3049,14 @@ class _MeteredGeminiLLMMixin:
 
     async def _process_context(self, context):
         self.response_identity.begin()
+        arm_shield = getattr(self, "_prefill_shield_arm", None)
+        shield_token = arm_shield() if arm_shield is not None else None
         try:
             await super()._process_context(context)
         finally:
+            clear_shield = getattr(self, "_prefill_shield_clear", None)
+            if clear_shield is not None:
+                clear_shield(shield_token, llm_tools_idle=not getattr(self, "_function_call_tasks", None))
             self.response_identity.finish()
 
     async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
@@ -3538,11 +4012,17 @@ async def run_agent(
             context = LLMContext(messages=[
                 {"role": "user", "content": initial_greeting}
             ])
+            cascade_strategies = build_cascade_user_turn_strategies()
+            vad_start_strategy = cascade_strategies.start[0] if cascade_strategies.start else None
+            if vad_start_strategy is not None and hasattr(vad_start_strategy, "arm_prefill"):
+                llm._prefill_shield_arm = vad_start_strategy.arm_prefill
+                llm._prefill_shield_clear = vad_start_strategy.release_prefill
             user_params = LLMUserAggregatorParams(
                 # VADProcessor above owns audio analysis and broadcasts VAD frames.
                 # Feeding the same analyzer here again would process each PCM twice.
                 vad_analyzer=None,
-                user_turn_strategies=build_cascade_user_turn_strategies(),
+                user_turn_strategies=cascade_strategies,
+                user_turn_stop_timeout=resolve_cascade_user_turn_stop_timeout_secs(),
                 **({"empty_user_turn": None} if ignore_background else {}),
             )
             context_aggregator = LLMContextAggregatorPair(context, user_params=user_params)

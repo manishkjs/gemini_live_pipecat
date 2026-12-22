@@ -23,6 +23,7 @@ import array
 import asyncio
 import os
 import sys
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1499,6 +1500,721 @@ class TestEndToEndCascadeTurnTtfbPipeline(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(t1_records), 1)
         self.assertEqual(t1_records[0]["status"], "ok")
+
+
+class TestCascadeEmptyFlushAndPrefillShield(unittest.IsolatedAsyncioTestCase):
+    def test_user_turn_stop_timeout_bounds(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CASCADE_USER_TURN_STOP_TIMEOUT_SECS", None)
+            self.assertAlmostEqual(agent.resolve_cascade_user_turn_stop_timeout_secs(), 1.8)
+        with patch.dict(os.environ, {"CASCADE_USER_TURN_STOP_TIMEOUT_SECS": "0.1"}):
+            self.assertAlmostEqual(agent.resolve_cascade_user_turn_stop_timeout_secs(), 1.0)
+        with patch.dict(os.environ, {"CASCADE_USER_TURN_STOP_TIMEOUT_SECS": "12.0"}):
+            self.assertAlmostEqual(agent.resolve_cascade_user_turn_stop_timeout_secs(), 5.0)
+        with patch.dict(os.environ, {"CASCADE_USER_TURN_STOP_TIMEOUT_SECS": "abc"}):
+            self.assertAlmostEqual(agent.resolve_cascade_user_turn_stop_timeout_secs(), 1.8)
+        for bad in ("nan", "NaN", "-nan", "inf", "-inf"):
+            with patch.dict(os.environ, {"CASCADE_USER_TURN_STOP_TIMEOUT_SECS": bad}):
+                self.assertAlmostEqual(agent.resolve_cascade_user_turn_stop_timeout_secs(), 1.8)
+
+        # Explicit non-finite or unbounded prefill_shield_secs / arm() are clamped or ignored.
+        s_nan = agent.build_cascade_user_turn_strategies(prefill_shield_secs=float("nan"))
+        self.assertAlmostEqual(s_nan.start[0]._prefill_shield_secs, agent.DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS)
+        s_inf = agent.build_cascade_user_turn_strategies(prefill_shield_secs=float("inf"))
+        self.assertAlmostEqual(s_inf.start[0]._prefill_shield_secs, agent.DEFAULT_CASCADE_PREFILL_VAD_SHIELD_SECS)
+        s_big = agent.build_cascade_user_turn_strategies(prefill_shield_secs=99.0)
+        self.assertAlmostEqual(s_big.start[0]._prefill_shield_secs, agent._MAX_CASCADE_PREFILL_VAD_SHIELD_SECS)
+        self.assertIs(type(s_nan.start[0]), type(s_big.start[0]))
+        self.assertIs(type(s_nan.stop[0]), type(s_big.stop[0]))
+        self.assertEqual(s_big.start[0].arm(float("inf")), 0)
+        self.assertEqual(s_big.start[0].arm(float("nan")), 0)
+        self.assertFalse(s_big.start[0].is_shielded())
+
+    def test_pcm16_peak_handles_silence_odd_bytes_and_full_scale(self) -> None:
+        import struct
+
+        self.assertEqual(agent._pcm16_peak(b""), 0)
+        self.assertEqual(agent._pcm16_peak(b"\xff"), 0)
+        self.assertEqual(agent._pcm16_peak(b"\x00\x00\x00\x00"), 0)
+        self.assertEqual(agent._pcm16_peak(struct.pack("<h", -32768) + b"\x7f"), 32768)
+        self.assertEqual(agent._pcm16_peak(struct.pack("<hh", -450, 1200)), 1200)
+
+    async def test_prefill_shield_suppresses_raw_vad_allows_transcription_and_expires(self) -> None:
+        from pipecat.frames.frames import (
+            BotStartedSpeakingFrame,
+            FunctionCallResultFrame,
+            FunctionCallsStartedFrame,
+            FunctionCallFromLLM,
+            TranscriptionFrame,
+            VADUserStartedSpeakingFrame,
+        )
+        from pipecat.turns.user_start import VADUserTurnStartStrategy
+
+        strategies = agent.build_cascade_user_turn_strategies(prefill_shield_secs=0.08)
+        vad_strat, tx_strat = strategies.start[0], strategies.start[1]
+        self.assertIsInstance(vad_strat, VADUserTurnStartStrategy)
+
+        vad_fired: list[int] = []
+        tx_fired: list[int] = []
+
+        async def _rec_vad(*_a, **_kw):
+            vad_fired.append(1)
+
+        async def _rec_tx(*_a, **_kw):
+            tx_fired.append(1)
+
+        vad_strat.report_user_turn_started = _rec_vad
+        tx_strat.report_user_turn_started = _rec_tx
+
+        # 1. Tool call arms shield; raw VAD noise is suppressed, real transcription still fires.
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(
+                function_calls=[FunctionCallFromLLM("SearchTool", "c1", {}, None)]
+            )
+        )
+        await vad_strat.process_frame(VADUserStartedSpeakingFrame())
+        self.assertEqual(len(vad_fired), 0)
+        await tx_strat.process_frame(TranscriptionFrame(text="hello", user_id="u", timestamp=""))
+        self.assertEqual(len(tx_fired), 1)
+
+        # 2. BotStartedSpeakingFrame immediately clears shield for instant barge-in.
+        await vad_strat.process_frame(
+            FunctionCallResultFrame("SearchTool", "c1", {}, {"flights": []})
+        )
+        self.assertTrue(vad_strat.is_shielded())
+        await vad_strat.process_frame(BotStartedSpeakingFrame())
+        self.assertFalse(vad_strat.is_shielded())
+        await vad_strat.process_frame(VADUserStartedSpeakingFrame())
+        self.assertEqual(len(vad_fired), 1)
+
+        # 3. Cycle-2 arm expires automatically after hard ceiling even if clear() is never called.
+        vad_strat.arm(0.05)
+        self.assertTrue(vad_strat.is_shielded())
+        await asyncio.sleep(0.07)
+        self.assertFalse(vad_strat.is_shielded())
+        await vad_strat.process_frame(VADUserStartedSpeakingFrame())
+        self.assertEqual(len(vad_fired), 2)
+
+        # 4. Disabled shield (0.0) never suppresses raw VAD.
+        disabled = agent.build_cascade_user_turn_strategies(prefill_shield_secs=0.0).start[0]
+        disabled_fired: list[int] = []
+        disabled.report_user_turn_started = lambda *_a, **_kw: asyncio.sleep(0, result=disabled_fired.append(1))
+        disabled.arm()
+        await disabled.process_frame(VADUserStartedSpeakingFrame())
+        self.assertEqual(len(disabled_fired), 1)
+
+    async def test_empty_flush_watchdog_warns_ignores_silence_and_reconnects_after_three_audible(self) -> None:
+        svc = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+        svc._empty_flush_timeout_secs = 0.02
+        svc.push_frame = AsyncMock()
+        warnings: list[str] = []
+
+        recv_task = asyncio.create_task(asyncio.sleep(10))
+        svc._active_receive_task = recv_task
+        sink_id = agent.logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            # Low-amplitude burst (peak < 300) logs WARNING but does NOT count toward reconnect.
+            for i in range(4):
+                svc._flush_seq = i + 1
+                await svc._watch_empty_flush(svc._flush_seq, vad_dur=1.2, turn_bytes=38400, turn_peak=40, saw_interim=False)
+            self.assertEqual(svc._consecutive_empty_audible_flushes, 0)
+            self.assertFalse(recv_task.cancelled())
+
+            # Short audible burst (< 0.8s) logs WARNING but does NOT count toward reconnect.
+            svc._flush_seq = 10
+            await svc._watch_empty_flush(10, vad_dur=0.25, turn_bytes=8000, turn_peak=2500, saw_interim=False)
+            self.assertEqual(svc._consecutive_empty_audible_flushes, 0)
+
+            # Three consecutive audible >= 0.8s empty flushes cancel _active_receive_task to reconnect.
+            for seq in (11, 12, 13):
+                svc._flush_seq = seq
+                await svc._watch_empty_flush(seq, vad_dur=1.5, turn_bytes=48000, turn_peak=4000, saw_interim=False)
+            await asyncio.sleep(0)
+            self.assertTrue(recv_task.cancelled())
+            self.assertEqual(svc._consecutive_empty_audible_flushes, 0)
+            self.assertTrue(any("peak_s16le=4000" in w for w in warnings))
+            self.assertTrue(any("forcing stream reconnect" in w for w in warnings))
+
+            # Cancelled / stale token does NOT log or increment.
+            before = len(warnings)
+            svc._flush_seq = 20
+            task = asyncio.create_task(svc._watch_empty_flush(20, 1.5, 48000, 4000, False))
+            svc._empty_flush_watchdog_task = task
+            svc._cancel_empty_flush_watchdog()
+            await asyncio.sleep(0.04)
+            self.assertEqual(len(warnings), before)
+        finally:
+            agent.logger.remove(sink_id)
+            if not recv_task.done():
+                recv_task.cancel()
+                await asyncio.gather(recv_task, return_exceptions=True)
+
+    async def test_prefill_shield_races_cancel_frames_and_handle_user_turn_started(self) -> None:
+        from pipecat.frames.frames import (
+            EndFrame,
+            FunctionCallCancelFrame,
+            FunctionCallFromLLM,
+            FunctionCallResultFrame,
+            FunctionCallsStartedFrame,
+            InterruptionFrame,
+        )
+
+        strategies = agent.build_cascade_user_turn_strategies(prefill_shield_secs=1.5)
+        vad_strat = strategies.start[0]
+
+        # 1. Mid-tool race: LLM _process_context returns while tool task is in flight and
+        # FunctionCallsStartedFrame already reached vad_strat -> shield MUST stay armed.
+        t1 = vad_strat.arm()
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-1", {}, None)])
+        )
+        vad_strat.clear_prefill(t1, llm_tools_idle=False)
+        self.assertTrue(vad_strat.is_shielded())
+        self.assertIn("tc-1", vad_strat._active_tools)
+
+        # Even if llm_tools_idle=True, stale token t1 cannot wipe newer arm from FunctionCallsStartedFrame.
+        vad_strat.clear_prefill(t1, llm_tools_idle=True)
+        self.assertTrue(vad_strat.is_shielded())
+
+        # 2. Overlapping calls A & B: A's clear_prefill cannot wipe B's shield.
+        vad_strat.clear()
+        ta = vad_strat.arm()
+        tb = vad_strat.arm()
+        vad_strat.clear_prefill(ta, llm_tools_idle=True)
+        self.assertTrue(vad_strat.is_shielded())
+        vad_strat.clear_prefill(tb, llm_tools_idle=True)
+        self.assertFalse(vad_strat.is_shielded())
+
+        # 3. Inverse FunctionCallResultFrame race: fast follow-up completes before upstream result arrives.
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-2", {}, None)])
+        )
+        t_followup = vad_strat.arm()
+        vad_strat.clear_prefill(t_followup, llm_tools_idle=True)
+        self.assertFalse(vad_strat.is_shielded())
+        await vad_strat.process_frame(
+            FunctionCallResultFrame("Search", "tc-2", {}, {"ok": True})
+        )
+        self.assertFalse(vad_strat.is_shielded())
+
+        # 4. FunctionCallCancelFrame(run_llm=False) after InterruptionFrame must NOT re-arm.
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-3", {}, None)])
+        )
+        await vad_strat.process_frame(InterruptionFrame())
+        self.assertFalse(vad_strat.is_shielded())
+        await vad_strat.process_frame(
+            FunctionCallCancelFrame("Search", "tc-3", run_llm=False)
+        )
+        self.assertFalse(vad_strat.is_shielded())
+
+        # 5. FunctionCallCancelFrame(run_llm=True) on active tool (timeout) DOES re-arm.
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-4", {}, None)])
+        )
+        await vad_strat.process_frame(
+            FunctionCallCancelFrame("Search", "tc-4", run_llm=True)
+        )
+        self.assertTrue(vad_strat.is_shielded())
+
+        # 6. FunctionCallResultFrame with result=None or run_llm=False clears without re-arming.
+        vad_strat.clear()
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-5", {}, None)])
+        )
+        await vad_strat.process_frame(FunctionCallResultFrame("Search", "tc-5", {}, None))
+        self.assertFalse(vad_strat.is_shielded())
+
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-6", {}, None)])
+        )
+        await vad_strat.process_frame(FunctionCallResultFrame("Search", "tc-6", {}, {"ok": 1}, run_llm=False))
+        self.assertFalse(vad_strat.is_shielded())
+
+        # 7. handle_user_turn_started() and EndFrame clear the shield.
+        vad_strat.arm()
+        await vad_strat.handle_user_turn_started()
+        self.assertFalse(vad_strat.is_shielded())
+        vad_strat.arm()
+        await vad_strat.process_frame(EndFrame())
+        self.assertFalse(vad_strat.is_shielded())
+
+    async def test_shielded_short_finalized_barge_in_avoids_stt_fallback_delay(self) -> None:
+        from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
+        from pipecat.frames.frames import (
+            EndFrame,
+            LLMContextFrame,
+            STTMetadataFrame,
+            TranscriptionFrame,
+            VADUserStartedSpeakingFrame,
+            VADUserStoppedSpeakingFrame,
+        )
+        from pipecat.pipeline.pipeline import Pipeline
+        from pipecat.pipeline.runner import PipelineRunner
+        from pipecat.pipeline.task import PipelineTask
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+            LLMUserAggregatorParams,
+        )
+        from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+        strategies = agent.build_cascade_user_turn_strategies(
+            smart_turn_stop_secs=0.3, prefill_shield_secs=2.5
+        )
+        vad_strat = strategies.start[0]
+        stop_strat = strategies.stop[0]
+        stop_strat._turn_analyzer.analyze_end_of_turn = AsyncMock(
+            return_value=(EndOfTurnState.COMPLETE, None)
+        )
+        stop_strat._turn_analyzer.append_audio = MagicMock(return_value=EndOfTurnState.INCOMPLETE)
+
+        seen_context_times: list[float] = []
+        seen_tx_time: list[float] = []
+
+        class _Recorder(FrameProcessor):
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame) and direction == FrameDirection.DOWNSTREAM:
+                    seen_context_times.append(time.monotonic())
+                await self.push_frame(frame, direction)
+
+        pair = LLMContextAggregatorPair(
+            LLMContext(messages=[]),
+            user_params=LLMUserAggregatorParams(
+                vad_analyzer=None,
+                user_turn_strategies=strategies,
+            ),
+        )
+        task = PipelineTask(Pipeline([pair.user(), _Recorder()]))
+        runner = PipelineRunner(handle_sigint=False)
+
+        async def _drive():
+            try:
+                await asyncio.sleep(0.05)
+                await task.queue_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=1.2))
+                await asyncio.sleep(0.02)
+                vad_strat.arm()
+                await task.queue_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+                await asyncio.sleep(0.04)
+                await task.queue_frame(VADUserStoppedSpeakingFrame(stop_secs=0.25))
+                await asyncio.sleep(0.05)
+                seen_tx_time.append(time.monotonic())
+                await task.queue_frame(
+                    TranscriptionFrame(text="Stop please", user_id="u", timestamp="", finalized=True)
+                )
+                await asyncio.sleep(0.25)
+                # Shield must also be cleared after the transcript-driven turn started.
+                self.assertFalse(vad_strat.is_shielded())
+            finally:
+                await task.queue_frame(EndFrame())
+
+        await asyncio.wait_for(asyncio.gather(runner.run(task), _drive()), timeout=5.0)
+        self.assertTrue(seen_context_times, "LLMContextFrame was not emitted")
+        delay = seen_context_times[-1] - seen_tx_time[0]
+        self.assertLess(delay, 0.25, f"Expected immediate finalize, got {delay:.3f}s delay")
+
+    async def test_empty_flush_watchdog_shutdown_disconnected_early_final_and_rapid_repeat(self) -> None:
+        import struct
+        from types import SimpleNamespace
+        from pipecat.frames.frames import (
+            AudioRawFrame,
+            VADUserStartedSpeakingFrame,
+            VADUserStoppedSpeakingFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
+
+        # 1. Disconnected stream: no warnings, no counter increment.
+        svc = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+        svc._empty_flush_timeout_secs = 0.02
+        svc.push_frame = AsyncMock()
+        warnings: list[str] = []
+        sink_id = agent.logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            await svc.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            svc._turn_vad_started_at = time.monotonic() - 1.2
+            await svc.process_frame(
+                AudioRawFrame(audio=struct.pack("<h", 4000) * 160, sample_rate=16000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            await svc.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(warnings), 0)
+            self.assertEqual(svc._consecutive_empty_audible_flushes, 0)
+
+            # 2. _shutdown_stream awaits active watchdog task immediately.
+            wd = asyncio.create_task(asyncio.sleep(10))
+            svc._empty_flush_watchdog_task = wd
+            svc._streaming_task = None
+            svc._client = None
+            await svc._shutdown_stream()
+            self.assertTrue(wd.done())
+
+            # 3. E2E _streaming_worker: rapid deaf repeats (< timeout) reconnect and drain stale queue.
+            svc2 = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+            svc2._empty_flush_timeout_secs = 0.25
+            connects = 0
+            sent_per_conn: dict[int, list[str]] = {}
+            second_conn_ready = asyncio.Event()
+
+            class _FakeSession:
+                def __init__(self, cid: int):
+                    self.cid = cid
+                    self.sent = sent_per_conn.setdefault(cid, [])
+
+                async def send_realtime_input(self, **kwargs):
+                    if kwargs.get("audio_stream_end"):
+                        self.sent.append("end")
+                    elif kwargs.get("audio") is not None:
+                        self.sent.append("audio")
+
+                async def receive(self):
+                    if self.cid == 2:
+                        second_conn_ready.set()
+                    await asyncio.sleep(10)
+                    yield SimpleNamespace()
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_a):
+                    return False
+
+            def _fake_connect(**_kw):
+                nonlocal connects
+                connects += 1
+                return _FakeSession(connects)
+
+            svc2._client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_fake_connect)))
+            svc2.push_frame = AsyncMock()
+            svc2.stop_processing_metrics = AsyncMock()
+            worker = asyncio.create_task(svc2._streaming_worker())
+            try:
+                await asyncio.sleep(0.03)
+                loud = struct.pack("<h", 4000) * 160
+                for _ in range(4):
+                    await svc2.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+                    svc2._turn_vad_started_at = time.monotonic() - 1.2
+                    await svc2.process_frame(
+                        AudioRawFrame(audio=loud, sample_rate=16000, num_channels=1),
+                        FrameDirection.DOWNSTREAM,
+                    )
+                    await svc2.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.02)
+                await asyncio.wait_for(second_conn_ready.wait(), timeout=1.0)
+                self.assertGreaterEqual(connects, 2)
+                self.assertEqual(sent_per_conn.get(2, []), [])
+            finally:
+                svc2._stopping = True
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+            # 4. Early final before VADUserStoppedSpeakingFrame -> watch_empty is False.
+            svc3 = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+            svc3.push_frame = AsyncMock()
+            await svc3.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            svc3._saw_final_this_turn = True
+            svc3._turn_vad_started_at = time.monotonic() - 1.2
+            await svc3.process_frame(
+                AudioRawFrame(audio=struct.pack("<h", 4000) * 160, sample_rate=16000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            await svc3.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            items = []
+            while not svc3._audio_queue.empty():
+                items.append(svc3._audio_queue.get_nowait())
+            flushes = [it for it in items if isinstance(it, agent._AudioStreamEnd)]
+            self.assertEqual(len(flushes), 1)
+            self.assertFalse(flushes[0].watch_empty)
+
+            # 5. Late prior-turn final does NOT cancel Turn 2 watchdog or reset consecutive counter.
+            svc4 = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+            svc4._empty_flush_timeout_secs = 0.08
+            svc4._consecutive_empty_audible_flushes = 2
+            svc4._pending_prior_final_deadlines.append(time.time() + 5.0)
+            turn2_recv_queue: asyncio.Queue = asyncio.Queue()
+            turn2_connects = 0
+            turn2_second = asyncio.Event()
+
+            class _LatePriorSession:
+                def __init__(self, cid: int):
+                    self.cid = cid
+
+                async def send_realtime_input(self, **_kw):
+                    pass
+
+                async def receive(self):
+                    if self.cid == 2:
+                        turn2_second.set()
+                        await asyncio.sleep(10)
+                    while True:
+                        item = await turn2_recv_queue.get()
+                        yield item
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_a):
+                    return False
+
+            def _lp_connect(**_kw):
+                nonlocal turn2_connects
+                turn2_connects += 1
+                return _LatePriorSession(turn2_connects)
+
+            svc4._client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_lp_connect)))
+            svc4.push_frame = AsyncMock()
+            svc4.stop_processing_metrics = AsyncMock()
+            w4 = asyncio.create_task(svc4._streaming_worker())
+            try:
+                await asyncio.sleep(0.03)
+                # Simulate Turn 2 audible flush already armed while consecutive=2.
+                svc4._consecutive_empty_audible_flushes = 2
+                svc4._pending_prior_final_deadlines.append(time.time() + 5.0)
+                await svc4.process_frame(
+                    AudioRawFrame(audio=struct.pack("<h", 4000) * 160, sample_rate=16000, num_channels=1),
+                    FrameDirection.DOWNSTREAM,
+                )
+                await svc4._audio_queue.put(
+                    agent._AudioStreamEnd(vad_dur=1.2, turn_bytes=320, turn_peak=4000, saw_interim=False, watch_empty=True)
+                )
+                await asyncio.sleep(0.02)
+                # Deliver late prior-turn final; it must be consumed without resetting watchdog/counter.
+                await turn2_recv_queue.put(
+                    SimpleNamespace(server_content=SimpleNamespace(input_transcription=SimpleNamespace(text="old turn")))
+                )
+                await asyncio.wait_for(turn2_second.wait(), timeout=1.0)
+                self.assertEqual(turn2_connects, 2)
+            finally:
+                svc4._stopping = True
+                w4.cancel()
+                await asyncio.gather(w4, return_exceptions=True)
+        finally:
+            agent.logger.remove(sink_id)
+
+    async def test_background_speech_gate_drops_unconfirmed_shielded_vad_before_cycle_2(self) -> None:
+        from pipecat.frames.frames import (
+            BotStartedSpeakingFrame,
+            UserStartedSpeakingFrame,
+            VADUserStartedSpeakingFrame,
+            VADUserStoppedSpeakingFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
+        from processors.background_speech_gate import CascadeBackgroundSpeechGate
+
+        evaluator = MagicMock(enabled=True)
+        chunks = iter([(b"\x11" * 320, 16000), (b"\x22" * 320, 16000)])
+        gate = CascadeBackgroundSpeechGate(
+            evaluator,
+            get_recent_audio=lambda: next(chunks, (b"", 16000)),
+            get_current_utterance_id=lambda: 1,
+        )
+        gate.push_frame = AsyncMock()
+
+        # Shielded cough: VADStart + VADStop without UserStartedSpeakingFrame.
+        await gate.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        await gate.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        self.assertEqual(len(gate._open_vad_segments), 1)
+
+        # Next real VADStart drops stale unconfirmed cough segment.
+        await gate.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        self.assertEqual(len(gate._open_vad_segments), 0)
+        await gate.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        await gate.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        self.assertEqual(len(gate._open_vad_segments), 1)
+        self.assertEqual(gate._open_vad_segments[0][2], b"\x22" * 320)
+
+        # BotStartedSpeakingFrame clears unconfirmed segments when turn was not confirmed.
+        gate._user_turn_confirmed = False
+        await gate.process_frame(BotStartedSpeakingFrame(), FrameDirection.UPSTREAM)
+        self.assertEqual(len(gate._open_vad_segments), 0)
+        self.assertFalse(gate._turn_open_in_aggregator)
+
+    async def test_r2_delayed_tool_result_during_inflight_followup_and_interim_bargein(self) -> None:
+        from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
+        from pipecat.frames.frames import (
+            EndFrame,
+            FunctionCallFromLLM,
+            FunctionCallResultFrame,
+            FunctionCallsStartedFrame,
+            InterimTranscriptionFrame,
+            LLMContextFrame,
+            STTMetadataFrame,
+            TranscriptionFrame,
+            VADUserStartedSpeakingFrame,
+            VADUserStoppedSpeakingFrame,
+        )
+        from pipecat.pipeline.pipeline import Pipeline
+        from pipecat.pipeline.runner import PipelineRunner
+        from pipecat.pipeline.task import PipelineTask
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+            LLMUserAggregatorParams,
+        )
+        from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+        strategies = agent.build_cascade_user_turn_strategies(
+            smart_turn_stop_secs=0.3, prefill_shield_secs=2.5
+        )
+        vad_strat = strategies.start[0]
+
+        # 1. Delayed upstream FunctionCallResultFrame arriving while Call #2 is in-flight
+        # must NOT bump _arm_gen or prevent Call #2's release_prefill from clearing on error.
+        t1 = vad_strat.arm_prefill()
+        await vad_strat.process_frame(
+            FunctionCallsStartedFrame(function_calls=[FunctionCallFromLLM("Search", "tc-r2", {}, None)])
+        )
+        vad_strat.release_prefill(t1, llm_tools_idle=False)
+        self.assertTrue(vad_strat.is_shielded())
+        self.assertEqual(vad_strat._prefill_in_flight, 0)
+
+        t2 = vad_strat.arm_prefill()
+        await vad_strat.process_frame(
+            FunctionCallResultFrame("Search", "tc-r2", {}, {"flights": []})
+        )
+        self.assertEqual(vad_strat._arm_gen, t2)
+        vad_strat.release_prefill(t2, llm_tools_idle=True)
+        self.assertFalse(vad_strat.is_shielded())
+        self.assertEqual(vad_strat._prefill_in_flight, 0)
+
+        # 2. Post-VAD-stop InterimTranscriptionFrame -> finalized TranscriptionFrame during
+        # shield must NOT wipe _pre_start_vad_complete_until (no +950ms delay).
+        stop_strat = strategies.stop[0]
+        stop_strat._turn_analyzer.analyze_end_of_turn = AsyncMock(
+            return_value=(EndOfTurnState.COMPLETE, None)
+        )
+        stop_strat._turn_analyzer.append_audio = MagicMock(return_value=EndOfTurnState.INCOMPLETE)
+        seen_ctx: list[float] = []
+        seen_final: list[float] = []
+
+        class _Rec(FrameProcessor):
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame) and direction == FrameDirection.DOWNSTREAM:
+                    seen_ctx.append(time.monotonic())
+                await self.push_frame(frame, direction)
+
+        pair = LLMContextAggregatorPair(
+            LLMContext(messages=[]),
+            user_params=LLMUserAggregatorParams(vad_analyzer=None, user_turn_strategies=strategies),
+        )
+        task = PipelineTask(Pipeline([pair.user(), _Rec()]))
+        runner = PipelineRunner(handle_sigint=False)
+
+        async def _drive():
+            try:
+                await asyncio.sleep(0.05)
+                await task.queue_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=1.2))
+                await asyncio.sleep(0.02)
+                vad_strat.arm()
+                await task.queue_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+                await asyncio.sleep(0.04)
+                await task.queue_frame(VADUserStoppedSpeakingFrame(stop_secs=0.25))
+                await asyncio.sleep(0.04)
+                await task.queue_frame(
+                    InterimTranscriptionFrame(text="Stop", user_id="u", timestamp="")
+                )
+                await asyncio.sleep(0.04)
+                seen_final.append(time.monotonic())
+                await task.queue_frame(
+                    TranscriptionFrame(text="Stop please", user_id="u", timestamp="", finalized=True)
+                )
+                await asyncio.sleep(0.25)
+            finally:
+                await task.queue_frame(EndFrame())
+
+        await asyncio.wait_for(asyncio.gather(runner.run(task), _drive()), timeout=5.0)
+        self.assertTrue(seen_ctx)
+        self.assertLess(seen_ctx[-1] - seen_final[0], 0.25)
+
+    async def test_r2_healthy_mid_sentence_pauses_with_prior_finals_do_not_reconnect(self) -> None:
+        import struct
+        from pipecat.frames.frames import (
+            AudioRawFrame,
+            VADUserStartedSpeakingFrame,
+            VADUserStoppedSpeakingFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
+
+        svc = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+        svc._empty_flush_timeout_secs = 0.5
+        recv_q: asyncio.Queue = asyncio.Queue()
+        connects = 0
+
+        class _Sess:
+            async def send_realtime_input(self, **_kw):
+                pass
+
+            async def receive(self):
+                while True:
+                    yield await recv_q.get()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+        def _conn(**_kw):
+            nonlocal connects
+            connects += 1
+            return _Sess()
+
+        svc._client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_conn)))
+        svc.push_frame = AsyncMock()
+        svc.stop_processing_metrics = AsyncMock()
+        loud = struct.pack("<h", 4000) * 160
+        worker = asyncio.create_task(svc._streaming_worker())
+        try:
+            await asyncio.sleep(0.03)
+            for idx in range(1, 5):
+                await svc.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+                svc._turn_vad_started_at = time.monotonic() - 1.2
+                await svc.process_frame(
+                    AudioRawFrame(audio=loud, sample_rate=16000, num_channels=1),
+                    FrameDirection.DOWNSTREAM,
+                )
+                await recv_q.put(
+                    SimpleNamespace(
+                        server_content=SimpleNamespace(
+                            interim_input_transcription=SimpleNamespace(text=f"seg {idx}")
+                        )
+                    )
+                )
+                await asyncio.sleep(0.01)
+                if idx > 1:
+                    # Prior segment's final arrives while speaking the current segment (no Turn-2 watchdog yet).
+                    await recv_q.put(
+                        SimpleNamespace(
+                            server_content=SimpleNamespace(
+                                input_transcription=SimpleNamespace(text=f"Healthy segment {idx - 1}")
+                            )
+                        )
+                    )
+                    await asyncio.sleep(0.01)
+                await svc.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+                await asyncio.sleep(0.02)
+            self.assertEqual(connects, 1)
+            self.assertEqual(svc._consecutive_empty_audible_flushes, 0)
+        finally:
+            svc._stopping = True
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+        # Also verify recv_task.cancelling() suppresses spurious watchdog creation on same tick.
+        svc_c = agent.CustomGeminiTranscribeLiveService(api_key="k", is_ai_studio=True)
+        rt = asyncio.create_task(asyncio.sleep(10))
+        svc_c._active_receive_task = rt
+        svc_c._consecutive_empty_audible_flushes = 2
+        svc_c._pending_audible_flush_unresolved = True
+        svc_c._arm_empty_flush_watchdog(
+            agent._AudioStreamEnd(vad_dur=1.2, turn_bytes=320, turn_peak=4000, saw_interim=False, watch_empty=True)
+        )
+        self.assertTrue(rt.cancelling() > 0)
+        self.assertIsNone(svc_c._empty_flush_watchdog_task)
+        self.assertFalse(svc_c._pending_audible_flush_unresolved)
+        await asyncio.gather(rt, return_exceptions=True)
 
 
 if __name__ == "__main__":
