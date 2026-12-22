@@ -40,6 +40,8 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY --chown=appuser:appuser server/ .
 RUN rm -rf /app/tests /app/test_routes.py /app/data \
     && rm -f /app/*sa_key*.json /app/.env /app/*credentials*.json /app/voice_cloning_key_*.txt /app/*voicekey*.txt /app/*.wav /app/rag_last_result.txt /app/user_memories*.json /app/*.log
+# Ship bytecode so new instances do not compile the server while warming up.
+RUN python -m compileall -q /app
 COPY --from=client --chown=appuser:appuser /app/demos/voice-studio/dist ./demos/voice-studio/dist
 
 # Bundled Apache-2.0 DPDFNet baseline model for zero-cold-start split-lane denoising.

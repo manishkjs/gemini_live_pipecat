@@ -329,6 +329,8 @@ export type SessionSettings = {
   ttsPitch?: string;
   ttsPaceLabel?: string;
   ttsVoicePrompt?: string;
+  /** Enable per-turn [[emotion, pitch, pace]] style cues and inline vocal tags on Gemini 3.8 TTS. Defaults to true. */
+  ttsExpressive?: boolean;
   tts?: boolean;
   skipStt?: boolean;
   vad?: boolean;
@@ -354,6 +356,8 @@ export type SessionSettings = {
   noiseLane?: NoiseLaneMode;
   /** Preferred denoiser backend (`auto`, `krisp`, `aic`, `dpdfnet`, `none`). */
   denoiser?: DenoiserBackend;
+  /** Add persona voice-performance direction to Gemini Live. Defaults to true. */
+  liveExpressive?: boolean;
   /** Optional vocal delivery style prompt for Gemini 4 Live (preset or custom natural language). */
   voiceStyle?: string;
   /** Optional proactive audio flag (`proactivity.proactive_audio`) for Gemini 4 Live. */
@@ -467,6 +471,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   ttsPitch: "Default",
   ttsPaceLabel: "Natural",
   ttsVoicePrompt: "Empathetic yet firm collections specialist. Calm, reassuring Indian English cadence.",
+  ttsExpressive: true,
   tts: false,
   skipStt: false,
   vad: true,
@@ -484,6 +489,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   ignoreBackground: false,
   noiseLane: "split",
   denoiser: "auto",
+  liveExpressive: true,
   voiceStyle: "",
   proactiveAudio: false,
   ambientSound: "office",
@@ -1437,6 +1443,7 @@ export function buildConnectUrl(settings: SessionSettings): URL {
       params.thinking = "true";
       params.thinking_level = thinkingLevel;
     }
+    params.live_expressive = settings.liveExpressive === false ? "false" : "true";
     if (settings.voiceStyle?.trim()) {
       params.voice_style = settings.voiceStyle.trim();
     }
@@ -1481,6 +1488,9 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (settings.ttsPitch) cascadeParams.tts_pitch = settings.ttsPitch;
     if (settings.ttsPaceLabel) cascadeParams.tts_pace_label = settings.ttsPaceLabel;
     if (settings.ttsVoicePrompt?.trim()) cascadeParams.tts_voice_prompt = settings.ttsVoicePrompt.trim();
+    if (supportsGemini38LibraryVoices(settings.ttsModel)) {
+      cascadeParams.tts_expressive = settings.ttsExpressive === false ? "false" : "true";
+    }
     if (isAmbientMixerActive(settings)) {
       cascadeParams.ambient_sound = settings.ambientSound ?? "off";
       cascadeParams.ambient_volume = normalizeAmbientVolume(settings.ambientVolume).toFixed(2);

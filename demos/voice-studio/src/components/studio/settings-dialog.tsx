@@ -545,6 +545,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
   };
 
   const isChirpTts = settings.ttsModel === "google-tts";
+  const isGemini38Tts = supportsGemini38LibraryVoices(settings.ttsModel);
   const canSkipStt = supportsCascadeAudioInput(settings.llmModel);
   const liveCard = isLivePricingEligible(settings.engine, settings.model)
     ? getLiveRateCard(settings.model)
@@ -969,6 +970,31 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       ))}
                     </select>
                   </div>
+                </div>
+
+                <div className="cfg-switch-row">
+                  <div>
+                    <div className="cfg-switch-label" id="lbl-live-expressive">
+                      Expressive Mode
+                    </div>
+                    <div className="cfg-help">
+                      Directs the voice to react to the caller's mood with changes in pitch, pace, and loudness, tuned for each persona.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    id="cfg-live-expressive"
+                    className="switch-btn"
+                    aria-checked={settings.liveExpressive ?? true}
+                    aria-labelledby="lbl-live-expressive"
+                    disabled={active}
+                    onClick={() => updateBool("liveExpressive", !(settings.liveExpressive ?? true))}
+                  >
+                    <span className="switch-track" aria-hidden="true">
+                      <span className="switch-thumb" />
+                    </span>
+                  </button>
                 </div>
 
                 {supportsVoiceLibrary && (() => {
@@ -1716,8 +1742,41 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     </div>
                   )}
 
+                  {isGemini38Tts && (
+                    <div className="cfg-switch-row">
+                      <div>
+                        <div className="cfg-switch-label" id="lbl-tts-expressive">
+                          Expressive Mode (Style &amp; Vocal Tags)
+                        </div>
+                        <div className="cfg-help">
+                          Lets the LLM emit per-turn <code>[[emotion, pitch, pace]]</code> cues and inline vocal tags (such as laughs, sighs, and pauses). On by default. Turn it off if you want the steadiest voice across turns.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        id="cfg-tts-expressive"
+                        className="switch-btn"
+                        aria-checked={settings.ttsExpressive ?? true}
+                        aria-labelledby="lbl-tts-expressive"
+                        disabled={active}
+                        onClick={() => updateBool("ttsExpressive", !(settings.ttsExpressive ?? true))}
+                      >
+                        <span className="switch-track" aria-hidden="true">
+                          <span className="switch-thumb" />
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
                   <p className="cfg-help">
-                    Auto-matched to {castRole}. Tune delivery style, pace, accent, and pitch for Gemini TTS.
+                    {!isGemini38Tts
+                      ? `Auto-matched to ${castRole}. Tune delivery style, pace, accent, and pitch for Gemini TTS.`
+                      : (settings.ttsExpressive ?? true)
+                        ? `Auto-matched to ${castRole}. In Expressive Mode the LLM directs each reply; Style, Pace, and Pitch are used only when it gives no direction.`
+                        : supportsGeminiClone(settings.ttsModel) && isGeminiClonedVoice(settings.voice)
+                          ? `Auto-matched to ${castRole}. Style, Pace, and Pitch apply to the whole call.`
+                          : `Auto-matched to ${castRole}. With Expressive Mode off, prebuilt and library voices use one steady delivery and ignore Style, Pace, and Pitch.`}
                   </p>
                 </div>
               )}
@@ -1726,7 +1785,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 <div className="cfg-label-row">
                   <label htmlFor="cfg-tts-pace">Speaking rate</label>
                   <span className="mono-pill" id="cfg-pace-val">
-                    {(settings.ttsPace ?? 1.0).toFixed(2)}x
+                    {isChirpTts ? `${(settings.ttsPace ?? 1.0).toFixed(2)}x` : "Chirp only"}
                   </span>
                 </div>
                 <input
@@ -1737,9 +1796,14 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   max="2.0"
                   step="0.05"
                   value={settings.ttsPace ?? 1.0}
-                  disabled={active}
+                  disabled={active || !isChirpTts}
                   onChange={(e) => updateNumber("ttsPace", parseFloat(e.target.value))}
                 />
+                {!isChirpTts && (
+                  <p className="cfg-help">
+                    Gemini TTS ignores numeric speaking rate. Use the Pace dropdown above, or switch to Chirp 3 HD for numeric speed.
+                  </p>
+                )}
               </div>
             </section>
           )}

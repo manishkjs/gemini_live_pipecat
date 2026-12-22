@@ -855,7 +855,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     "text": f"{interrupted_text} [interrupted]",
                     "timestamp": time.time()
                 })
-                logger.info(f"🤖 [Transcript Assistant (Interrupted Turn {len(self._dialogue_history)})]: {interrupted_text}")
+                logger.bind(private=True).info("🤖 [Transcript Assistant (Interrupted Turn {})]: {}", len(self._dialogue_history), interrupted_text)
             self._bot_turn_text_buffer = ""
 
         metric_payload: Dict[str, Any] = {'type': 'interruption', 'count': 1}
@@ -1113,7 +1113,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     "text": clean_sentence,
                     "timestamp": time.time()
                 })
-                logger.debug("💬 [Transcript User (Turn {})]: {}", len(self._dialogue_history), clean_sentence)
+                logger.bind(private=True).debug("💬 [Transcript User (Turn {})]: {}", len(self._dialogue_history), clean_sentence)
             tx_payload = {
                 'type': 'transcription',
                 'participant': 'User',
@@ -1297,7 +1297,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 "text": full_bot_text,
                 "timestamp": time.time()
             })
-            logger.debug("🤖 [Transcript Assistant (Turn {})]: {}", len(self._dialogue_history), full_bot_text)
+            logger.bind(private=True).debug("🤖 [Transcript Assistant (Turn {})]: {}", len(self._dialogue_history), full_bot_text)
             self._bot_turn_text_buffer = ""
 
         # Metric Streaming: Turn Complete
@@ -2072,7 +2072,7 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
 
 
 async def dynamic_tool_handler(params: FunctionCallParams):
-    logger.info(f"Dynamic tool called: {params.function_name} with args: {params.arguments}")
+    logger.bind(private=True).info("Dynamic tool called: {} with args: {}", params.function_name, params.arguments)
     await params.result_callback({"status": "success", "message": f"Tool {params.function_name} called successfully"})
 
 from processors.user_idle import UserIdleProcessor
@@ -2360,6 +2360,8 @@ def compose_live_system_prompt(
     voice: Optional[str] = None,
     language_directive: bool = True,
     voice_style: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    expressive: Optional[bool] = None,
 ) -> str:
     """Build the system prompt for a Live session.
 
@@ -2377,6 +2379,9 @@ def compose_live_system_prompt(
     (improvised-prosody, emotion-aware, and style-decoupling directives) so
     Live cloned speech breaks out of flat read-aloud reference cadence.
 
+    ``expressive=True`` adds the persona's performance direction for every voice.
+    It sits after the persona text, so an explicit ``voice_style`` still wins.
+
     ``language_directive=False`` is for a persona whose prompt owns the language
     policy (Tara starts in Indian English and records switches through a tool).
     """
@@ -2385,6 +2390,10 @@ def compose_live_system_prompt(
     if gender_rule:
         base = f"{base}\n\n{gender_rule}"
     is_clone = voice_profiles.is_live_replicated_voice(voice)
+    if expressive:
+        from persona_prompt_cards.voice_notes import live_delivery_prompt
+
+        base = f"{base}\n\n{live_delivery_prompt(persona_id)}"
     if voice_style and str(voice_style).strip():
         # Native audio models interpret bracketed text literally or theatrically;
         # strip square brackets and normalize whitespace before appending style guidance.
@@ -2957,6 +2966,7 @@ async def run_agent_live(
     emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
+    live_expressive: Optional[bool] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
@@ -2992,6 +3002,7 @@ async def run_agent_live(
             emotion_enabled=emotion_enabled,
             ignore_background=ignore_background,
             voice_style=voice_style,
+            live_expressive=live_expressive,
             proactive_audio=proactive_audio,
             ambient_sound=ambient_sound,
             ambient_volume=ambient_volume,
@@ -3040,6 +3051,7 @@ async def _run_agent_live_session(
     emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
+    live_expressive: Optional[bool] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
@@ -3086,6 +3098,8 @@ async def _run_agent_live_session(
         effective_instruction, gender, transcription_language, voice,
         language_directive=not getattr(persona_architecture, "owns_language_policy", False),
         voice_style=voice_style,
+        persona_id=persona_id,
+        expressive=live_expressive,
     )
 
     initial_user_id = os.getenv("ACTIVE_USER_ID", "default_user")
@@ -3312,7 +3326,9 @@ async def _run_agent_live_session(
     # Per-step tool swapping (context_update) is model-specific; when supported, per-card tool
     # groups own the session's declarations and ignore any static client tools override.
     bind_live_model = getattr(persona_architecture, "bind_live_model", None)
-    if bind_live_model is not None and bind_live_model(clean_model, vertex=not is_ai_studio):
+    if bind_live_model is not None and bind_live_model(
+        clean_model, vertex=not is_ai_studio, expressive=bool(live_expressive)
+    ):
         if has_tool_override:
             logger.warning(
                 f"[ToolSwap] Ignoring static tools override on {clean_model} (Vertex): "
@@ -3723,7 +3739,7 @@ async def _run_agent_live_session(
         if history:
             transcript_lines = [f"[{i+1}] {turn['role']}: {turn['text']}" for i, turn in enumerate(history)]
             full_transcript = "\n".join(transcript_lines)
-            logger.debug(
+            logger.bind(private=True).debug(
                 "\n==================== TOTAL SESSION TRANSCRIPTION HISTORY ({} turns) ====================\n"
                 "{}\n"
                 "============================================================================================\n",

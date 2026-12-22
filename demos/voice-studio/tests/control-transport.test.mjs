@@ -68,6 +68,7 @@ const TRANSPORT = {
   ttsPitch:                 { live: null,                         cascade: 'query:tts_pitch',             probe: 'Low' },
   ttsPaceLabel:             { live: null,                         cascade: 'query:tts_pace_label',        probe: 'Brisk' },
   ttsVoicePrompt:           { live: null,                         cascade: 'query:tts_voice_prompt',      probe: 'Speak with a calm studio tone.' },
+  ttsExpressive:            { live: null,                         cascade: 'query:tts_expressive',        probe: false, requires: { ttsModel: 'gemini-3.8-flash-lite-tts' } },
 
   // Gemini 3.8 Live Avatar controls (default OFF; custom portrait rides in POST body only)
   avatarEnabled:            { live: 'query:avatar_enabled',       cascade: null,                          probe: true },
@@ -85,6 +86,7 @@ const TRANSPORT = {
   denoiser:                 { live: 'query:denoiser',             cascade: 'query:denoiser',              probe: 'dpdfnet', requires: { noiseLane: 'split' } },
 
   // Gemini 4 Live vocal delivery style & proactive audio controls
+  liveExpressive:           { live: 'query:live_expressive',      cascade: null,                          probe: false },
   voiceStyle:               { live: 'query:voice_style',          cascade: null,                          probe: 'Warm and neutral delivery', requires: { model: 'gemini-4-live' } },
   proactiveAudio:           { live: 'query:proactive_audio',      cascade: null,                          probe: true, requires: { model: 'gemini-4-live' } },
 

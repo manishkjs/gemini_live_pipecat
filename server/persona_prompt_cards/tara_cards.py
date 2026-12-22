@@ -408,7 +408,9 @@ def get_tara_root_system_instruction() -> str:
     return _fill("\n\n".join([_CORE_SI, _UPDATES_AS_MESSAGES, START, footer]))
 
 
-def get_tara_live_system_instruction(step_text: str, greeting: bool = False) -> str:
+def get_tara_live_system_instruction(
+    step_text: str, greeting: bool = False, *, expressive: bool = False
+) -> str:
     """The instruction a ``context_update`` session holds: complete on its own.
 
     ``step_text`` is ``format_tara_prompt_card(..., for_instruction=True)``: the card, the live
@@ -418,7 +420,13 @@ def get_tara_live_system_instruction(step_text: str, greeting: bool = False) -> 
     the greeting instead of the in-call line.
     """
     opening = START if greeting else IN_CALL
-    return _fill("\n\n".join([_CORE_SI, _UPDATES_IN_INSTRUCTION, opening, STEP_MARKER + step_text]))
+    sections = [_CORE_SI, _UPDATES_IN_INSTRUCTION, opening]
+    if expressive:
+        from persona_prompt_cards.voice_notes import live_delivery_prompt
+
+        sections.append(live_delivery_prompt("travel-concierge"))
+    sections.append(STEP_MARKER + step_text)
+    return _fill("\n\n".join(sections))
 
 
 def get_tara_monolithic_system_instruction() -> str:

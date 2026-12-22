@@ -1288,7 +1288,7 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                     self._insert_committed_message(head.context.messages, head.message)
                     self._unanswered_addressed_turn = True
                     self._last_addressed_context = head.context
-                    logger.info(
+                    logger.bind(private=True).info(
                         "[CascadeBackgroundGate] Responding (p_asst={:.2f}, p_bg={:.2f}, latency={}ms, reason={}, text={!r}).",
                         decision.addressed_probability,
                         decision.background_probability,
@@ -1298,7 +1298,7 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                     )
                 else:
                     self._finish_ignored_turn(head.turn_origin)
-                    logger.info(
+                    logger.bind(private=True).info(
                         "[CascadeBackgroundGate] Ignored background turn (p_asst={:.2f}, p_bg={:.2f}, latency={}ms, reason={}, text={!r}).",
                         decision.addressed_probability,
                         decision.background_probability,

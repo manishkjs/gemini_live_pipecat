@@ -1553,6 +1553,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         tts_pitch: Optional[str] = None,
         tts_pace: Optional[float] = None,
         tts_pace_label: Optional[str] = None,
+        tts_expressive: Optional[bool] = None,
         voice_key: Optional[str] = None,
         init_client: bool = True,
         **kwargs,
@@ -1607,8 +1608,12 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
         # constant session baseline ("calm, conversational"). Replicated voice clones (voicekey_)
         # default to a warm, natural phone-call baseline so both flash and lite avoid flat
         # read-aloud prosody while keeping multi-turn pitch drift under 1 semitone.
-        self._use_speech_style = tts_script.use_speech_style()
-        self._use_vocal_tags = tts_script.use_vocal_tags()
+        self._use_speech_style = (
+            tts_script.use_speech_style() if tts_expressive is None else bool(tts_expressive)
+        )
+        self._use_vocal_tags = (
+            tts_script.use_vocal_tags() if tts_expressive is None else bool(tts_expressive)
+        )
         raw_lite_baseline = os.getenv("GEMINI_38_LITE_BASELINE_STYLE", "calm, conversational").strip()
         self._lite_baseline_style = (
             None if raw_lite_baseline.lower() in ("", "none", "off", "0", "false") else raw_lite_baseline
@@ -1628,6 +1633,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             self._text_aggregator = tts_script.MinWordsSentenceAggregator(
                 min_words=5,
                 lead_sentences=lead_sentences,
+                lead_clause_words=_parse_nonneg_int_env("GEMINI_38_TTS_LEAD_CLAUSE_WORDS", 6),
                 aggregation_type=self._text_aggregation_mode,
             )
         if not init_client:
@@ -1951,7 +1957,7 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             spoken = sanitized
         if not spoken:
             self._pending_tags = tts_script.extract_vocal_tags(combined) if use_tags else ""
-            logger.debug(f"{self}: Skipping non-spoken fragment [{text!r}] (pending_tags={self._pending_tags!r})")
+            logger.debug(f"{self}: Skipping non-spoken fragment (pending_tags={self._pending_tags!r})")
             return
         self._pending_tags = ""
         clean_text = " ".join(segment for _, segment in spoken)
@@ -1966,8 +1972,12 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
             langs = [l.strip() for l in lang_code.split(",")]
             hi_lang = next((l for l in langs if "hi" in l.lower()), None)
             lang_code = hi_lang if hi_lang else langs[0]
-        cache_eligible = is_gemini_38 and not use_speech_style and len(spoken) == 1
-        cache_style = self._resolve_gemini_38_baseline_style() if (cache_eligible and hasattr(self, "_resolve_gemini_38_baseline_style")) else ""
+        cache_eligible = is_gemini_38 and len(spoken) == 1
+        cache_style: Optional[str] = ""
+        if cache_eligible and use_speech_style:
+            cache_style = self._build_speech_metadata_style(lang_code, spoken[0][0])
+        elif cache_eligible and hasattr(self, "_resolve_gemini_38_baseline_style"):
+            cache_style = self._resolve_gemini_38_baseline_style()
         if cache_eligible and prepare_short is not None:
             clean_text, cache_style_str = prepare_short(clean_text, cache_style or "")
             cache_style = cache_style_str or None
@@ -1999,7 +2009,10 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
 
         is_aistudio = getattr(self, "_is_aistudio", False)
         cost_provider = getattr(self, "_cost_provider", "gemini" if is_aistudio else "vertex")
-        logger.debug(f"{self}: Generating TTS [{clean_text}] with model={self._settings.model} aistudio={is_aistudio}")
+        logger.debug(
+            f"{self}: Generating TTS ({tts_script.spoken_word_count(clean_text)} words) "
+            f"with model={self._settings.model} aistudio={is_aistudio}"
+        )
         meter = getattr(self, "_cascade_meter", None)
         cost_key = meter.begin("tts", self._settings.model, cost_provider, self._cost_region) if meter else None
         completed = False
@@ -2021,10 +2034,9 @@ class CustomVertexGeminiTTSService(TurnOriginMixin, GeminiTTSService):
                     speech_config=speech_config,
                 )
                 directed = [(segment, self._build_speech_metadata_style(lang_code, d)) for d, segment in spoken]
-                if is_gemini_38 and use_speech_style and len(directed) == 1 and prepare_short is not None:
-                    seg_t, seg_s = prepare_short(directed[0][0], directed[0][1] or "")
-                    directed = [(seg_t, seg_s)]
-                    clean_text = seg_t
+                if cache_eligible and use_speech_style:
+                    # Same text and style as the cache key prepared above.
+                    directed = [(clean_text, cache_style or "")]
                 if is_gemini_38 and not use_speech_style:
                     constant_style = cache_style if cache_eligible else self._resolve_gemini_38_baseline_style()
                     if constant_style and hasattr(types, "SpeechMetadata"):
@@ -2353,6 +2365,7 @@ class VertexBidiGeminiTTSService(CustomVertexGeminiTTSService):
         self._text_aggregator = tts_script.MinWordsSentenceAggregator(
             min_words=3,
             lead_sentences=lead_sentences,
+            lead_clause_words=_parse_nonneg_int_env("GEMINI_38_TTS_LEAD_CLAUSE_WORDS", 6),
             aggregation_type=self._text_aggregation_mode,
         )
 
@@ -3203,7 +3216,7 @@ class TranscriptionBroadcaster(FrameProcessor):
         # Never send "": the studio reads an empty transcription as "clear the partial".
         if not text:
             return
-        logger.debug("TranscriptionBroadcaster [{}]: {}", self.participant, text)
+        logger.bind(private=True).debug("TranscriptionBroadcaster [{}]: {}", self.participant, text)
         data = {
             'type': 'transcription',
             'participant': self.participant,
@@ -3375,6 +3388,7 @@ def compose_cascade_system_prompt(
     skip_stt: bool = False,
     language: Optional[str] = None,
     language_directive: bool = True,
+    tts_expressive: Optional[bool] = None,
 ) -> str:
     """Build the system prompt for a Cascade session without mutating caller prompts.
 
@@ -3389,7 +3403,7 @@ def compose_cascade_system_prompt(
         gender = voice_profiles.voice_gender(tts_voice) or "female"
         final_system_instruction = SYSTEM_PROMPT.replace("female", gender)
 
-    speech_prompt = tts_script.speech_prompt_for(clean_tts_model, persona_id)
+    speech_prompt = tts_script.speech_prompt_for(clean_tts_model, persona_id, expressive=tts_expressive)
     if speech_prompt:
         final_system_instruction += "\n\n" + speech_prompt
     gender_rule = tts_script.voice_gender_rule(tts_voice)
@@ -3423,6 +3437,7 @@ async def run_agent(
     tts_accent: Optional[str] = None,
     tts_pitch: Optional[str] = None,
     tts_pace_label: Optional[str] = None,
+    tts_expressive: Optional[bool] = None,
     system_instruction: Optional[str] = None,
     tools: Optional[str] = None,
     skip_stt: bool = False,
@@ -3541,6 +3556,7 @@ async def run_agent(
         skip_stt=skip_stt,
         language=stt_language,
         language_directive=not getattr(persona_architecture, "owns_language_policy", False),
+        tts_expressive=tts_expressive,
     )
 
     is_aistudio_llm = "aistudio" in clean_llm_model or clean_llm_model == "gemma-4-26b-a4b-it"
@@ -3678,6 +3694,7 @@ async def run_agent(
             tts_pitch=tts_pitch,
             tts_pace=tts_pace,
             tts_pace_label=tts_pace_label,
+            tts_expressive=tts_expressive,
             voice_key=gemini_voice_key,
             text_transforms=[
                 (

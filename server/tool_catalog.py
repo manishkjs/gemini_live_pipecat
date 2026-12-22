@@ -190,7 +190,7 @@ async def get_current_time_handler(params: Any) -> None:
 async def dynamic_tool_handler(params: Any) -> None:
     from loguru import logger
 
-    logger.info(f"Dynamic tool called: {params.function_name} with args: {params.arguments}")
+    logger.bind(private=True).info("Dynamic tool called: {} with args: {}", params.function_name, params.arguments)
     await params.result_callback(
         {"status": "success", "message": f"Tool {params.function_name} called successfully"}
     )

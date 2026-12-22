@@ -830,6 +830,51 @@ class TestCascadePromptAndToolParity(unittest.TestCase):
                     self.assertEqual(msg["type"], "websocket.close")
             self.assertIs(captured_kwargs.get("ignore_background"), True)
 
+    def test_connect_and_ws_propagate_and_validate_tts_expressive(self):
+        bad_body = self.client.post(
+            "/connect?session_id=expr_bad_body&bot_type=tts-llm-stt",
+            json={"tts_expressive": "yes"},
+        )
+        self.assertEqual(bad_body.status_code, 400)
+        self.assertIn("Invalid tts_expressive", bad_body.json()["detail"])
+
+        bad_query = self.client.post(
+            "/connect?session_id=expr_bad_q&bot_type=tts-llm-stt&tts_expressive=maybe",
+            json={},
+        )
+        self.assertEqual(bad_query.status_code, 400)
+        self.assertIn("Invalid tts_expressive", bad_query.json()["detail"])
+
+        from unittest.mock import patch
+
+        for idx, (query_suffix, body, expected_ws_sub, expected_kwarg) in enumerate((
+            ("&tts_expressive=true", {}, "tts_expressive=true", True),
+            ("", {"tts_expressive": False}, "tts_expressive=false", False),
+            ("", {}, None, None),
+        )):
+            ok = self.client.post(
+                f"/connect?session_id=expr_ok_{idx}&bot_type=tts-llm-stt{query_suffix}",
+                json=body,
+            )
+            self.assertEqual(ok.status_code, 200)
+            ws_url = ok.json()["ws_url"]
+            if expected_ws_sub is None:
+                self.assertNotIn("tts_expressive", ws_url)
+            else:
+                self.assertIn(expected_ws_sub, ws_url)
+            ws_path = "/ws?" + ws_url.split("/ws?", 1)[1]
+            captured_kwargs: dict = {}
+
+            async def fake_runner(websocket, **kwargs):
+                captured_kwargs.update(kwargs)
+                await websocket.close()
+
+            with patch("server.load_pipeline", return_value=fake_runner):
+                with self.client.websocket_connect(ws_path) as ws:
+                    msg = ws.receive()
+                    self.assertEqual(msg["type"], "websocket.close")
+            self.assertIs(captured_kwargs.get("tts_expressive"), expected_kwarg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -448,6 +448,42 @@ class SessionStore:
                 return empty
             return {f: record.pop(f, None) for f in empty}
 
+    def claim(self, session_id: Optional[str], join: Optional[str]) -> Optional[Dict[str, Optional[str]]]:
+        """Consume a single-use join token and return its handoff, or ``None`` if invalid."""
+        if not session_id or not isinstance(join, str) or not join.isascii():
+            return None
+        shared = self._shared
+        if shared is None:
+            return self.take_handoff(session_id) if self.consume_join(session_id, join) else None
+        remote: Optional[Dict[str, Any]] = None
+        claim_with_record = getattr(shared, "claim_session_with_record", None)
+        if claim_with_record is not None:
+            handoff, remote = claim_with_record(session_id, join)
+        else:
+            handoff = shared.claim_session(session_id, join)
+        with self._lock:
+            record = self._sessions.get(session_id)
+            if record is not None:
+                record["join"] = None
+                if handoff is not None:
+                    record["_handoff_cleared"] = True
+        if handoff is not None and record is None:
+            # The /connect request was served by another instance. Reuse the record from
+            # claim_session_with_record (no extra RPC); if a custom store lacked it, cache
+            # best-effort so a transient read error never kills an already-claimed session.
+            if remote is None:
+                try:
+                    remote = shared.get_session(session_id)
+                except Exception:
+                    remote = None
+            if remote is not None:
+                with self._lock:
+                    cached = self._cache_remote_locked(session_id, remote, self._now())
+                    if cached is not None:
+                        cached["join"] = None
+                        cached["_handoff_cleared"] = True
+        return handoff
+
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
@@ -505,6 +541,10 @@ def authorized(session_id, token):
 
 def consume_join(session_id, join):
     return _default_store.consume_join(session_id, join)
+
+
+def claim(session_id, join):
+    return _default_store.claim(session_id, join)
 
 
 def open_anonymous_connection(session_id):

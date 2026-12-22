@@ -20,7 +20,7 @@ import {
   type VobizCallSession,
   type VobizStatusResponse,
 } from "@/lib/vobiz-telephony";
-import { resolveNoiseLane } from "@/lib/voice-session";
+import { resolveNoiseLane, supportsGemini38LibraryVoices } from "@/lib/voice-session";
 import {
   CloseIcon,
   ExternalLinkIcon,
@@ -255,8 +255,14 @@ export default function VobizCallDialog({ open, onClose, studio }: VobizCallDial
       model: activeModel,
       voice: settings.voice,
       ...(isCascade
-        ? { stt_model: settings.sttModel, tts_model: settings.ttsModel }
-        : {}),
+        ? {
+            stt_model: settings.sttModel,
+            tts_model: settings.ttsModel,
+            ...(supportsGemini38LibraryVoices(settings.ttsModel)
+              ? { expressive: settings.ttsExpressive ?? true }
+              : {}),
+          }
+        : { expressive: settings.liveExpressive ?? true }),
       ambient_sound: settings.ambientSound ?? "office",
       ambient_volume: settings.ambientVolume ?? 0.1,
       ambient_typing_on_tools: settings.ambientTypingOnTools ?? true,

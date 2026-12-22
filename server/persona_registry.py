@@ -835,6 +835,7 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
         self.swapper = None
         #: The live SI the last setup message carried (None: the default greeting SI).
         self._setup_instruction: Optional[str] = None
+        self._live_expressive: bool = False
 
     @property
     def engine(self):
@@ -859,10 +860,11 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
 
     # -- tools ---------------------------------------------------------------
 
-    def bind_live_model(self, model: Optional[str], vertex: bool) -> bool:
+    def bind_live_model(self, model: Optional[str], vertex: bool, *, expressive: bool = False) -> bool:
         """Turn per-card tool swapping on when the session's model honours it."""
         from live_tool_swapper import LiveToolSwapper, supports_context_update
         from persona_tools.travel_booking import TOOL_GROUP_BY_CARD, wire_declarations
+        self._live_expressive = bool(expressive)
         if not supports_context_update(model, vertex):
             self.swapper = None
             return False
@@ -1017,7 +1019,9 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
         instruction = frame.get("instruction")
         from persona_prompt_cards.tara_cards import STEP_MARKER
         dynamic = instruction.partition(STEP_MARKER)[2] if instruction else None
-        logger.info(trace.context_update(self.swapper.frames, tools, instruction, dynamic, card_changed))
+        logger.bind(private=True).info(
+            trace.context_update(self.swapper.frames, tools, instruction, dynamic, card_changed)
+        )
 
     @staticmethod
     def _point_at_instruction(result: Dict[str, Any], card: int) -> Dict[str, Any]:
@@ -1041,7 +1045,7 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
             return None
         from persona_prompt_cards.tara_cards import get_tara_live_system_instruction
         step = self.engine.build_card(for_instruction=True)
-        return get_tara_live_system_instruction(step, greeting=card == 1)
+        return get_tara_live_system_instruction(step, greeting=card == 1, expressive=self._live_expressive)
 
     async def _refresh_live_instruction(self, llm: Any) -> bool:
         """Send the live system instruction (tools unchanged). True when the session holds it."""
@@ -1092,7 +1096,7 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
         from loguru import logger
         from persona_prompt_cards.tara_cards import render_session_state
         from persona_tools import tara_trace as trace
-        logger.info(trace.tool_call(name, args))
+        logger.bind(private=True).info(trace.tool_call(name, args))
         async with self._lock:
             before = self.engine.active_card
             step_before = self.engine.state.step
@@ -1104,7 +1108,7 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
                 result = self.engine.failure(name)
             after = self.engine.active_card
             state_after = trace.state_lines(render_session_state(self.engine.state.snapshot()))
-            logger.info(trace.session_state((before, after), (step_before, self.engine.state.step),
+            logger.bind(private=True).info(trace.session_state((before, after), (step_before, self.engine.state.step),
                                             trace.state_changes(state_before, state_after)))
             instruction = self._live_instruction()
             frames = self.swapper.frames if self.swapper is not None else 0
@@ -1116,7 +1120,7 @@ class TaraTravelConciergeArchitecture(BasePersonaArchitecture):
             self._trace_frame(frames, after != before)
             if instruction is not None and self.swapper.instruction == instruction and "prompt_card" in result:
                 result = self._point_at_instruction(result, after)
-        logger.info(trace.tool_result(name, result))
+        logger.bind(private=True).info(trace.tool_result(name, result))
         if tools is not None:
             await self._announce_card(after, tools)
         else:

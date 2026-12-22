@@ -59,6 +59,38 @@ _TAG_ALIASES = {
     "pause": "short pause",
 }
 
+# (laughs), *sighs softly*: LLMs slip into script notation, which TTS reads aloud.
+# Restrict to unambiguous stage-direction forms (inflected verbs / multi-word cues) and
+# single-asterisk *cue* or parenthesized (cue) so bold words like **breath** or **Pause**
+# are never stripped from speech or transcripts.
+_AMBIGUOUS_WRITTEN_WORDS = frozenset(
+    {
+        "breath",
+        "pause",
+        "short pause",
+        "long pause",
+        "cry",
+        "cough",
+        "laugh",
+        "sigh",
+        "pant",
+        "pants",
+        "exhale",
+        "sob",
+        "sneeze",
+    }
+)
+_CUE_WORDS = "|".join(
+    sorted(
+        (re.escape(w) for w in (VOCAL_TAGS | _TAG_ALIASES.keys()) - _AMBIGUOUS_WRITTEN_WORDS),
+        key=len,
+        reverse=True,
+    )
+)
+_WRITTEN_CUE = re.compile(
+    rf"\(\s*({_CUE_WORDS})(?:\s+[a-z]+ly)?\s*\)|(?<!\*)\*(?!\*)\s*({_CUE_WORDS})(?:\s+[a-z]+ly)?\s*\*(?!\*)",
+    re.I,
+)
 _ANGLE_TAG = re.compile(r"<\s*([a-zA-Z][a-zA-Z \-]{0,30}?)\s*>")
 _PIPE_BACKCHANNEL = re.compile(r"\|[^|\n]{1,40}\|")
 _BRACKETED = re.compile(r"\[[^\]]*\]")
@@ -279,6 +311,9 @@ def spoken_word_count(text: str) -> int:
     return sum(1 for token in display_text(cleaned).split() if any(ch.isalnum() for ch in token))
 
 
+_CLAUSE_BREAKS = frozenset(",;:—–")
+
+
 class MinWordsSentenceAggregator(SimpleTextAggregator):
     """Sentence aggregator that synthesizes normal Cascade replies in a single 3.8 TTS call.
 
@@ -290,10 +325,22 @@ class MinWordsSentenceAggregator(SimpleTextAggregator):
     (``LLMFullResponseEndFrame``), while unusually long replies flush once
     ``max_hold_words`` spoken words accumulate (staying well below the ~1,745-byte
     internal server chunk boundary).
+
+    ``lead_clause_words`` lets a reply's very first piece end at a clause break
+    ("Namaste ji, main Meera bol rahi hoon, | ...") once that many words are ready,
+    so a long opening sentence does not hold the whole reply back.
     """
 
-    def __init__(self, min_words: int = 4, lead_sentences: int = 0, max_hold_words: int = 80, **kwargs):
+    def __init__(
+        self,
+        min_words: int = 4,
+        lead_sentences: int = 0,
+        max_hold_words: int = 80,
+        lead_clause_words: int = 0,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
+        self._lead_clause_words = lead_clause_words
         self._min_words = min_words
         self._lead_sentences = lead_sentences
         self._max_hold_words = max_hold_words
@@ -312,7 +359,7 @@ class MinWordsSentenceAggregator(SimpleTextAggregator):
             char, protected_end=protected_end
         )
         if result is None:
-            return None
+            return self._take_lead_clause(char)
         combined = f"{self._held} {result.text}".strip() if self._held else result.text
         words = spoken_word_count(combined)
         if _OPEN_FRAGMENT.search(combined) or words < self._min_words:
@@ -325,6 +372,23 @@ class MinWordsSentenceAggregator(SimpleTextAggregator):
         self._held = ""
         self._released += 1
         return Aggregation(text=combined, type=result.type)
+
+    def _take_lead_clause(self, char: str) -> Aggregation | None:
+        """Release the reply's first long clause as soon as the space after its comma arrives."""
+        if self._released or not self._lead_sentences or not self._lead_clause_words or char != " ":
+            return None
+        if len(self._text) < 2 or self._text[-2] not in _CLAUSE_BREAKS:
+            return None
+        combined = f"{self._held} {self._text}".strip() if self._held else self._text.strip()
+        if (
+            _OPEN_FRAGMENT.search(combined)
+            or combined.count("**") % 2 != 0
+            or spoken_word_count(combined) < self._lead_clause_words
+        ):
+            return None
+        self._held = self._text = ""
+        self._released += 1
+        return Aggregation(text=combined, type=TextType.SENTENCE)
 
     async def flush(self) -> Aggregation | None:
         held, self._held = self._held, ""
@@ -366,6 +430,7 @@ class Gemini38TextFilter(BaseTextFilter):
 
         staged = _PIPE_BACKCHANNEL.sub(" ", text or "")
         staged = _DIRECTION.sub(lambda m: keep(f"[[{m.group(1).strip()}]]"), staged)
+        staged = _WRITTEN_CUE.sub(lambda m: f"<{m.group(1) or m.group(2)}>", staged)
         staged = _ANGLE_TAG.sub(protect_tag, staged)
         staged = re.sub(r"</?[a-zA-Z][^>]*>", " ", staged)
         filtered = await strip_markdown(staged, TextType.SENTENCE)
@@ -377,6 +442,7 @@ def display_text(text: str) -> str:
     """Transcript text for humans: performance markup removed."""
     t = _DIRECTION.sub(" ", text or "")
     t = _PIPE_BACKCHANNEL.sub(" ", t)
+    t = _WRITTEN_CUE.sub(" ", t)
     t = _ANGLE_TAG.sub(" ", t)
     return _SPACES.sub(" ", t).strip()
 
@@ -387,6 +453,8 @@ _MARKUP = {
     "[": (re.compile(r"\[\[?[^\[\]]{0,200}\]\]?"), re.compile(r"\[\[?[^\[\]]{0,200}\]?")),
     "<": (_ANGLE_TAG, re.compile(r"<\s*(?:[a-zA-Z][a-zA-Z \-]{0,30}\s*)?")),
     "|": (_PIPE_BACKCHANNEL, re.compile(r"\|[^|\n]{0,40}")),
+    "(": (_WRITTEN_CUE, re.compile(r"\(\s*(?:[a-zA-Z][a-zA-Z \-]{0,30}\s*)?")),
+    "*": (_WRITTEN_CUE, re.compile(r"\*\s*(?:[a-zA-Z][a-zA-Z \-]{0,30}\s*)?")),
 }
 _NO_SPACE_BEFORE = frozenset(".,!?;:…।")
 
@@ -429,10 +497,29 @@ class TranscriptStream:
         i = 0
         while i < len(text):
             ch = text[i]
+            if ch == "*":
+                # Multi-asterisk spans (**, ***) are markdown emphasis, never single-* cues.
+                if self._word.endswith("*") or (i + 1 < len(text) and text[i + 1] == "*"):
+                    j = i
+                    while j < len(text) and text[j] == "*":
+                        j += 1
+                    if not self._word:
+                        owed = self._gap if self._started else ""
+                        self._word, self._gap, self._started = owed, "", True
+                    self._word += text[i:j]
+                    i = j
+                    continue
+                if not final and i + 1 == len(text):
+                    self._held = text[i:]
+                    break
             if ch in _MARKUP:
                 whole, prefix = _MARKUP[ch]
                 construct = whole.match(text, i)
                 if construct:
+                    if not final and ch == "*" and construct.end() == len(text):
+                        # Wait one character to ensure the closing '*' is not part of '**'.
+                        self._held = text[i:]
+                        break
                     self._space(out, newline=False)
                     i = construct.end()
                     continue
@@ -440,7 +527,7 @@ class TranscriptStream:
                     if not final:
                         self._held = text[i:]
                         break
-                    if ch != "|":
+                    if ch in "[<":
                         break  # an unclosed [direction or <tag at the end is never shown
             if ch in "[]|":
                 pass  # a stray bracket or pipe is markup residue, not words
