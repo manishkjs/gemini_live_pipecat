@@ -20,7 +20,10 @@ from live_config import (
     DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
     MAX_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
     MIN_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    build_live_billing_labels,
     normalize_context_compression_trigger_tokens,
+    normalize_live_custom_vocabulary,
+    resolve_live_turn_coverage,
 )
 from turn_telemetry import TurnTracker
 from processors.turn_telemetry import TurnBoundaryProcessor, TurnOriginMixin, ServerAudioTimingProcessor
@@ -157,7 +160,8 @@ _NON_MEDIA_PROTOCOL_HINTS = (
     "realtime_input", "activity_start", "activity_end", "unpaired",
     "client_content", "tool_response", "function_call", "function_response",
     "history_config", "blocking", "scheduling", "turn_complete",
-    "session_resumption",
+    "session_resumption", "turn_coverage", "turncoverage",
+    "custom_vocabulary", "customvocabulary",
 )
 _MEDIA_HINTS = {
     "avatar": ("avatar", "image"),
@@ -197,6 +201,37 @@ def classify_custom_media_rejection(
     if named:
         return named & configured
     return set() if require_explicit_match else configured
+
+
+_LABELS_REJECTION_RE = re.compile(
+    r"\b(?:setup|bidigeneratecontentsetup)\.labels\b"
+    r"|(?:unknown|invalid|unsupported|unrecognized|disallowed|unexpected)"
+    r"\s+(?:(?:name|field|parameter|argument|key|value)\s*)?[:'\"`]?\s*\blabels?\b"
+    r"|\blabels?\s+(?:parameter\b|(?:key|value)\b"
+    r"|(?:is|are)\s+(?:not\s+supported|unsupported|not\s+allowed|invalid|disallowed|forbidden)\b)"
+    r"|['\"`]labels['\"`]"
+)
+
+
+def classify_live_opt_rejection(
+    error: BaseException,
+    *,
+    turn_coverage: bool = False,
+    custom_vocabulary: bool = False,
+    labels: bool = False,
+) -> set[str]:
+    """Return optional Live setup fields explicitly named as unsupported/invalid by ``error``."""
+    detail = _rejection_detail(error).lower()
+    if not detail or any(hint in detail for hint in _OUTAGE_HINTS):
+        return set()
+    rejected: set[str] = set()
+    if turn_coverage and ("turn_coverage" in detail or "turncoverage" in detail):
+        rejected.add("turn_coverage")
+    if custom_vocabulary and ("custom_vocabulary" in detail or "customvocabulary" in detail):
+        rejected.add("custom_vocabulary")
+    if labels and _LABELS_REJECTION_RE.search(detail):
+        rejected.add("labels")
+    return rejected
 
 
 def _rejection_detail(error: BaseException) -> str:
@@ -1613,7 +1648,8 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         lang_code = getattr(self, "_language_code", None) or "en-US"
         transcription_lang_code = getattr(self, "_transcription_language_code", None) or lang_code
         architecture = getattr(self, "persona_architecture", None)
-        if isinstance(self, GeminiLiveVertexLLMService):
+        is_vertex = isinstance(self, GeminiLiveVertexLLMService)
+        if is_vertex:
             # Transcription language pinning is Vertex AI Enterprise only.
             from google.genai.types import AudioTranscriptionConfig
             codes = live_transcription_language_codes(
@@ -1657,10 +1693,13 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         while True:
             self._session_ready_for_media_check = False
             attempt = config.model_copy(deep=True)
+            self._apply_live_optimizations(attempt, is_vertex=is_vertex)
             self._apply_custom_media(attempt, lang_code)
             try:
                 return await super()._connection_task_handler(attempt)
             except Exception as error:
+                if self._reject_live_optimizations(error):
+                    continue
                 if not self._reject_custom_media(error):
                     raise
 
@@ -1673,6 +1712,12 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         self._activity_window_open_session = None
         self._activity_start_sent_for_turn = False
         self._activity_end_sent_for_turn = False
+        if not was_ready and self._reject_live_optimizations(error):
+            # Shedding an explicitly rejected optional setup field is strictly monotonic
+            # (bounded to at most 3 fields), so retry without burning Pipecat's
+            # MAX_CONSECUTIVE_FAILURES = 3 budget (leaving all 3 slots for custom media
+            # fallback and transient errors).
+            return True
         self._reject_custom_media(error, require_explicit_match=was_ready)
         return await super()._handle_connection_error(error)
 
@@ -1682,6 +1727,70 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         self._activity_start_sent_for_turn = False
         self._activity_end_sent_for_turn = False
         return await super()._disconnect()
+
+    def _apply_live_optimizations(self, config, *, is_vertex: bool) -> None:
+        """Apply optional Gemini Live setup optimizations (turn_coverage, custom_vocabulary, labels)."""
+        disabled = getattr(self, "_disabled_live_opts", None)
+        if not isinstance(disabled, set):
+            disabled = set()
+            self._disabled_live_opts = disabled
+
+        self._active_live_opts = set()
+
+        if "turn_coverage" not in disabled:
+            tc_name = resolve_live_turn_coverage()
+            if tc_name:
+                from google.genai.types import RealtimeInputConfig, TurnCoverage
+
+                ric = getattr(config, "realtime_input_config", None)
+                if ric is None:
+                    config.realtime_input_config = RealtimeInputConfig(
+                        turn_coverage=TurnCoverage(tc_name)
+                    )
+                    self._active_live_opts.add("turn_coverage")
+                elif getattr(ric, "turn_coverage", None) is None:
+                    ric.turn_coverage = TurnCoverage(tc_name)
+                    self._active_live_opts.add("turn_coverage")
+
+        if is_vertex and "custom_vocabulary" not in disabled:
+            vocab = getattr(self, "_live_custom_vocabulary", None)
+            in_tx = getattr(config, "input_audio_transcription", None)
+            if vocab and in_tx is not None and not getattr(in_tx, "custom_vocabulary", None):
+                in_tx.custom_vocabulary = list(vocab)
+                self._active_live_opts.add("custom_vocabulary")
+
+        if is_vertex and "labels" not in disabled:
+            # LiveConnectConfig.labels is documented for Vertex AI / GEAP billing and reporting.
+            labels = getattr(self, "_live_billing_labels", None)
+            if labels and getattr(config, "labels", None) is None:
+                config.labels = dict(labels)
+                self._active_live_opts.add("labels")
+
+    def _reject_live_optimizations(self, error) -> set[str]:
+        """Disable any newly rejected optional Live setup field named by ``error``."""
+        active = getattr(self, "_active_live_opts", None)
+        if not active:
+            return set()
+        disabled = getattr(self, "_disabled_live_opts", None)
+        if not isinstance(disabled, set):
+            disabled = set()
+            self._disabled_live_opts = disabled
+        rejected = classify_live_opt_rejection(
+            error,
+            turn_coverage="turn_coverage" in active and "turn_coverage" not in disabled,
+            custom_vocabulary="custom_vocabulary" in active and "custom_vocabulary" not in disabled,
+            labels="labels" in active and "labels" not in disabled,
+        )
+        newly_rejected = rejected - disabled
+        if newly_rejected:
+            disabled.update(newly_rejected)
+            active.difference_update(newly_rejected)
+            logger.warning(
+                "⚙️ [Live Setup] Backend rejected optional field(s) {}; retrying without them ({})",
+                sorted(newly_rejected),
+                _rejection_detail(error),
+            )
+        return newly_rejected
 
     def _apply_custom_media(self, config, lang_code):
         self._apply_custom_voice(config, lang_code)
@@ -3362,6 +3471,12 @@ async def _run_agent_live_session(
     # completed user transcript can update persona telemetry without a tool.
     llm.persona_architecture = persona_architecture
     llm.persona_broadcast = broadcast_persona_event
+    llm._disabled_live_opts = set()
+    llm._active_live_opts = set()
+    llm._live_custom_vocabulary = normalize_live_custom_vocabulary(persona_id)
+    llm._live_billing_labels = build_live_billing_labels(
+        persona_id, telephony_mode=telephony_mode
+    )
 
     user_params = LLMUserAggregatorParams(
         user_turn_strategies=UserTurnStrategies(
