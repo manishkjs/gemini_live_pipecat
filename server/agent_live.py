@@ -2152,6 +2152,23 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
     async def run_function_calls(self, function_calls):
         """Track normalized tool call IDs (including Vertex-synthesized UUIDs)."""
+        if not function_calls:
+            return await super().run_function_calls(function_calls)
+        output_gate = getattr(self, "_output_gate", None)
+        speculation_gate = getattr(self, "_speculation_gate", None)
+        vetoed = (
+            (output_gate is not None and not output_gate.allow_function_calls())
+            or (
+                speculation_gate is not None
+                and bool(getattr(speculation_gate, "is_speculating", False))
+            )
+        )
+        if vetoed:
+            for fc in function_calls:
+                fc_id = getattr(fc, "tool_call_id", None)
+                if fc_id:
+                    self._release_in_flight_tool_call(fc_id, retire_epoch=True)
+            return await super().run_function_calls(function_calls)
         in_flight = getattr(self, "_in_flight_tool_calls", None)
         if not isinstance(in_flight, dict):
             in_flight = {}
@@ -2204,7 +2221,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         Returns True when the caller must stop (result was dropped or queued).
         """
         if self._is_stale_tool_call_epoch(tool_call_id):
-            logger.debug(
+            logger.warning(
                 "[LiveToolEpoch] Dropping stale pre-reset tool result '{}' (id={}).",
                 tool_name,
                 tool_call_id,
@@ -2321,11 +2338,13 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
     ) -> None:
         started_at = time.monotonic()
         deadline = started_at + wait_budget
+        start_teardown_seq = int(getattr(self, "_teardown_seq", 0) or 0)
         try:
             while time.monotonic() < deadline:
                 if (
                     getattr(self, "_disconnecting", False)
                     or getattr(self, "_session", None) is not origin_session
+                    or int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq
                 ):
                     return
                 busy = (
@@ -2339,6 +2358,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             if (
                 getattr(self, "_disconnecting", False)
                 or getattr(self, "_session", None) is not origin_session
+                or int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq
             ):
                 return
             waited = time.monotonic() - started_at
@@ -2365,14 +2385,30 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             task.cancel()
 
     async def _connect(self, session_resumption_handle=None):
+        start_teardown_seq = int(getattr(self, "_teardown_seq", 0) or 0)
+        if getattr(self, "_disconnecting", False):
+            self._awaiting_session_ready = False
+            return None
         self._attempted_resumption_handle = session_resumption_handle
         self._awaiting_session_ready = True
-        return await super()._connect(session_resumption_handle=session_resumption_handle)
+        result = await super()._connect(session_resumption_handle=session_resumption_handle)
+        if (
+            int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq
+            or getattr(self, "_disconnecting", False)
+        ):
+            logger.info(
+                "[LiveReconnect] Teardown raced _connect; closing newly created session/task."
+            )
+            self._awaiting_session_ready = False
+            await self._disconnect()
+            return None
+        return result
 
     async def _reconnect(self):
         if getattr(self, "_reconnect_in_flight", False):
             logger.debug("[LiveReconnect] Reconnect already in flight; skipping duplicate trigger.")
             return
+        start_teardown_seq = int(getattr(self, "_teardown_seq", 0) or 0)
         self._reconnect_in_flight = True
         self._is_reconnecting_session = True
         self._awaiting_session_ready = True
@@ -2389,18 +2425,41 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     )
                     await self._disconnect()
                     return
+                if (
+                    int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq
+                    or getattr(self, "_disconnecting", False)
+                ):
+                    logger.info(
+                        "[LiveReconnect] Teardown raced reconnect during turn close; aborting."
+                    )
+                    self._awaiting_session_ready = False
+                    return
             self._bot_turn_text_buffer = ""
-            self._preserving_reconnect_state = True
+            # Scope reconnect-state preservation to the calling task so a
+            # concurrent external teardown calling _disconnect() still bumps
+            # _teardown_seq and wipes queues.
+            self._reconnect_disconnect_task = asyncio.current_task()
             try:
                 await self._disconnect()
             finally:
-                self._preserving_reconnect_state = False
+                self._reconnect_disconnect_task = None
+            if (
+                int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq
+                or getattr(self, "_disconnecting", False)
+            ):
+                logger.info(
+                    "[LiveReconnect] Teardown raced reconnect during disconnect; aborting."
+                )
+                self._awaiting_session_ready = False
+                return
             await self._connect(
                 session_resumption_handle=getattr(self, "_session_resumption_handle", None)
             )
         finally:
             self._is_reconnecting_session = False
             self._reconnect_in_flight = False
+            if int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq:
+                self._awaiting_session_ready = False
 
     # ── Custom Live media: recorded voice clone and uploaded avatar ─────
 
@@ -2518,7 +2577,18 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         return should_retry
 
     async def _disconnect(self):
-        preserving = bool(getattr(self, "_preserving_reconnect_state", False))
+        current_task = asyncio.current_task()
+        preserving = (
+            current_task is not None
+            and getattr(self, "_reconnect_disconnect_task", None) is current_task
+        )
+        if not preserving:
+            # Bump monotonic teardown sequence synchronously before any await so
+            # any concurrent _reconnect() or Vertex ADC to_thread() sees that
+            # pipeline teardown won and aborts instead of opening an orphan session.
+            self._teardown_seq = int(getattr(self, "_teardown_seq", 0) or 0) + 1
+            self._awaiting_session_ready = False
+        entry_teardown_seq = int(getattr(self, "_teardown_seq", 0) or 0)
         preserved_completed = (
             set(getattr(self, "_completed_tool_calls", ())) if preserving else None
         )
@@ -2536,7 +2606,11 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         try:
             return await super()._disconnect()
         finally:
-            if preserving:
+            teardown_occurred = (
+                not preserving
+                or int(getattr(self, "_teardown_seq", 0) or 0) != entry_teardown_seq
+            )
+            if preserving and not teardown_occurred:
                 if preserved_completed is not None:
                     self._completed_tool_calls = preserved_completed
                 if preserved_id_to_name is not None:
@@ -2545,6 +2619,8 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 self._awaiting_session_ready = False
                 self._draining_held_audio = False
                 self._draining_held_session = None
+                self._draining_tool_results = False
+                self._draining_tool_session = None
                 self._attempted_resumption_handle = None
                 self._resumption_handle_failures = 0
                 held = getattr(self, "_held_audio", None)
@@ -2791,11 +2867,24 @@ class CustomGeminiLiveVertexLLMService(GeminiSessionLoggerMixin, GeminiLiveVerte
 
     async def _connect(self, session_resumption_handle=None):
         """Refresh ADC credentials on reconnect so long Vertex sessions do not fail with 401."""
+        start_teardown_seq = int(getattr(self, "_teardown_seq", 0) or 0)
+        if getattr(self, "_disconnecting", False):
+            self._awaiting_session_ready = False
+            return None
         if getattr(self, "_uses_adc", False):
             from runtime_compat import _ensure_valid_adc
             prev_creds = getattr(self, "_credentials", None)
             prev_token = getattr(prev_creds, "token", None)
             refreshed = await asyncio.to_thread(_ensure_valid_adc)
+            if (
+                int(getattr(self, "_teardown_seq", 0) or 0) != start_teardown_seq
+                or getattr(self, "_disconnecting", False)
+            ):
+                logger.info(
+                    "[LiveReconnect] Teardown occurred during Vertex ADC refresh; aborting connect."
+                )
+                self._awaiting_session_ready = False
+                return None
             if refreshed is not None and (
                 refreshed is not prev_creds
                 or getattr(refreshed, "token", None) != prev_token

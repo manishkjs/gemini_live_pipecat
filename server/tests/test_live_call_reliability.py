@@ -1593,6 +1593,170 @@ class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
     fresh_session.send_tool_response.assert_not_awaited()
     self.assertEqual(svc._pending_tool_results, [])
 
+  async def test_teardown_racing_vertex_adc_reconnect_leaks_zero_orphan_sessions(
+      self,
+  ):
+    """Regression for teardown racing _reconnect -> Vertex ADC to_thread()."""
+    from agent_live import CustomGeminiLiveVertexLLMService
+    import threading
+
+    adc_started = threading.Event()
+    adc_release = threading.Event()
+    opened_sessions = []
+
+    class FakeCtx:
+      def __init__(self, sid):
+        self.sid = sid
+        self.closed = False
+
+      async def __aenter__(self):
+        opened_sessions.append(self.sid)
+        return self
+
+      async def __aexit__(self, *args):
+        self.closed = True
+
+      async def close(self):
+        self.closed = True
+
+      def receive(self):
+        async def _gen():
+          if False:
+            yield None
+        return _gen()
+
+    def make_vertex_svc():
+      svc = CustomGeminiLiveVertexLLMService.__new__(
+          CustomGeminiLiveVertexLLMService
+      )
+      svc._uses_adc = True
+      svc._credentials = SimpleNamespace(token="tok-1", valid=True)
+      svc._session = None
+      svc._connection_task = None
+      svc._transcription_timeout_task = None
+      svc._disconnecting = False
+      svc._bot_is_responding = False
+      svc._ready_for_realtime_input = False
+      svc._session_resumption_handle = "h-1"
+      svc._completed_tool_calls = set()
+      svc._tool_call_id_to_name = {}
+      svc._end_frame_pending_bot_turn_finished = None
+      svc._context = None
+      svc._tools_from_init = None
+      svc._settings = SimpleNamespace(
+          model="models/gemini-live-1",
+          modalities=SimpleNamespace(value="AUDIO"),
+          media_resolution=SimpleNamespace(value="MEDIA_RESOLUTION_MEDIUM"),
+          language="en-US",
+          frequency_penalty=None,
+          max_tokens=None,
+          presence_penalty=None,
+          seed=None,
+          temperature=None,
+          top_k=None,
+          top_p=None,
+          voice="Aoede",
+          context_window_compression=None,
+          enable_affective_dialog=None,
+          proactivity=None,
+          vad=None,
+          turn_coverage=None,
+          system_instruction="sys",
+      )
+      svc.create_client = mock.MagicMock()
+      svc.stop_all_metrics = mock.AsyncMock()
+      svc._cancel_end_frame_deferral_timeout = mock.MagicMock()
+      svc._discard_deferred_turn = mock.MagicMock()
+      svc.push_error = mock.AsyncMock()
+      svc._warn_if_interaction_status_unsupported = mock.MagicMock()
+      svc._get_history_config = mock.MagicMock(return_value=None)
+      svc._resolved_thinking_config = mock.MagicMock(return_value=None)
+      svc.get_llm_adapter = mock.MagicMock(
+          return_value=SimpleNamespace(from_standard_tools=lambda _: None)
+      )
+      svc.create_task = lambda coro: asyncio.create_task(coro)
+      async def _cancel_task(task, timeout=None):
+        if task is not None and task is not asyncio.current_task() and not task.done():
+          task.cancel()
+          try:
+            await task
+          except asyncio.CancelledError:
+            pass
+      svc.cancel_task = _cancel_task
+      svc._client = SimpleNamespace(
+          aio=SimpleNamespace(
+              live=SimpleNamespace(
+                  connect=lambda **kwargs: FakeCtx(f"s{len(opened_sessions) + 1}")
+              )
+          )
+      )
+      return svc
+
+    # Case A: teardown fires while Vertex _connect is blocked in to_thread(_ensure_valid_adc).
+    svc = make_vertex_svc()
+    def slow_adc():
+      adc_started.set()
+      adc_release.wait(timeout=2.0)
+      return SimpleNamespace(token="tok-2", valid=True)
+
+    with mock.patch("runtime_compat._ensure_valid_adc", side_effect=slow_adc):
+      reconnect_task = asyncio.create_task(svc._reconnect())
+      # Mirror Pipecat's self-reconnect path where _connection_task itself
+      # invokes _reconnect() and _disconnect() sets _connection_task = None
+      # without cancelling current_task().
+      svc._connection_task = reconnect_task
+      self.assertTrue(await asyncio.to_thread(adc_started.wait, 2.0))
+      # Pipeline teardown runs while reconnect is parked inside ADC refresh.
+      await svc._disconnect()
+      adc_release.set()
+      await reconnect_task
+
+    self.assertEqual(opened_sessions, [])
+    self.assertIsNone(svc._session)
+    self.assertIsNone(svc._connection_task)
+    self.assertFalse(getattr(svc, "_awaiting_session_ready", False))
+
+    # Case B: teardown fires concurrently while _reconnect() is inside _disconnect().
+    svc2 = make_vertex_svc()
+    disconnect_entered = asyncio.Event()
+    disconnect_release = asyncio.Event()
+    orig_stop_metrics = svc2.stop_all_metrics
+
+    async def slow_stop_metrics():
+      if not disconnect_entered.is_set():
+        disconnect_entered.set()
+        await disconnect_release.wait()
+      return await orig_stop_metrics()
+
+    svc2.stop_all_metrics = slow_stop_metrics
+    svc2._completed_tool_calls = {"old-tc"}
+    with mock.patch(
+        "runtime_compat._ensure_valid_adc",
+        return_value=SimpleNamespace(token="tok-2", valid=True),
+    ):
+      rc_task = asyncio.create_task(svc2._reconnect())
+      await asyncio.wait_for(disconnect_entered.wait(), timeout=1.0)
+      # Concurrent external teardown runs in a different task.
+      teardown_task = asyncio.create_task(svc2._disconnect())
+      await asyncio.sleep(0.01)
+      disconnect_release.set()
+      await asyncio.gather(rc_task, teardown_task)
+
+    self.assertEqual(opened_sessions, [])
+    self.assertIsNone(svc2._connection_task)
+    self.assertEqual(svc2._completed_tool_calls, set())
+
+    # Case C: vetoed run_function_calls does not leak in-flight tool tracking.
+    svc3 = self._make_real_live_service()
+    svc3._output_gate = SimpleNamespace(allow_function_calls=lambda: False)
+    svc3._in_flight_tool_calls = {"g1": "vetoed_tool"}
+    svc3._tool_call_epoch = {"g1": 0}
+    await svc3.run_function_calls(
+        [SimpleNamespace(tool_call_id="g1", function_name="vetoed_tool")]
+    )
+    self.assertEqual(svc3._in_flight_tool_calls, {})
+    self.assertNotIn("g1", svc3._tool_call_epoch)
+
 
 if __name__ == "__main__":
   unittest.main()
