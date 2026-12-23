@@ -51,15 +51,20 @@ export class UsageLedger {
     let estimated = false, complete = true, incomplete = false;
     let split: TokenSplit = { ...EMPTY_TOKEN_SPLIT };
     for (const record of this.records.values()) {
-      tokens += record.total_token_count ?? (
+      const toolDetailSum = Object.values(record.tool_use_prompt_details ?? {}).reduce(
+        (sum, val) => sum + (typeof val === "number" && Number.isSafeInteger(val) && val >= 0 ? val : 0),
+        0,
+      );
+      const recordTokens = record.total_token_count ?? (
         (record.prompt_token_count ?? 0)
-        + (record.tool_use_prompt_token_count ?? 0)
+        + (record.tool_use_prompt_token_count ?? toolDetailSum)
         + (record.response_token_count ?? 0)
       );
       if (engine === "live") {
         const effectiveModel = record.model ?? model;
         const cost = calculateTurnCost(effectiveModel, record);
         if (cost) {
+          tokens += recordTokens;
           split = accumulateSplit(split, record);
           costUSD += cost.totalUSD;
           estimated ||= cost.estimated;
@@ -73,9 +78,10 @@ export class UsageLedger {
             maxUSD += cost.maxUSD;
           }
         } else {
-          // Only fold unpriced models into split; skip records rejected as malformed
+          // Only fold unpriced models into split/tokens; skip records rejected as malformed
           // so header cost and observability drawer split stay in exact parity.
           if (getLiveRateCard(effectiveModel) === null) {
+            tokens += recordTokens;
             split = accumulateSplit(split, record);
           }
           estimated = true;
@@ -84,6 +90,7 @@ export class UsageLedger {
           maxUSD = null;
         }
       } else {
+        tokens += recordTokens;
         split = accumulateSplit(split, record);
       }
     }

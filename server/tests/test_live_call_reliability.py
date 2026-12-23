@@ -958,23 +958,30 @@ class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
   async def test_timeout_race_during_suspended_orig_callback_delivers_exactly_one_response(
       self,
   ):
+    # Real Pipecat sets runner_item.settled=True before awaiting broadcast_frame;
+    # our wrapper must shield the first final delivery instead of cancelling it
+    # and re-invoking a settled callback (which Pipecat would reject).
     delivered = []
-    released = []
+    settled = False
+    callback_done = asyncio.Event()
 
-    async def slow_cb(result, *, properties=None):
-      if "error" not in result:
-        await asyncio.sleep(0.5)
+    async def pipecat_like_cb(result, *, properties=None):
+      nonlocal settled
+      if settled:
+        return  # Mirrors Pipecat llm_service.py:2046 ignoring duplicate calls
+      settled = True
+      await asyncio.sleep(0.08)
       delivered.append(result)
+      callback_done.set()
 
     async def tool_finishing_at_deadline(params: FunctionCallParams):
       await asyncio.sleep(0.03)
-      await params.result_callback({"ok": True})
+      await params.result_callback({"real": True})
 
     wrapped = live_call_guards.wrap_live_tool_handler(
         tool_finishing_at_deadline,
         tool_name="race_tool",
         timeout_secs=0.05,
-        on_call_finished=lambda cid: released.append(cid),
     )
     params = FunctionCallParams(
         function_name="race_tool",
@@ -983,11 +990,207 @@ class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
         llm=None,
         pipeline_worker=None,
         context=None,
-        result_callback=slow_cb,
+        result_callback=pipecat_like_cb,
     )
     await wrapped(params)
-    self.assertEqual(len(delivered), 1)
-    self.assertEqual(delivered[0]["error"], "timeout")
+    await asyncio.wait_for(callback_done.wait(), timeout=0.5)
+    self.assertEqual(delivered, [{"real": True}])
+
+  async def test_post_callback_overrun_handler_is_cancelled_and_observed(self):
+    post_cancelled = asyncio.Event()
+    delivered = []
+
+    async def post_overrun_tool(params: FunctionCallParams):
+      await params.result_callback({"ok": True})
+      try:
+        await asyncio.sleep(5.0)
+      except asyncio.CancelledError:
+        post_cancelled.set()
+        raise
+
+    wrapped = live_call_guards.wrap_live_tool_handler(
+        post_overrun_tool, tool_name="post_overrun", timeout_secs=0.05
+    )
+    params = FunctionCallParams(
+        function_name="post_overrun",
+        tool_call_id="tc-post",
+        arguments={},
+        llm=None,
+        pipeline_worker=None,
+        context=None,
+        result_callback=mock.AsyncMock(side_effect=lambda r, **kw: delivered.append(r)),
+    )
+    await wrapped(params)
+    await asyncio.wait_for(post_cancelled.wait(), timeout=0.5)
+    self.assertEqual(delivered, [{"ok": True}])
+
+  def test_resumption_handle_error_classifier_excludes_non_handle_errors(self):
+    positives = (
+        RuntimeError("1008 session resumption token expired"),
+        RuntimeError("Session not found for resumption handle"),
+        RuntimeError("Cannot resume session"),
+        SimpleNamespace(code=1008),
+    )
+    for err in positives:
+      with self.subTest(positive=str(err)):
+        self.assertTrue(live_call_guards.is_resumption_handle_error(err))
+
+    negatives = (
+        ConnectionResetError("TCP reset / DNS blip"),
+        OSError("connect failed :10080"),
+        RuntimeError("req_id=10079 upstream error"),
+        RuntimeError("401 Unauthorized: Token has expired."),
+        RuntimeError("401 UNAUTHENTICATED: access token expired"),
+        RuntimeError("received 1011 (internal error) Deadline expired"),
+        RuntimeError("504 DEADLINE_EXCEEDED: Deadline expired before operation could complete."),
+        RuntimeError("404 NOT_FOUND: Publisher model gemini-live-1 was not found"),
+        RuntimeError("400 INVALID_ARGUMENT: Unsupported voice name 'Foo'"),
+        RuntimeError("1008 RESOURCE_EXHAUSTED: Quota exceeded"),
+        RuntimeError("SSL certificate has expired"),
+    )
+    for err in negatives:
+      with self.subTest(negative=str(err)):
+        self.assertFalse(live_call_guards.is_resumption_handle_error(err))
+
+  async def test_held_audio_never_strands_on_initial_no_context_ready_or_pass_cap(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._vad_disabled = False
+    # Case 1: initial connect before _context arrives -> _ready_for_realtime_input stays False.
+    svc._context = None
+    svc._session_resumption_handle = None
+
+    async def suspending_on_ready(service, *, resumed: bool):
+      await service._send_user_audio(
+          InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1)
+      )
+
+    svc.persona_architecture = SimpleNamespace(on_session_ready=suspending_on_ready)
+    s1 = SimpleNamespace(id="s1", send_realtime_input=mock.AsyncMock())
+    await svc._handle_session_ready(s1)
+    self.assertFalse(getattr(svc, "_held_audio", None))
+    self.assertFalse(getattr(svc, "_draining_held_audio", False))
+
+    # Case 2: drain-pass cap exhausted under continuous incoming audio -> tail cleared.
+    svc._has_connected_once = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+    svc._ready_for_realtime_input = False
+    svc.persona_architecture = None
+    await svc._send_user_audio(
+        InputAudioRawFrame(audio=b"\x02\x00" * 160, sample_rate=16000, num_channels=1)
+    )
+
+    async def flood_on_send(**kwargs):
+      await svc._send_user_audio(
+          InputAudioRawFrame(audio=b"\x03\x00" * 160, sample_rate=16000, num_channels=1)
+      )
+
+    s2 = SimpleNamespace(
+        id="s2",
+        send_realtime_input=mock.AsyncMock(side_effect=flood_on_send),
+    )
+    svc._session_resumption_handle = "resume-2"
+    svc._attempted_resumption_handle = "resume-2"
+    await svc._handle_session_ready(s2)
+    self.assertFalse(getattr(svc, "_held_audio", None))
+    self.assertFalse(getattr(svc, "_draining_held_audio", False))
+
+  async def test_fresh_session_rejects_late_pre_reconnect_tool_ids_by_epoch(self):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._record_tool_call_epoch("old-1")
+    svc._in_flight_tool_calls = {"old-1": "slow_lookup"}
+
+    sent = []
+    fresh = SimpleNamespace(
+        id="s-fresh",
+        send_tool_response=mock.AsyncMock(
+            side_effect=lambda function_responses: sent.append(function_responses)
+        ),
+    )
+    svc._session_resumption_handle = None
+    svc._attempted_resumption_handle = None
+    svc._context = SimpleNamespace()
+
+    async def reseed_with_concurrent_stale_result(*, for_reconnect: bool = False):
+      # Tool finishing DURING fresh-session re-seeding must be dropped.
+      await svc._tool_result("old-1", "slow_lookup", {"result": "during-reseed"})
+      svc._ready_for_realtime_input = True
+
+    svc._create_initial_response = reseed_with_concurrent_stale_result
+    await svc._handle_session_ready(fresh)
+    # Tool finishing AFTER fresh session ready must also be dropped.
+    svc._record_tool_call_epoch("old-2")
+    svc._tool_call_epoch["old-2"] = 0
+    await svc._tool_result("old-2", "slow_lookup", {"result": "after-ready"})
+    self.assertEqual(sent, [])
+
+    # New tool issued in epoch 1 sends normally.
+    svc._record_tool_call_epoch("new-1")
+    await svc._tool_result("new-1", "fresh_lookup", {"ok": True})
+    self.assertEqual([r.id for r in sent], ["new-1"])
+
+  async def test_pending_tool_drain_preserves_order_and_survives_cancellation(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._is_reconnecting_session = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+    await svc._tool_result("old", "first", {"a": 1}, is_final=True)
+    await svc._tool_result("b", "second", {"step": 1}, is_final=False)
+
+    # Ordering: while 'old' is sending, live final for 'b' must prune queued
+    # progress for 'b' and send AFTER 'old' (never progress after final).
+    sent_order = []
+    triggered_live_b = False
+
+    async def ordered_send(function_responses):
+      nonlocal triggered_live_b
+      sent_order.append((function_responses.id, bool(function_responses.will_continue)))
+      if not triggered_live_b:
+        triggered_live_b = True
+        await svc._tool_result("b", "second", {"done": True}, is_final=True)
+
+    s_resumed = SimpleNamespace(
+        id="s-resumed",
+        send_tool_response=mock.AsyncMock(side_effect=ordered_send),
+    )
+    svc._session_resumption_handle = "h-resume"
+    svc._attempted_resumption_handle = "h-resume"
+    svc._is_reconnecting_session = False
+    await svc._handle_session_ready(s_resumed)
+    self.assertEqual(sent_order, [("old", False), ("b", False)])
+
+    # Cancellation: cancelling mid-send preserves both head and untouched tail.
+    svc._is_reconnecting_session = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+    await svc._tool_result("c1", "first", {"a": 1}, is_final=True)
+    await svc._tool_result("c2", "second", {"b": 2}, is_final=True)
+
+    started_c1 = asyncio.Event()
+
+    async def stalling_send(function_responses):
+      started_c1.set()
+      await asyncio.sleep(5.0)
+
+    s_cancel = SimpleNamespace(
+        id="s-cancel",
+        send_tool_response=mock.AsyncMock(side_effect=stalling_send),
+    )
+    svc._session_resumption_handle = "h-cancel"
+    svc._attempted_resumption_handle = "h-cancel"
+    svc._is_reconnecting_session = False
+    drain_task = asyncio.create_task(svc._handle_session_ready(s_cancel))
+    await asyncio.wait_for(started_c1.wait(), timeout=0.5)
+    drain_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await drain_task
+    self.assertEqual([item[0] for item in svc._pending_tool_results], ["c1", "c2"])
 
   async def test_disabled_timeout_still_cleans_in_flight_tool_on_exception(self):
     released = []

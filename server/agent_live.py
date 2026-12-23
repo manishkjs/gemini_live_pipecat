@@ -1563,6 +1563,20 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     if callable(handle_send_err):
                         await handle_send_err(err)
                     return
+        if (
+            held
+            and getattr(self, "_session", None) is session
+            and not getattr(self, "_disconnecting", False)
+        ):
+            dropped_bytes = len(held)
+            held.clear()
+            logger.warning(
+                "[LiveAudioHold] Cleared {} leftover held audio byte(s) after drain exit "
+                "(ready={}, passes={}) so stale audio cannot replay on a later reconnect.",
+                dropped_bytes,
+                bool(getattr(self, "_ready_for_realtime_input", False)),
+                MAX_HELD_AUDIO_DRAIN_PASSES,
+            )
         if total_pieces:
             logger.debug("[LiveAudioHold] Flushed {} buffered audio piece(s) on session ready.", total_pieces)
 
@@ -1579,10 +1593,22 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         if not isinstance(pending, list):
             pending = []
             self._pending_tool_results = pending
+        active_item = getattr(self, "_active_tool_drain_item", None)
         if is_final:
-            pending[:] = [item for item in pending if item[0] != tool_call_id]
+            # Prune earlier queued progress/duplicate entries for this call ID
+            # without disturbing the head item if it is currently being sent.
+            pending[:] = [
+                item
+                for item in pending
+                if item[0] != tool_call_id or item is active_item
+            ]
         if len(pending) >= MAX_PENDING_TOOL_RESULTS:
-            dropped = pending.pop(0)
+            drop_idx = (
+                1
+                if (active_item is not None and pending and pending[0] is active_item and len(pending) > 1)
+                else 0
+            )
+            dropped = pending.pop(drop_idx)
             logger.warning(
                 "[LiveToolQueue] Pending tool result queue full ({}); dropped oldest result '{}' (id={}).",
                 MAX_PENDING_TOOL_RESULTS,
@@ -1593,45 +1619,84 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
     async def _flush_pending_tool_results(self, session, *, resumed: bool) -> None:
         pending = getattr(self, "_pending_tool_results", None)
-        if not isinstance(pending, list) or not pending:
-            if not resumed:
-                in_flight = getattr(self, "_in_flight_tool_calls", None)
-                if isinstance(in_flight, dict):
-                    in_flight.clear()
-            return
         if not resumed:
             # Fresh session has no knowledge of pre-reconnect tool_call_ids (sending
             # them triggers WS 1007); Pipecat's history re-seed carries their context.
-            pending.clear()
+            if isinstance(pending, list):
+                pending.clear()
             in_flight = getattr(self, "_in_flight_tool_calls", None)
             if isinstance(in_flight, dict):
                 in_flight.clear()
             return
-        queued = list(pending)
-        pending.clear()
-        for idx, (cid, name, payload, is_final, spoken) in enumerate(queued):
-            if getattr(self, "_disconnecting", False) or getattr(self, "_session", None) is not session:
-                for rem in queued[idx:]:
-                    self._queue_pending_tool_result(
-                        rem[0], rem[1], rem[2], is_final=rem[3], spoken=rem[4]
+        if not isinstance(pending, list) or not pending:
+            return
+        self._draining_tool_results = True
+        try:
+            for _ in range(MAX_PENDING_TOOL_RESULTS * 2):
+                if (
+                    not pending
+                    or getattr(self, "_disconnecting", False)
+                    or getattr(self, "_session", None) is not session
+                ):
+                    break
+                # Peek head without removing until send succeeds so cancellation
+                # mid-write preserves untouched queued entries for the next resume.
+                item = pending[0]
+                cid, name, payload, is_final, spoken = item
+                self._active_tool_drain_item = item
+                try:
+                    await self._tool_result(
+                        cid,
+                        name,
+                        payload,
+                        is_final=is_final,
+                        spoken=spoken,
+                        _from_drain=True,
                     )
-                break
-            await self._tool_result(cid, name, payload, is_final=is_final, spoken=spoken)
+                finally:
+                    self._active_tool_drain_item = None
+                if (
+                    pending
+                    and pending[0] is item
+                    and getattr(self, "_session", None) is session
+                    and not getattr(self, "_disconnecting", False)
+                ):
+                    pending.pop(0)
+        finally:
+            self._draining_tool_results = False
+            self._active_tool_drain_item = None
 
     async def _handle_session_ready(self, session):
         self._avatar_mp4_buffer = bytearray()
         self._session_ready_for_media_check = True
+        was_connected_before = bool(getattr(self, "_has_connected_once", False))
         was_resumed = bool(getattr(self, "_attempted_resumption_handle", None))
         self._attempted_resumption_handle = None
         self._resumption_handle_failures = 0
-        self._has_connected_once = True
-        # Keep holding incoming server-VAD audio across super()._handle_session_ready
-        # (which may await history re-seeding), on_ready hooks, and the held-audio
-        # FIFO drain so fresh frames never drop during re-seed or overtake held audio.
-        self._draining_held_audio = True
-        self._draining_held_session = session
+        if was_connected_before and not was_resumed:
+            # Fresh non-resumed session starts a new conversation epoch so any
+            # pre-reconnect tool_call_ids finishing during re-seed or later are
+            # discarded instead of sent to a session that never issued them.
+            self._live_conversation_epoch = int(
+                getattr(self, "_live_conversation_epoch", 0) or 0
+            ) + 1
+            pending_tools = getattr(self, "_pending_tool_results", None)
+            if isinstance(pending_tools, list):
+                pending_tools.clear()
+            in_flight = getattr(self, "_in_flight_tool_calls", None)
+            if isinstance(in_flight, dict):
+                in_flight.clear()
+        # Keep holding incoming server-VAD audio only when reconnecting (or when
+        # audio is already buffered) so initial no-context connect never traps
+        # pre-greeting audio in _held_audio.
+        hold_during_ready = was_connected_before or bool(getattr(self, "_held_audio", None))
+        if hold_during_ready:
+            self._draining_held_audio = True
+            self._draining_held_session = session
         try:
             await super()._handle_session_ready(session)
+            if getattr(self, "_session", None) is session:
+                self._has_connected_once = True
             session_id = getattr(session, 'session_id', None) or getattr(session, 'id', None)
             if session_id:
                 logger.info(f"Session ID Established: {session_id}")
@@ -1647,6 +1712,13 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             if getattr(self, "_draining_held_session", None) is session:
                 self._draining_held_audio = False
                 self._draining_held_session = None
+            held = getattr(self, "_held_audio", None)
+            if (
+                held
+                and getattr(self, "_session", None) is session
+                and not getattr(self, "_disconnecting", False)
+            ):
+                held.clear()
             if getattr(self, "_session", None) is session and not getattr(
                 self, "_is_reconnecting_session", False
             ):
@@ -1901,6 +1973,38 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         in_flight = getattr(self, "_in_flight_tool_calls", None)
         if isinstance(in_flight, dict):
             in_flight.pop(tool_call_id, None)
+        epochs = getattr(self, "_tool_call_epoch", None)
+        if isinstance(epochs, dict):
+            epochs.pop(tool_call_id, None)
+
+    def _record_tool_call_epoch(self, tool_call_id: str | None) -> None:
+        if not tool_call_id:
+            return
+        epochs = getattr(self, "_tool_call_epoch", None)
+        if not isinstance(epochs, dict):
+            epochs = {}
+            self._tool_call_epoch = epochs
+        if len(epochs) >= 256:
+            oldest_key = next(iter(epochs))
+            epochs.pop(oldest_key, None)
+        epochs[tool_call_id] = int(getattr(self, "_live_conversation_epoch", 0) or 0)
+
+    def _is_stale_tool_call_epoch(self, tool_call_id: str) -> bool:
+        epochs = getattr(self, "_tool_call_epoch", None)
+        if not isinstance(epochs, dict) or tool_call_id not in epochs:
+            return False
+        current_epoch = int(getattr(self, "_live_conversation_epoch", 0) or 0)
+        return epochs[tool_call_id] != current_epoch
+
+    def _should_queue_tool_result(self, *, from_drain: bool = False) -> bool:
+        if from_drain:
+            return False
+        return (
+            getattr(self, "_disconnecting", False)
+            or not getattr(self, "_session", None)
+            or bool(getattr(self, "_draining_tool_results", False))
+            or bool(getattr(self, "_awaiting_session_ready", False))
+        )
 
     def register_function(
         self,
@@ -1945,6 +2049,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             fc_id = getattr(fc, "tool_call_id", None)
             if fc_id:
                 in_flight[fc_id] = getattr(fc, "function_name", "") or ""
+                self._record_tool_call_epoch(fc_id)
         return await super().run_function_calls(function_calls)
 
     def _prepare_tool_result_payload(
@@ -1969,8 +2074,8 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             pending_names = still_open_tool_calls(in_flight, completed, tool_call_id)
             if pending_names:
                 payload = attach_still_coming_note(tool_result_message, pending_names)
-        if is_final and isinstance(in_flight, dict):
-            in_flight.pop(tool_call_id, None)
+        if is_final:
+            self._release_in_flight_tool_call(tool_call_id)
         return payload
 
     async def _tool_result(
@@ -1981,10 +2086,22 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         *,
         is_final: bool = True,
         spoken: bool = True,
+        _from_drain: bool = False,
     ):
-        if getattr(self, "_disconnecting", False) or not getattr(self, "_session", None):
-            if getattr(self, "_is_reconnecting_session", False) or getattr(
-                self, "_awaiting_session_ready", False
+        if self._is_stale_tool_call_epoch(tool_call_id):
+            logger.debug(
+                "[LiveToolEpoch] Dropping stale pre-reset tool result '{}' (id={}).",
+                tool_name,
+                tool_call_id,
+            )
+            if is_final:
+                self._release_in_flight_tool_call(tool_call_id)
+            return
+        if self._should_queue_tool_result(from_drain=_from_drain):
+            if (
+                getattr(self, "_is_reconnecting_session", False)
+                or getattr(self, "_awaiting_session_ready", False)
+                or getattr(self, "_draining_tool_results", False)
             ):
                 if isinstance(tool_result_message, dict):
                     self._queue_pending_tool_result(
@@ -2025,6 +2142,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 fc_id = getattr(fc, "id", None)
                 if fc_id:
                     in_flight[fc_id] = getattr(fc, "name", "") or ""
+                    self._record_tool_call_epoch(fc_id)
         await self.push_frame(OutputTransportMessageFrame(message={
             "label": "rtvi-ai",
             "type": "server-message",
@@ -2305,6 +2423,9 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 in_flight = getattr(self, "_in_flight_tool_calls", None)
                 if isinstance(in_flight, dict):
                     in_flight.clear()
+                epochs = getattr(self, "_tool_call_epoch", None)
+                if isinstance(epochs, dict):
+                    epochs.clear()
 
     def _apply_live_optimizations(self, config, *, is_vertex: bool) -> None:
         """Apply optional Gemini Live setup optimizations (turn_coverage, custom_vocabulary, labels)."""
@@ -2626,6 +2747,7 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
         *,
         is_final: bool = True,
         spoken: bool = True,
+        _from_drain: bool = False,
     ):
         """Omit `FunctionResponse.scheduling` on Gemini 4 Live Thinker-Talker sessions.
 
@@ -2640,10 +2762,22 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
                 tool_result_message,
                 is_final=is_final,
                 spoken=spoken,
+                _from_drain=_from_drain,
             )
-        if self._disconnecting or not self._session:
-            if getattr(self, "_is_reconnecting_session", False) or getattr(
-                self, "_awaiting_session_ready", False
+        if self._is_stale_tool_call_epoch(tool_call_id):
+            logger.debug(
+                "[LiveToolEpoch] Dropping stale pre-reset tool result '{}' (id={}).",
+                tool_name,
+                tool_call_id,
+            )
+            if is_final:
+                self._release_in_flight_tool_call(tool_call_id)
+            return
+        if self._should_queue_tool_result(from_drain=_from_drain):
+            if (
+                getattr(self, "_is_reconnecting_session", False)
+                or getattr(self, "_awaiting_session_ready", False)
+                or getattr(self, "_draining_tool_results", False)
             ):
                 if isinstance(tool_result_message, dict):
                     self._queue_pending_tool_result(

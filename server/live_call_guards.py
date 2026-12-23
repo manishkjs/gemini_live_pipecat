@@ -49,19 +49,26 @@ _PIPECAT_HANDLER_ATTRS = (
     "_pipecat_cancellable_by_llm",
     "_pipecat_cleanup",
 )
-_RESUMPTION_ERROR_KEYWORDS = (
-    "resumption",
-    "session not found",
-    "invalid handle",
-    "expired",
-    "cannot resume",
-    "session_resumption",
-    "handle not found",
-    "1007",
-    "1008",
-    "invalid_argument",
-    "not_found",
-    "failed_precondition",
+_RESUMPTION_HANDLE_ERROR_RE = re.compile(
+    r"(?:"
+    r"session[_\s-]*resumption"
+    r"|resumption[_\s-]*(?:handle|token|id)"
+    r"|(?:cannot|unable\s+to|failed\s+to)\s+resume"
+    r"|session[_\s-]+not[_\s-]+found"
+    r"|session[_\s-]+(?:has\s+)?expired"
+    r"|handle[_\s-]+(?:not[_\s-]+found|(?:has\s+)?expired|invalid)"
+    r"|invalid[_\s-]+(?:session|resumption)[_\s-]*(?:handle|token|id)"
+    r")",
+    re.IGNORECASE,
+)
+_NON_RESUMPTION_ERROR_RE = re.compile(
+    r"(?:"
+    r"quota|resource[_\s-]*exhausted|rate[_\s-]*limit"
+    r"|unauthori[sz]ed|unauthenticated|permission[_\s-]*denied|oauth|credential"
+    r"|deadline[_\s-]*exceeded|deadline\s+expired|certificate"
+    r"|voice|avatar|model\b.*not\s+found"
+    r")",
+    re.IGNORECASE,
 )
 _IDLE_CHECKIN_PROMPTS = (
     "ask me if I am able to hear you",
@@ -255,20 +262,21 @@ def attach_still_coming_note(
 def is_resumption_handle_error(error: BaseException) -> bool:
   """Returns True when ``error`` indicates a rejected or stale resumption handle.
 
-  Transient transport failures (TCP resets, DNS blips, timeouts) return False so
-  reconnect retries can preserve the server-side resumption handle.
+  Transient transport errors (TCP resets, DNS blips, timeouts), auth/OAuth
+  expiry, quota exhaustion, deadline exceeded, and unrelated 400/404/1011
+  errors return False so reconnect attempt #1 preserves the handle.
   """
-  if isinstance(error, (ConnectionError, TimeoutError, OSError)):
-    text = str(error).lower()
-    return any(
-        token in text
-        for token in ("resumption", "session not found", "invalid handle", "expired", "1007", "1008")
-    )
-  code = getattr(error, "code", None) or getattr(getattr(error, "rcvd", None), "code", None)
-  if code in (1007, 1008):
+  text = f"{type(error).__name__}: {error}"
+  if _RESUMPTION_HANDLE_ERROR_RE.search(text):
     return True
-  text = f"{type(error).__name__}: {error}".lower()
-  return any(token in text for token in _RESUMPTION_ERROR_KEYWORDS)
+  if isinstance(error, (ConnectionError, TimeoutError, OSError)):
+    return False
+  if _NON_RESUMPTION_ERROR_RE.search(text):
+    return False
+  code = getattr(error, "code", None)
+  if code is None:
+    code = getattr(getattr(error, "rcvd", None), "code", None)
+  return code in (1007, 1008)
 
 
 def resolve_live_tool_timeout_secs(
@@ -451,12 +459,12 @@ def wrap_live_tool_handler(
         if on_call_finished is not None:
           on_call_finished(call_id)
 
-    final_settled = False
-    final_in_flight = False
+    final_claimed = False
     timed_out = False
+    delivery_task: asyncio.Task[Any] | None = None
 
     async def _tracked_callback(result: Any, *, properties: Any = None) -> Any:
-      nonlocal final_settled, final_in_flight
+      nonlocal final_claimed, delivery_task
       if timed_out:
         logger.debug(
             "Ignoring late result from timed-out Live tool '{}' (id={}).",
@@ -467,25 +475,25 @@ def wrap_live_tool_handler(
       is_final = (
           True if properties is None else bool(getattr(properties, "is_final", True))
       )
-      if is_final:
-        if final_in_flight or final_settled:
-          return None
-        final_in_flight = True
-      try:
-        outcome = await _invoke_result_callback(orig_callback, result, properties)
-      finally:
-        if is_final:
-          final_in_flight = False
-      if is_final:
-        final_settled = True
-      return outcome
+      if not is_final:
+        return await _invoke_result_callback(orig_callback, result, properties)
+      if final_claimed:
+        return None
+      final_claimed = True
+      # Run final result_callback in an independent task so cancelling a slow
+      # handler at the deadline never aborts Pipecat's already-settled
+      # broadcast_frame (runner_item.settled=True) or triggers duplicate sends.
+      delivery_task = asyncio.create_task(
+          _invoke_result_callback(orig_callback, result, properties)
+      )
+      return await asyncio.shield(delivery_task)
 
     wrapped_params = _replace_result_callback(params, _tracked_callback)
     if not timeout_enabled:
       try:
         return await handler(wrapped_params)
       finally:
-        if on_call_finished is not None and not final_settled:
+        if on_call_finished is not None and not final_claimed:
           on_call_finished(call_id)
 
     assert timeout_secs is not None
@@ -496,15 +504,10 @@ def wrap_live_tool_handler(
         return task.result()
 
       cancel_grace = min(0.25, max(0.05, timeout_secs / 10.0))
-      # If the handler already entered its final result_callback right at the
-      # deadline, allow a short grace window for delivery to finish cleanly.
-      if final_in_flight:
-        done_in_grace, _ = await asyncio.wait({task}, timeout=cancel_grace)
-        if done_in_grace:
-          return task.result()
-
-      if not final_settled:
-        timed_out = True
+      timed_out = True
+      # Always cancel the handler task at deadline (including post-callback
+      # cleanup that overruns) and observe it so no orphan task leaks.
+      if not task.done():
         task.cancel()
         done_after_cancel, _ = await asyncio.wait({task}, timeout=cancel_grace)
         if done_after_cancel:
@@ -516,35 +519,51 @@ def wrap_live_tool_handler(
               )
           )
 
-        if not final_settled:
-          logger.warning(
-              "Live tool '{}' (id={}) timed out after {:.1f}s; returning timeout "
-              "FunctionResponse so Gemini can continue.",
-              resolved_name,
-              call_id,
-              timeout_secs,
-          )
-          timeout_payload = {
-              "error": "timeout",
-              "tool": resolved_name,
-              "message": (
-                  f"Tool '{resolved_name}' timed out after {timeout_secs:g}s. "
-                  "Briefly let the caller know and continue without waiting for it."
-              ),
-          }
-          await _invoke_result_callback(orig_callback, timeout_payload)
-          final_settled = True
+      if final_claimed:
+        # Real final delivery already claimed Pipecat's result_callback; let
+        # delivery_task finish cleanly without sending a rejected/duplicate
+        # timeout response.
+        if delivery_task is not None and not delivery_task.done():
+          done_deliv, _ = await asyncio.wait({delivery_task}, timeout=cancel_grace)
+          if done_deliv:
+            _observe_cancelled_tool_task(delivery_task, f"{resolved_name}:callback")
+          else:
+            delivery_task.add_done_callback(
+                lambda done_task, name=f"{resolved_name}:callback": (
+                    _observe_cancelled_tool_task(done_task, name)
+                )
+            )
+        return None
+
+      final_claimed = True
+      logger.warning(
+          "Live tool '{}' (id={}) timed out after {:.1f}s; returning timeout "
+          "FunctionResponse so Gemini can continue.",
+          resolved_name,
+          call_id,
+          timeout_secs,
+      )
+      timeout_payload = {
+          "error": "timeout",
+          "tool": resolved_name,
+          "message": (
+              f"Tool '{resolved_name}' timed out after {timeout_secs:g}s. "
+              "Briefly let the caller know and continue without waiting for it."
+          ),
+      }
+      await _invoke_result_callback(orig_callback, timeout_payload)
       return None
     except asyncio.CancelledError:
-      if not task.done():
-        task.cancel()
-        try:
-          await asyncio.wait({task}, timeout=0.25)
-        except Exception:
-          pass
+      for pending_task in (task, delivery_task):
+        if pending_task is not None and not pending_task.done():
+          pending_task.cancel()
+          try:
+            await asyncio.wait({pending_task}, timeout=0.25)
+          except Exception:
+            pass
       raise
     finally:
-      if on_call_finished is not None and not final_settled:
+      if on_call_finished is not None and not final_claimed:
         on_call_finished(call_id)
 
   # functools.wraps copies handler.__dict__; strip _pipecat_timeout_secs so

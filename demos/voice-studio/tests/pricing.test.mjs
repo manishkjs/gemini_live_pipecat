@@ -473,9 +473,10 @@ test('tool_use_prompt_token_count and details are priced with exact header/drawe
   const drawer2 = computeLiveCostBreakdown(card, snap2.split);
   const drawer2Total = drawer2.knownUSD + drawer2.residualUSD + drawer2.residualOutUSD;
   assert.equal(snap2.complete, true);
+  assert.equal(snap2.tokens, 1500);
   assert.ok(Math.abs(snap2.costUSD - drawer2Total) < 1e-12);
 
-  // Malformed over-attributed record must not poison drawer split while header is 0.
+  // Malformed over-attributed record must not poison drawer split or tokens while header is 0.
   const ledgerBad = new UsageLedger();
   ledgerBad.ingest({
     event_id: 'bad-over',
@@ -489,6 +490,7 @@ test('tool_use_prompt_token_count and details are priced with exact header/drawe
   const snapBad = ledgerBad.snapshot('live', model);
   assert.equal(snapBad.complete, false);
   assert.equal(snapBad.costUSD, 0);
+  assert.equal(snapBad.tokens, 0);
   const drawerBad = computeLiveCostBreakdown(card, snapBad.split);
   assert.equal(drawerBad.knownUSD + drawerBad.residualUSD + drawerBad.residualOutUSD, 0);
 });
