@@ -1479,6 +1479,56 @@ class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(len(wire), 3)
     self.assertNotIn("stale-tt", svc._tool_call_epoch)
 
+  async def test_progress_never_evicts_full_finals_queue_and_superseded_ready_preserves_new_session(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._is_reconnecting_session = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+
+    # Fill all 32 slots with terminal results, then submit an optional progress
+    # update; all 32 finals must survive untouched.
+    for idx in range(live_call_guards.MAX_PENDING_TOOL_RESULTS):
+      cid = f"x{idx}"
+      svc._in_flight_tool_calls = getattr(svc, "_in_flight_tool_calls", {})
+      svc._in_flight_tool_calls[cid] = f"fn_{idx}"
+      svc._record_tool_call_epoch(cid)
+      await svc._tool_result(cid, f"fn_{idx}", {"i": idx}, is_final=True)
+
+    await svc._tool_result("prog-extra", "stream", {"step": 1}, is_final=False)
+    queued_ids = [item[0] for item in svc._pending_tool_results]
+    self.assertEqual(len(queued_ids), live_call_guards.MAX_PENDING_TOOL_RESULTS)
+    self.assertIn("x0", queued_ids)
+    self.assertNotIn("prog-extra", queued_ids)
+
+    # Superseded non-resumed ready hook must NOT wipe a replacement session's
+    # active _in_flight_tool_calls when its slow on_ready finally unwinds.
+    release_old_hook = asyncio.Event()
+    old_hook_entered = asyncio.Event()
+
+    async def slow_old_on_ready(service, *, resumed: bool):
+      old_hook_entered.set()
+      await release_old_hook.wait()
+
+    svc2 = self._make_real_live_service()
+    svc2._has_connected_once = True
+    svc2.persona_architecture = SimpleNamespace(on_session_ready=slow_old_on_ready)
+    s_old = SimpleNamespace(id="s-old")
+    s_new = SimpleNamespace(id="s-new")
+    old_task = asyncio.create_task(svc2._handle_session_ready(s_old))
+    await asyncio.wait_for(old_hook_entered.wait(), timeout=0.5)
+
+    # Replacement session takes over and starts a new active tool call.
+    svc2.persona_architecture = None
+    svc2._session = s_new
+    svc2._in_flight_tool_calls = {"new-call": "active_tool"}
+    release_old_hook.set()
+    await old_task
+    self.assertIs(svc2._session, s_new)
+    self.assertEqual(svc2._in_flight_tool_calls, {"new-call": "active_tool"})
+
   async def test_disabled_timeout_still_cleans_in_flight_tool_on_exception(self):
     released = []
 

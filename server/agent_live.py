@@ -1622,6 +1622,17 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             )
             if non_final_idx is not None:
                 drop_idx = non_final_idx
+            elif not is_final:
+                # All queued slots hold terminal results; drop incoming optional
+                # progress update rather than evicting a completed tool response.
+                logger.debug(
+                    "[LiveToolQueue] Pending queue full of terminal results ({}); "
+                    "dropping optional progress update for '{}' (id={}).",
+                    MAX_PENDING_TOOL_RESULTS,
+                    tool_name,
+                    tool_call_id,
+                )
+                return
             else:
                 drop_idx = (
                     1
@@ -1641,6 +1652,12 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         pending.append((tool_call_id, tool_name, dict(tool_result_message), is_final, spoken))
 
     async def _flush_pending_tool_results(self, session, *, resumed: bool) -> None:
+        if (
+            getattr(self, "_session", None) is not session
+            or getattr(self, "_disconnecting", False)
+        ):
+            # A superseded ready hook must never clear or drain a replacement session.
+            return
         pending = getattr(self, "_pending_tool_results", None)
         if not resumed:
             # Fresh session has no knowledge of pre-reconnect tool_call_ids (sending
@@ -1650,19 +1667,11 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             in_flight = getattr(self, "_in_flight_tool_calls", None)
             if isinstance(in_flight, dict):
                 in_flight.clear()
-            if (
-                getattr(self, "_session", None) is session
-                and not getattr(self, "_disconnecting", False)
-                and not getattr(self, "_is_reconnecting_session", False)
-            ):
+            if not getattr(self, "_is_reconnecting_session", False):
                 self._awaiting_session_ready = False
             return
         if not isinstance(pending, list) or not pending:
-            if (
-                getattr(self, "_session", None) is session
-                and not getattr(self, "_disconnecting", False)
-                and not getattr(self, "_is_reconnecting_session", False)
-            ):
+            if not getattr(self, "_is_reconnecting_session", False):
                 self._awaiting_session_ready = False
             return
         self._draining_tool_results = True
