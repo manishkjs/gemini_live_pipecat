@@ -18,9 +18,12 @@ from rag_function import search_knowledge_base_schema, search_knowledge_base_han
 from diagnostic_buffer import append_diagnostic_log, current_session_id
 from live_call_guards import (
     HeldAudio,
+    MAX_HELD_AUDIO_DRAIN_PASSES,
     MAX_PENDING_DIRECTIVES,
+    MAX_PENDING_TOOL_RESULTS,
     attach_still_coming_note,
     idle_nudge_prompt,
+    is_resumption_handle_error,
     parse_go_away_seconds,
     resolve_live_idle_max_nudges,
     resolve_live_tool_timeout_secs,
@@ -1127,6 +1130,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         if not getattr(self, "_vad_disabled", False):
             reconnecting = bool(getattr(self, "_is_reconnecting_session", False))
             awaiting_ready = bool(getattr(self, "_awaiting_session_ready", False))
+            draining = bool(getattr(self, "_draining_held_audio", False))
             not_ready = (
                 getattr(self, "_session", None) is None
                 or not getattr(self, "_ready_for_realtime_input", False)
@@ -1136,7 +1140,8 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 and not getattr(self, "_audio_input_paused", False)
                 and not getattr(getattr(self, "start_trigger", None), "_mic_gated", False)
                 and (
-                    reconnecting
+                    draining
+                    or reconnecting
                     or (awaiting_ready and not_ready and not getattr(self, "_disconnecting", False))
                 )
             )
@@ -1521,58 +1526,131 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
     # ── Session ID & token usage logging ──────────────────────────────
 
     async def _flush_held_audio(self, session) -> None:
-        """Flush buffered server-VAD PCM chunks in order once a session is ready."""
+        """Flush buffered server-VAD PCM chunks in strict FIFO order once ready."""
         held = getattr(self, "_held_audio", None)
         if not held or getattr(self, "_vad_disabled", False):
             return
-        if (
-            getattr(self, "_disconnecting", False)
-            or getattr(self, "_session", None) is not session
-            or not getattr(self, "_ready_for_realtime_input", False)
-        ):
-            return
-        pieces, lost_ms = held.drain_pieces()
-        if not pieces:
-            return
-        if lost_ms > 0:
-            logger.warning(
-                "[LiveAudioHold] Dropped {}ms of oldest caller audio while reconnecting (buffer cap reached).",
-                lost_ms,
-            )
-        for pcm_bytes, rate in pieces:
+        total_pieces = 0
+        for _ in range(MAX_HELD_AUDIO_DRAIN_PASSES):
             if (
-                getattr(self, "_disconnecting", False)
+                not held
+                or getattr(self, "_disconnecting", False)
                 or getattr(self, "_session", None) is not session
+                or not getattr(self, "_ready_for_realtime_input", False)
             ):
                 break
-            try:
-                await session.send_realtime_input(
-                    audio=Blob(data=pcm_bytes, mime_type=f"audio/pcm;rate={rate}")
-                )
-            except Exception as err:
-                handle_send_err = getattr(self, "_handle_send_error", None)
-                if callable(handle_send_err):
-                    await handle_send_err(err)
+            pieces, lost_ms = held.drain_pieces()
+            if not pieces:
                 break
-        logger.debug("[LiveAudioHold] Flushed {} buffered audio piece(s) on session ready.", len(pieces))
+            if lost_ms > 0:
+                logger.warning(
+                    "[LiveAudioHold] Dropped {}ms of oldest caller audio while reconnecting (buffer cap reached).",
+                    lost_ms,
+                )
+            for pcm_bytes, rate in pieces:
+                if (
+                    getattr(self, "_disconnecting", False)
+                    or getattr(self, "_session", None) is not session
+                ):
+                    return
+                try:
+                    await session.send_realtime_input(
+                        audio=Blob(data=pcm_bytes, mime_type=f"audio/pcm;rate={rate}")
+                    )
+                    total_pieces += 1
+                except Exception as err:
+                    handle_send_err = getattr(self, "_handle_send_error", None)
+                    if callable(handle_send_err):
+                        await handle_send_err(err)
+                    return
+        if total_pieces:
+            logger.debug("[LiveAudioHold] Flushed {} buffered audio piece(s) on session ready.", total_pieces)
+
+    def _queue_pending_tool_result(
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        tool_result_message: dict,
+        *,
+        is_final: bool,
+        spoken: bool,
+    ) -> None:
+        pending = getattr(self, "_pending_tool_results", None)
+        if not isinstance(pending, list):
+            pending = []
+            self._pending_tool_results = pending
+        if is_final:
+            pending[:] = [item for item in pending if item[0] != tool_call_id]
+        if len(pending) >= MAX_PENDING_TOOL_RESULTS:
+            dropped = pending.pop(0)
+            logger.warning(
+                "[LiveToolQueue] Pending tool result queue full ({}); dropped oldest result '{}' (id={}).",
+                MAX_PENDING_TOOL_RESULTS,
+                dropped[1],
+                dropped[0],
+            )
+        pending.append((tool_call_id, tool_name, dict(tool_result_message), is_final, spoken))
+
+    async def _flush_pending_tool_results(self, session, *, resumed: bool) -> None:
+        pending = getattr(self, "_pending_tool_results", None)
+        if not isinstance(pending, list) or not pending:
+            if not resumed:
+                in_flight = getattr(self, "_in_flight_tool_calls", None)
+                if isinstance(in_flight, dict):
+                    in_flight.clear()
+            return
+        if not resumed:
+            # Fresh session has no knowledge of pre-reconnect tool_call_ids (sending
+            # them triggers WS 1007); Pipecat's history re-seed carries their context.
+            pending.clear()
+            in_flight = getattr(self, "_in_flight_tool_calls", None)
+            if isinstance(in_flight, dict):
+                in_flight.clear()
+            return
+        queued = list(pending)
+        pending.clear()
+        for idx, (cid, name, payload, is_final, spoken) in enumerate(queued):
+            if getattr(self, "_disconnecting", False) or getattr(self, "_session", None) is not session:
+                for rem in queued[idx:]:
+                    self._queue_pending_tool_result(
+                        rem[0], rem[1], rem[2], is_final=rem[3], spoken=rem[4]
+                    )
+                break
+            await self._tool_result(cid, name, payload, is_final=is_final, spoken=spoken)
 
     async def _handle_session_ready(self, session):
         self._avatar_mp4_buffer = bytearray()
         self._session_ready_for_media_check = True
+        was_resumed = bool(getattr(self, "_attempted_resumption_handle", None))
         self._attempted_resumption_handle = None
-        self._awaiting_session_ready = False
+        self._resumption_handle_failures = 0
         self._has_connected_once = True
-        await super()._handle_session_ready(session)
-        session_id = getattr(session, 'session_id', None) or getattr(session, 'id', None)
-        if session_id:
-            logger.info(f"Session ID Established: {session_id}")
-        on_ready = getattr(getattr(self, "persona_architecture", None), "on_session_ready", None)
-        if on_ready is not None:
-            try:
-                await on_ready(self, resumed=bool(getattr(self, "_session_resumption_handle", None)))
-            except Exception as exc:
-                logger.warning(f"[Persona] on_session_ready failed: {exc}")
-        await self._flush_held_audio(session)
+        # Keep holding incoming server-VAD audio across super()._handle_session_ready
+        # (which may await history re-seeding), on_ready hooks, and the held-audio
+        # FIFO drain so fresh frames never drop during re-seed or overtake held audio.
+        self._draining_held_audio = True
+        self._draining_held_session = session
+        try:
+            await super()._handle_session_ready(session)
+            session_id = getattr(session, 'session_id', None) or getattr(session, 'id', None)
+            if session_id:
+                logger.info(f"Session ID Established: {session_id}")
+            on_ready = getattr(getattr(self, "persona_architecture", None), "on_session_ready", None)
+            if on_ready is not None:
+                try:
+                    await on_ready(self, resumed=bool(getattr(self, "_session_resumption_handle", None)))
+                except Exception as exc:
+                    logger.warning(f"[Persona] on_session_ready failed: {exc}")
+            await self._flush_pending_tool_results(session, resumed=was_resumed)
+            await self._flush_held_audio(session)
+        finally:
+            if getattr(self, "_draining_held_session", None) is session:
+                self._draining_held_audio = False
+                self._draining_held_session = None
+            if getattr(self, "_session", None) is session and not getattr(
+                self, "_is_reconnecting_session", False
+            ):
+                self._awaiting_session_ready = False
         if (
             getattr(self, "_session", None) is session
             and not getattr(self, "_disconnecting", False)
@@ -1834,16 +1912,21 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         cancellable_by_llm=None,
     ):
         """Wrap Live tool handlers with a JSON-response timeout guard."""
-        effective_timeout = resolve_live_tool_timeout_secs(timeout_secs)
+        raw_timeout = (
+            timeout_secs
+            if timeout_secs is not None
+            else getattr(handler, "_pipecat_timeout_secs", None)
+        )
+        effective_timeout = resolve_live_tool_timeout_secs(raw_timeout)
         wrapped = wrap_live_tool_handler(
             handler,
             tool_name=function_name or "<catch-all>",
             timeout_secs=effective_timeout,
             on_call_finished=self._release_in_flight_tool_call,
         )
-        # Passing timeout_secs=None to Pipecat prevents _timeout_function_call
-        # from emitting a silent FunctionCallCancelFrame (which does not send a
-        # FunctionResponse to Gemini Live and conflicts with AntiCancel).
+        # Passing timeout_secs=None to Pipecat (with _pipecat_timeout_secs
+        # stripped from wrapped) prevents _timeout_function_call from emitting a
+        # silent FunctionCallCancelFrame (no FunctionResponse, fights AntiCancel).
         return super().register_function(
             function_name,
             wrapped,
@@ -1851,6 +1934,18 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             timeout_secs=None,
             cancellable_by_llm=cancellable_by_llm,
         )
+
+    async def run_function_calls(self, function_calls):
+        """Track normalized tool call IDs (including Vertex-synthesized UUIDs)."""
+        in_flight = getattr(self, "_in_flight_tool_calls", None)
+        if not isinstance(in_flight, dict):
+            in_flight = {}
+            self._in_flight_tool_calls = in_flight
+        for fc in function_calls:
+            fc_id = getattr(fc, "tool_call_id", None)
+            if fc_id:
+                in_flight[fc_id] = getattr(fc, "function_name", "") or ""
+        return await super().run_function_calls(function_calls)
 
     def _prepare_tool_result_payload(
         self,
@@ -1887,6 +1982,22 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         is_final: bool = True,
         spoken: bool = True,
     ):
+        if getattr(self, "_disconnecting", False) or not getattr(self, "_session", None):
+            if getattr(self, "_is_reconnecting_session", False) or getattr(
+                self, "_awaiting_session_ready", False
+            ):
+                if isinstance(tool_result_message, dict):
+                    self._queue_pending_tool_result(
+                        tool_call_id,
+                        tool_name,
+                        tool_result_message,
+                        is_final=is_final,
+                        spoken=spoken,
+                    )
+                return
+            if is_final:
+                self._release_in_flight_tool_call(tool_call_id)
+            return
         payload = self._prepare_tool_result_payload(
             tool_call_id,
             tool_result_message,
@@ -2012,6 +2123,19 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         self._is_reconnecting_session = True
         self._awaiting_session_ready = True
         try:
+            # Close any cut-off bot turn (for example after a forced goAway
+            # deadline) so downstream stops playback and _bot_is_responding is
+            # cleared before reconnecting.
+            end_cut_off = getattr(self, "_end_cut_off_bot_turn", None)
+            if callable(end_cut_off):
+                if await end_cut_off():
+                    logger.info(
+                        "[LiveReconnect] Deferred EndFrame released while closing "
+                        "cut-off turn; ending session instead of reconnecting."
+                    )
+                    await self._disconnect()
+                    return
+            self._bot_turn_text_buffer = ""
             self._preserving_reconnect_state = True
             try:
                 await self._disconnect()
@@ -2102,15 +2226,20 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             # MAX_CONSECUTIVE_FAILURES = 3 budget (leaving all 3 slots for custom media
             # fallback and transient errors).
             return True
-        if not was_ready and getattr(self, "_attempted_resumption_handle", None):
-            logger.warning(
-                "[LiveResumption] Setup failed with session_resumption_handle ({}); "
-                "clearing stale handle and retrying fresh session.",
-                error,
-            )
-            self._session_resumption_handle = None
-            self._attempted_resumption_handle = None
-            return True
+        attempted_handle = getattr(self, "_attempted_resumption_handle", None)
+        if not was_ready and attempted_handle:
+            handle_failures = int(getattr(self, "_resumption_handle_failures", 0) or 0) + 1
+            self._resumption_handle_failures = handle_failures
+            if is_resumption_handle_error(error) or handle_failures >= 2:
+                logger.warning(
+                    "[LiveResumption] Setup failed with session_resumption_handle ({}); "
+                    "clearing stale handle and retrying fresh session.",
+                    error,
+                )
+                self._session_resumption_handle = None
+                self._attempted_resumption_handle = None
+                self._resumption_handle_failures = 0
+                return True
         self._reject_custom_media(
             error,
             require_explicit_match=was_ready or bool(getattr(self, "_has_connected_once", False)),
@@ -2118,7 +2247,10 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         should_retry = await super()._handle_connection_error(error)
         if not should_retry:
             self._awaiting_session_ready = False
+            self._draining_held_audio = False
+            self._draining_held_session = None
             self._attempted_resumption_handle = None
+            self._resumption_handle_failures = 0
             self._cancel_go_away_task()
             held = getattr(self, "_held_audio", None)
             if held is not None:
@@ -2126,6 +2258,9 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             pending = getattr(self, "_pending_directives", None)
             if isinstance(pending, list):
                 pending.clear()
+            pending_tools = getattr(self, "_pending_tool_results", None)
+            if isinstance(pending_tools, list):
+                pending_tools.clear()
         return should_retry
 
     async def _disconnect(self):
@@ -2143,6 +2278,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         self._activity_end_sent_for_turn = False
         self._mixin_bot_responding = False
         self._response_started_at = None
+        self._bot_turn_text_buffer = ""
         try:
             return await super()._disconnect()
         finally:
@@ -2153,13 +2289,19 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     self._tool_call_id_to_name = preserved_id_to_name
             else:
                 self._awaiting_session_ready = False
+                self._draining_held_audio = False
+                self._draining_held_session = None
                 self._attempted_resumption_handle = None
+                self._resumption_handle_failures = 0
                 held = getattr(self, "_held_audio", None)
                 if held is not None:
                     held.clear()
                 pending = getattr(self, "_pending_directives", None)
                 if isinstance(pending, list):
                     pending.clear()
+                pending_tools = getattr(self, "_pending_tool_results", None)
+                if isinstance(pending_tools, list):
+                    pending_tools.clear()
                 in_flight = getattr(self, "_in_flight_tool_calls", None)
                 if isinstance(in_flight, dict):
                     in_flight.clear()
@@ -2499,14 +2641,28 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
                 is_final=is_final,
                 spoken=spoken,
             )
+        if self._disconnecting or not self._session:
+            if getattr(self, "_is_reconnecting_session", False) or getattr(
+                self, "_awaiting_session_ready", False
+            ):
+                if isinstance(tool_result_message, dict):
+                    self._queue_pending_tool_result(
+                        tool_call_id,
+                        tool_name,
+                        tool_result_message,
+                        is_final=is_final,
+                        spoken=spoken,
+                    )
+                return
+            if is_final:
+                self._release_in_flight_tool_call(tool_call_id)
+            return
         prepared_payload = self._prepare_tool_result_payload(
             tool_call_id,
             tool_result_message,
             is_final=is_final,
             spoken=spoken,
         )
-        if self._disconnecting or not self._session:
-            return
         from google.genai.types import FunctionResponse
 
         clean_payload = {

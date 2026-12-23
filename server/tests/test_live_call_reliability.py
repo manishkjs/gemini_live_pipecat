@@ -168,11 +168,12 @@ class TestHeldAudioAndParsers(unittest.TestCase):
 
   def test_held_audio_resets_on_sample_rate_change(self):
     held = live_call_guards.HeldAudio(max_secs=5.0)
-    held.put(b"\x01\x02" * 400, 8000, 1)
+    # 1.0s at 8kHz mono PCM16 = 16,000 bytes -> switching to 16kHz drops 1000ms.
+    held.put(b"\x01\x02" * 8000, 8000, 1)
     held.put(b"\x09\x0a" * 800, 16000, 1)
     pieces, lost_ms = held.drain_pieces(piece_secs=1.0)
     self.assertEqual(pieces, [(b"\x09\x0a" * 800, 16000)])
-    self.assertGreater(lost_ms, 0)
+    self.assertEqual(lost_ms, 1000)
 
   def test_parse_go_away_seconds_variants_and_negatives(self):
     self.assertEqual(
@@ -287,6 +288,26 @@ class TestLiveReconnectAndResumption(unittest.IsolatedAsyncioTestCase):
     )
     self.assertFalse(should_retry_2)
     self.assertEqual(svc._consecutive_failures, 1)
+
+    # Transient TCP/DNS blip preserves the resumption handle on attempt #1.
+    svc_blip = _HarnessLiveService()
+    svc_blip._has_connected_once = True
+    svc_blip._session_resumption_handle = "live-handle"
+    await svc_blip._connect(session_resumption_handle="live-handle")
+    should_retry_blip = await svc_blip._handle_connection_error(
+        ConnectionResetError("TCP reset / DNS blip")
+    )
+    self.assertTrue(should_retry_blip)
+    self.assertEqual(svc_blip._session_resumption_handle, "live-handle")
+    self.assertEqual(svc_blip._consecutive_failures, 1)
+
+    # Second consecutive setup failure on the same handle falls back to fresh.
+    await svc_blip._connect(session_resumption_handle="live-handle")
+    should_retry_blip_2 = await svc_blip._handle_connection_error(
+        ConnectionResetError("TCP reset / DNS blip")
+    )
+    self.assertTrue(should_retry_blip_2)
+    self.assertIsNone(svc_blip._session_resumption_handle)
 
   async def test_post_ready_error_preserves_valid_resumption_handle(self):
     svc = _HarnessLiveService()
@@ -571,6 +592,7 @@ class TestToolTimeoutsParallelGuardsAndTranscripts(
       self,
   ):
     svc = _HarnessLiveService()
+    svc._session = SimpleNamespace(id="live-s1")
     msg = SimpleNamespace(
         tool_call=SimpleNamespace(
             function_calls=[
@@ -701,11 +723,17 @@ class TestToolTimeoutsParallelGuardsAndTranscripts(
     self.assertIn("Session turns: 2", joined_info)
     self.assertNotIn("ABCDE1234F", joined_info)
     self.assertIn("ABCDE1234F", "\n".join(private_debug_records))
-    self.assertFalse(
-        log_privacy.is_public_record({"extra": {"private": True}})
-        if hasattr(log_privacy, "is_public_record")
-        else False
-    )
+    with mock.patch.dict(
+        os.environ,
+        {"K_SERVICE": "v2v-demo", "LOG_CONVERSATION_CONTENT": "0"},
+        clear=False,
+    ):
+      self.assertFalse(
+          log_privacy.allow_in_process_log({"extra": {"private": True}})
+      )
+      self.assertTrue(
+          log_privacy.allow_in_process_log({"extra": {"private": False}})
+      )
 
   async def test_usage_metadata_emits_tool_use_prompt_details(self):
     svc = _HarnessLiveService()
@@ -750,6 +778,280 @@ class TestToolTimeoutsParallelGuardsAndTranscripts(
     )
     self.assertTrue(ended)
     self.assertTrue(hung_up.is_set())
+
+
+class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
+  """Tests real Pipecat 1.16.0 subclasses (no FakeBase) for Round 1 invariants."""
+
+  def _make_real_live_service(self) -> agent_live.CustomGeminiLiveLLMService:
+    with mock.patch.object(
+        agent_live.CustomGeminiLiveLLMService, "create_client", return_value=None
+    ):
+      svc = agent_live.CustomGeminiLiveLLMService(
+          api_key="test-key",
+          model="models/gemini-live-1",
+      )
+    svc.push_frame = mock.AsyncMock()
+    svc.stop_all_metrics = mock.AsyncMock()
+    return svc
+
+  async def test_held_audio_strict_fifo_and_no_drops_during_reseed_and_flush(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._vad_disabled = False
+    svc._awaiting_session_ready = True
+    svc._session = None
+    svc._ready_for_realtime_input = False
+
+    # Pre-ready audio arrives while reconnecting.
+    old_a = b"\x01\x00" * 16000  # 1.0s
+    old_b = b"\x02\x00" * 16000  # 1.0s
+    live_reseed = b"\x03\x00" * 320
+    live_mid_flush = b"\x04\x00" * 320
+    await svc._send_user_audio(InputAudioRawFrame(audio=old_a, sample_rate=16000, num_channels=1))
+    await svc._send_user_audio(InputAudioRawFrame(audio=old_b, sample_rate=16000, num_channels=1))
+
+    delivered: list[bytes] = []
+    sent_mid_flush = False
+
+    async def fake_send_realtime_input(**kwargs):
+      nonlocal sent_mid_flush
+      blob = kwargs.get("audio")
+      if blob is not None:
+        delivered.append(blob.data)
+        if not sent_mid_flush:
+          sent_mid_flush = True
+          # Live audio arrives while piece 1 is mid-await; must stay ordered behind old_b.
+          await svc._send_user_audio(
+              InputAudioRawFrame(audio=live_mid_flush, sample_rate=16000, num_channels=1)
+          )
+
+    session = SimpleNamespace(
+        id="reseed-sess",
+        send_realtime_input=mock.AsyncMock(side_effect=fake_send_realtime_input),
+        send_client_content=mock.AsyncMock(),
+    )
+
+    # Simulate Pipecat's no-handle re-seed path: awaits before setting ready=True.
+    svc._context = SimpleNamespace()
+    svc._session_resumption_handle = None
+
+    async def fake_create_initial_response(*, for_reconnect: bool = False):
+      self.assertTrue(for_reconnect)
+      # Live audio arriving during re-seed await must be held, NOT dropped.
+      await svc._send_user_audio(
+          InputAudioRawFrame(audio=live_reseed, sample_rate=16000, num_channels=1)
+      )
+      svc._ready_for_realtime_input = True
+
+    svc._create_initial_response = fake_create_initial_response
+    await svc._handle_session_ready(session)
+
+    self.assertEqual(b"".join(delivered), old_a + old_b + live_reseed + live_mid_flush)
+    self.assertFalse(svc._awaiting_session_ready)
+    self.assertFalse(svc._draining_held_audio)
+
+  async def test_forced_go_away_reconnect_closes_cut_off_bot_turn_and_flushes_directives(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._session = SimpleNamespace(close=mock.AsyncMock(), id="s1")
+    svc._bot_is_responding = True
+    svc._mixin_bot_responding = True
+    svc._bot_turn_text_buffer = "Half spoken reply"
+    svc._connect = mock.AsyncMock()
+
+    await svc._reconnect()
+
+    self.assertFalse(svc._bot_is_responding)
+    self.assertFalse(svc._mixin_bot_responding)
+    self.assertEqual(svc._bot_turn_text_buffer, "")
+    frame_names = [type(call.args[0]).__name__ for call in svc.push_frame.call_args_list]
+    self.assertIn("TTSStoppedFrame", frame_names)
+    self.assertIn("LLMFullResponseEndFrame", frame_names)
+
+    # Quiet directive queued during reconnect now flushes cleanly on ready.
+    self.assertFalse(await svc.inject_directive("resume card", speak_now=False))
+    ready_session = SimpleNamespace(
+        id="s2",
+        send_realtime_input=mock.AsyncMock(),
+        send_client_content=mock.AsyncMock(),
+    )
+    svc._session_resumption_handle = "h2"
+    svc._attempted_resumption_handle = "h2"
+    await svc._handle_session_ready(ready_session)
+    ready_session.send_realtime_input.assert_awaited_once_with(text="resume card")
+
+  async def test_decorator_timeout_secs_stripped_from_pipecat_and_honored_by_wrapper(
+      self,
+  ):
+    svc = self._make_real_live_service()
+
+    async def decorated_tool(params: FunctionCallParams):
+      await params.result_callback({"ok": True})
+
+    decorated_tool._pipecat_timeout_secs = 5.0
+    decorated_tool._pipecat_cancel_on_interruption = False
+    svc.register_function("decorated", decorated_tool)
+
+    item = svc._functions["decorated"]
+    self.assertIsNone(item.timeout_secs)
+    self.assertFalse(item.cancel_on_interruption)
+    self.assertEqual(getattr(item.handler, "_live_timeout_secs", None), 5.0)
+    self.assertFalse(hasattr(item.handler, "_pipecat_timeout_secs"))
+
+  async def test_vertex_idless_parallel_tool_calls_attach_still_coming(self):
+    with (
+        mock.patch.object(
+            agent_live.CustomGeminiLiveVertexLLMService,
+            "_get_credentials",
+            return_value=SimpleNamespace(token="t", valid=True),
+        ),
+        mock.patch.object(
+            agent_live.CustomGeminiLiveVertexLLMService,
+            "create_client",
+            return_value=None,
+        ),
+    ):
+      svc = agent_live.CustomGeminiLiveVertexLLMService(
+          project_id="proj", location="us-central1"
+      )
+    svc.push_frame = mock.AsyncMock()
+    svc._context = SimpleNamespace()
+    dispatched = []
+
+    async def capture_run(fcs):
+      dispatched.extend(fcs)
+
+    with mock.patch.object(
+        agent_live.GeminiLiveVertexLLMService,
+        "run_function_calls",
+        new=mock.AsyncMock(side_effect=capture_run),
+    ):
+      msg = SimpleNamespace(
+          tool_call=SimpleNamespace(
+              function_calls=[
+                  SimpleNamespace(id=None, name="weather", args={}),
+                  SimpleNamespace(id=None, name="flight", args={}),
+              ]
+          )
+      )
+      await svc._handle_msg_tool_call(msg)
+
+    self.assertEqual(len(dispatched), 2)
+    sent_payloads = []
+    svc._session = SimpleNamespace(
+        send_tool_response=mock.AsyncMock(
+            side_effect=lambda function_responses: sent_payloads.append(
+                function_responses.response
+            )
+        )
+    )
+    await svc._tool_result(dispatched[0].tool_call_id, "weather", {"temp": 25})
+    self.assertEqual(sent_payloads[0]["parallel_tools_pending"], ["flight"])
+    svc._completed_tool_calls.add(dispatched[0].tool_call_id)
+    await svc._tool_result(dispatched[1].tool_call_id, "flight", {"gate": "A1"})
+    self.assertNotIn("parallel_tools_note", sent_payloads[1])
+
+  async def test_timeout_race_during_suspended_orig_callback_delivers_exactly_one_response(
+      self,
+  ):
+    delivered = []
+    released = []
+
+    async def slow_cb(result, *, properties=None):
+      if "error" not in result:
+        await asyncio.sleep(0.5)
+      delivered.append(result)
+
+    async def tool_finishing_at_deadline(params: FunctionCallParams):
+      await asyncio.sleep(0.03)
+      await params.result_callback({"ok": True})
+
+    wrapped = live_call_guards.wrap_live_tool_handler(
+        tool_finishing_at_deadline,
+        tool_name="race_tool",
+        timeout_secs=0.05,
+        on_call_finished=lambda cid: released.append(cid),
+    )
+    params = FunctionCallParams(
+        function_name="race_tool",
+        tool_call_id="tc-race",
+        arguments={},
+        llm=None,
+        pipeline_worker=None,
+        context=None,
+        result_callback=slow_cb,
+    )
+    await wrapped(params)
+    self.assertEqual(len(delivered), 1)
+    self.assertEqual(delivered[0]["error"], "timeout")
+
+  async def test_disabled_timeout_still_cleans_in_flight_tool_on_exception(self):
+    released = []
+
+    async def exploding_tool(params: FunctionCallParams):
+      raise RuntimeError("boom")
+
+    wrapped = live_call_guards.wrap_live_tool_handler(
+        exploding_tool,
+        tool_name="boom",
+        timeout_secs=None,
+        on_call_finished=lambda cid: released.append(cid),
+    )
+    params = SimpleNamespace(
+        function_name="boom",
+        tool_call_id="tc-boom",
+        result_callback=mock.AsyncMock(),
+    )
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      await wrapped(params)
+    self.assertEqual(released, ["tc-boom"])
+
+  async def test_tool_result_during_reconnect_queued_and_drained_on_resume_only(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._is_reconnecting_session = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+    svc._in_flight_tool_calls = {"tc-1": "lookup"}
+
+    await svc._tool_result("tc-1", "lookup", {"status": "ok"})
+    self.assertEqual(len(svc._pending_tool_results), 1)
+
+    sent = []
+    resumed_session = SimpleNamespace(
+        id="s-resumed",
+        send_tool_response=mock.AsyncMock(
+            side_effect=lambda function_responses: sent.append(function_responses)
+        ),
+    )
+    svc._session_resumption_handle = "resume-1"
+    svc._attempted_resumption_handle = "resume-1"
+    svc._is_reconnecting_session = False
+    await svc._handle_session_ready(resumed_session)
+    self.assertEqual(len(sent), 1)
+    self.assertEqual(sent[0].id, "tc-1")
+    self.assertEqual(svc._pending_tool_results, [])
+
+    # On a fresh (non-resumed) session, queued old tool_call_ids must be discarded
+    # instead of causing WS 1007.
+    svc._is_reconnecting_session = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+    await svc._tool_result("tc-old", "lookup", {"status": "stale"})
+    fresh_session = SimpleNamespace(
+        id="s-fresh", send_tool_response=mock.AsyncMock()
+    )
+    svc._session_resumption_handle = None
+    svc._attempted_resumption_handle = None
+    svc._is_reconnecting_session = False
+    await svc._handle_session_ready(fresh_session)
+    fresh_session.send_tool_response.assert_not_awaited()
+    self.assertEqual(svc._pending_tool_results, [])
 
 
 if __name__ == "__main__":

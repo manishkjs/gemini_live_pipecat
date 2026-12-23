@@ -433,4 +433,62 @@ test('tool_use_prompt_token_count and details are priced with exact header/drawe
     }),
     null,
   );
+
+  // Cache waterfall stays strictly inside prompt_token_count (never steals from tool_use_prompt text).
+  const cachedAudioPlusToolText = {
+    prompt_token_count: 1000,
+    prompt_details: { audio: 1000 },
+    cached_content_token_count: 1000,
+    tool_use_prompt_token_count: 2000,
+    tool_use_prompt_details: { text: 2000 },
+    response_token_count: 100,
+    response_details: { audio: 100 },
+  };
+  const cachedSplit = accumulateSplit(EMPTY_TOKEN_SPLIT, cachedAudioPlusToolText);
+  assert.equal(cachedSplit.cachedAudioIn, 1000);
+  assert.equal(cachedSplit.cachedTextIn ?? 0, 0);
+  assert.equal(Boolean(cachedSplit.cacheSplitEstimated), false);
+  const cachedCost = calculateTurnCost(model, cachedAudioPlusToolText);
+  assert.ok(cachedCost);
+  const expectedCachedAudioUSD = (
+    1000 * card.cachedAudioInPerMillion
+    + 2000 * card.textInPerMillion
+    + 100 * card.audioOutPerMillion
+  ) / 1_000_000;
+  assert.ok(Math.abs(cachedCost.totalUSD - expectedCachedAudioUSD) < 1e-12);
+
+  // tool_use_prompt_details without tool_use_prompt_token_count stays in header/drawer parity.
+  const detailsWithoutCount = {
+    event_id: 'tool-det-only',
+    prompt_token_count: 1000,
+    prompt_details: { text: 1000 },
+    tool_use_prompt_token_count: null,
+    tool_use_prompt_details: { text: 400 },
+    response_token_count: 100,
+    response_details: { audio: 100 },
+  };
+  const ledger2 = new UsageLedger();
+  assert.equal(ledger2.ingest(detailsWithoutCount), true);
+  const snap2 = ledger2.snapshot('live', model);
+  const drawer2 = computeLiveCostBreakdown(card, snap2.split);
+  const drawer2Total = drawer2.knownUSD + drawer2.residualUSD + drawer2.residualOutUSD;
+  assert.equal(snap2.complete, true);
+  assert.ok(Math.abs(snap2.costUSD - drawer2Total) < 1e-12);
+
+  // Malformed over-attributed record must not poison drawer split while header is 0.
+  const ledgerBad = new UsageLedger();
+  ledgerBad.ingest({
+    event_id: 'bad-over',
+    prompt_token_count: 100,
+    prompt_details: { text: 100 },
+    tool_use_prompt_token_count: 100,
+    tool_use_prompt_details: { text: 200 },
+    response_token_count: 100,
+    response_details: { audio: 100 },
+  });
+  const snapBad = ledgerBad.snapshot('live', model);
+  assert.equal(snapBad.complete, false);
+  assert.equal(snapBad.costUSD, 0);
+  const drawerBad = computeLiveCostBreakdown(card, snapBad.split);
+  assert.equal(drawerBad.knownUSD + drawerBad.residualUSD + drawerBad.residualOutUSD, 0);
 });

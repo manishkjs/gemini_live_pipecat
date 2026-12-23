@@ -34,6 +34,8 @@ DEFAULT_LIVE_TOOL_TIMEOUT_SECS = 15.0
 DEFAULT_LIVE_IDLE_MAX_NUDGES = 3
 DEFAULT_WEB_MAX_CALL_SECS = 1800.0
 MAX_PENDING_DIRECTIVES = 16
+MAX_PENDING_TOOL_RESULTS = 32
+MAX_HELD_AUDIO_DRAIN_PASSES = 32
 
 STILL_COMING_NOTE = (
     "Other tool calls from this turn are still running; wait for their "
@@ -44,9 +46,22 @@ _DISABLE_TOKENS = frozenset({"0", "off", "false", "none", "disabled"})
 _DURATION_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(ms|s)?\s*$", re.IGNORECASE)
 _PIPECAT_HANDLER_ATTRS = (
     "_pipecat_cancel_on_interruption",
-    "_pipecat_timeout_secs",
     "_pipecat_cancellable_by_llm",
     "_pipecat_cleanup",
+)
+_RESUMPTION_ERROR_KEYWORDS = (
+    "resumption",
+    "session not found",
+    "invalid handle",
+    "expired",
+    "cannot resume",
+    "session_resumption",
+    "handle not found",
+    "1007",
+    "1008",
+    "invalid_argument",
+    "not_found",
+    "failed_precondition",
 )
 _IDLE_CHECKIN_PROMPTS = (
     "ask me if I am able to hear you",
@@ -80,6 +95,7 @@ class HeldAudio:
     self.sample_rate: int | None = None
     self.num_channels: int = 1
     self.lost_bytes: int = 0
+    self._lost_ms_accum: float = 0.0
 
   def __bool__(self) -> bool:
     return bool(self._buf)
@@ -93,6 +109,16 @@ class HeldAudio:
     self.sample_rate = None
     self.num_channels = 1
     self.lost_bytes = 0
+    self._lost_ms_accum = 0.0
+
+  def _record_drop(self, dropped_bytes: int) -> None:
+    if dropped_bytes <= 0:
+      return
+    self.lost_bytes += dropped_bytes
+    if self.sample_rate and self.num_channels > 0:
+      bytes_per_sec = self.sample_rate * self.num_channels * PCM16_BYTES_PER_SAMPLE
+      if bytes_per_sec > 0:
+        self._lost_ms_accum += (dropped_bytes / bytes_per_sec) * 1000.0
 
   def put(self, audio: bytes, sample_rate: int, num_channels: int = 1) -> None:
     """Appends PCM16 audio, trimming oldest whole frames past ``max_secs``."""
@@ -107,7 +133,7 @@ class HeldAudio:
     if self.sample_rate is not None and (
         sample_rate != self.sample_rate or num_channels != self.num_channels
     ):
-      self.lost_bytes += len(self._buf)
+      self._record_drop(len(self._buf))
       self._buf.clear()
 
     self.sample_rate = sample_rate
@@ -117,7 +143,7 @@ class HeldAudio:
     max_frames = int(sample_rate * self.max_secs)
     max_bytes = max_frames * frame_bytes
     if max_bytes <= 0:
-      self.lost_bytes += len(self._buf)
+      self._record_drop(len(self._buf))
       self._buf.clear()
       return
 
@@ -126,7 +152,7 @@ class HeldAudio:
       trim = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
       trim = min(trim, len(self._buf))
       del self._buf[:trim]
-      self.lost_bytes += trim
+      self._record_drop(trim)
 
   def drain_pieces(
       self, piece_secs: float = DEFAULT_HELD_AUDIO_PIECE_SECS
@@ -147,12 +173,7 @@ class HeldAudio:
 
     sample_rate = self.sample_rate
     frame_bytes = self.num_channels * PCM16_BYTES_PER_SAMPLE
-    bytes_per_sec = sample_rate * frame_bytes
-    lost_ms = (
-        int(round((self.lost_bytes / bytes_per_sec) * 1000.0))
-        if bytes_per_sec > 0 and self.lost_bytes > 0
-        else 0
-    )
+    lost_ms = int(round(self._lost_ms_accum)) if self._lost_ms_accum > 0 else 0
 
     piece_frames = max(1, int(sample_rate * max(0.05, float(piece_secs))))
     piece_bytes = piece_frames * frame_bytes
@@ -229,6 +250,25 @@ def attach_still_coming_note(
   enriched["parallel_tools_pending"] = list(pending_tool_names)
   enriched["parallel_tools_note"] = STILL_COMING_NOTE
   return enriched
+
+
+def is_resumption_handle_error(error: BaseException) -> bool:
+  """Returns True when ``error`` indicates a rejected or stale resumption handle.
+
+  Transient transport failures (TCP resets, DNS blips, timeouts) return False so
+  reconnect retries can preserve the server-side resumption handle.
+  """
+  if isinstance(error, (ConnectionError, TimeoutError, OSError)):
+    text = str(error).lower()
+    return any(
+        token in text
+        for token in ("resumption", "session not found", "invalid handle", "expired", "1007", "1008")
+    )
+  code = getattr(error, "code", None) or getattr(getattr(error, "rcvd", None), "code", None)
+  if code in (1007, 1008):
+    return True
+  text = f"{type(error).__name__}: {error}".lower()
+  return any(token in text for token in _RESUMPTION_ERROR_KEYWORDS)
 
 
 def resolve_live_tool_timeout_secs(
@@ -380,10 +420,13 @@ def wrap_live_tool_handler(
   handler with bounded cleanup and delivers a structured error dict through
   ``params.result_callback`` so Gemini always receives a matching response.
 
-  Returns ``handler`` unchanged when ``timeout_secs`` is ``None``/non-positive,
-  already wrapped, or a ``DirectFunctionWrapper`` (which uses ``.invoke``).
+  Even when ``timeout_secs`` is disabled (``None``/``<= 0``), wraps the handler
+  with a lightweight cleanup guard when ``on_call_finished`` is supplied so
+  unhandled exceptions never leak in-flight tool tracking. Leaves
+  ``DirectFunctionWrapper`` instances untouched so ``isinstance`` checks remain
+  valid.
   """
-  if timeout_secs is None or timeout_secs <= 0 or not callable(handler):
+  if not callable(handler):
     return handler
   if getattr(handler, "_live_timeout_wrapped", False):
     return handler
@@ -392,19 +435,28 @@ def wrap_live_tool_handler(
   if hasattr(handler, "invoke") and hasattr(handler, "function"):
     return handler
 
+  timeout_enabled = timeout_secs is not None and timeout_secs > 0
+  if not timeout_enabled and on_call_finished is None:
+    return handler
+
   @functools.wraps(handler)
   async def _timed_handler(params: Any) -> Any:
     resolved_name = getattr(params, "function_name", None) or tool_name
     call_id = getattr(params, "tool_call_id", None)
     orig_callback = getattr(params, "result_callback", None)
     if orig_callback is None:
-      return await handler(params)
+      try:
+        return await handler(params)
+      finally:
+        if on_call_finished is not None:
+          on_call_finished(call_id)
 
     final_settled = False
+    final_in_flight = False
     timed_out = False
 
     async def _tracked_callback(result: Any, *, properties: Any = None) -> Any:
-      nonlocal final_settled
+      nonlocal final_settled, final_in_flight
       if timed_out:
         logger.debug(
             "Ignoring late result from timed-out Live tool '{}' (id={}).",
@@ -416,47 +468,72 @@ def wrap_live_tool_handler(
           True if properties is None else bool(getattr(properties, "is_final", True))
       )
       if is_final:
+        if final_in_flight or final_settled:
+          return None
+        final_in_flight = True
+      try:
+        outcome = await _invoke_result_callback(orig_callback, result, properties)
+      finally:
+        if is_final:
+          final_in_flight = False
+      if is_final:
         final_settled = True
-      return await _invoke_result_callback(orig_callback, result, properties)
+      return outcome
 
     wrapped_params = _replace_result_callback(params, _tracked_callback)
+    if not timeout_enabled:
+      try:
+        return await handler(wrapped_params)
+      finally:
+        if on_call_finished is not None and not final_settled:
+          on_call_finished(call_id)
+
+    assert timeout_secs is not None
     task = asyncio.create_task(handler(wrapped_params))
     try:
       done, _ = await asyncio.wait({task}, timeout=timeout_secs)
       if done:
         return task.result()
 
-      timed_out = True
-      task.cancel()
       cancel_grace = min(0.25, max(0.05, timeout_secs / 10.0))
-      done_after_cancel, _ = await asyncio.wait({task}, timeout=cancel_grace)
-      if done_after_cancel:
-        _observe_cancelled_tool_task(task, resolved_name)
-      else:
-        task.add_done_callback(
-            lambda done_task, name=resolved_name: _observe_cancelled_tool_task(
-                done_task, name
-            )
-        )
+      # If the handler already entered its final result_callback right at the
+      # deadline, allow a short grace window for delivery to finish cleanly.
+      if final_in_flight:
+        done_in_grace, _ = await asyncio.wait({task}, timeout=cancel_grace)
+        if done_in_grace:
+          return task.result()
 
-      logger.warning(
-          "Live tool '{}' (id={}) timed out after {:.1f}s; returning timeout "
-          "FunctionResponse so Gemini can continue.",
-          resolved_name,
-          call_id,
-          timeout_secs,
-      )
       if not final_settled:
-        final_settled = True
-        timeout_payload = {
-            "error": "timeout",
-            "tool": resolved_name,
-            "message": (
-                f"Tool '{resolved_name}' timed out after {timeout_secs:g}s. "
-                "Briefly let the caller know and continue without waiting for it."
-            ),
-        }
-        await _invoke_result_callback(orig_callback, timeout_payload)
+        timed_out = True
+        task.cancel()
+        done_after_cancel, _ = await asyncio.wait({task}, timeout=cancel_grace)
+        if done_after_cancel:
+          _observe_cancelled_tool_task(task, resolved_name)
+        else:
+          task.add_done_callback(
+              lambda done_task, name=resolved_name: _observe_cancelled_tool_task(
+                  done_task, name
+              )
+          )
+
+        if not final_settled:
+          logger.warning(
+              "Live tool '{}' (id={}) timed out after {:.1f}s; returning timeout "
+              "FunctionResponse so Gemini can continue.",
+              resolved_name,
+              call_id,
+              timeout_secs,
+          )
+          timeout_payload = {
+              "error": "timeout",
+              "tool": resolved_name,
+              "message": (
+                  f"Tool '{resolved_name}' timed out after {timeout_secs:g}s. "
+                  "Briefly let the caller know and continue without waiting for it."
+              ),
+          }
+          await _invoke_result_callback(orig_callback, timeout_payload)
+          final_settled = True
       return None
     except asyncio.CancelledError:
       if not task.done():
@@ -470,9 +547,12 @@ def wrap_live_tool_handler(
       if on_call_finished is not None and not final_settled:
         on_call_finished(call_id)
 
+  # functools.wraps copies handler.__dict__; strip _pipecat_timeout_secs so
+  # Pipecat's LLMService._resolve_tool_option never re-arms silent cancellation.
+  _timed_handler.__dict__.pop("_pipecat_timeout_secs", None)
   for attr in _PIPECAT_HANDLER_ATTRS:
     if hasattr(handler, attr):
       setattr(_timed_handler, attr, getattr(handler, attr))
   setattr(_timed_handler, "_live_timeout_wrapped", True)
-  setattr(_timed_handler, "_live_timeout_secs", timeout_secs)
+  setattr(_timed_handler, "_live_timeout_secs", timeout_secs if timeout_enabled else None)
   return _timed_handler

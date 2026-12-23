@@ -396,13 +396,9 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
   const split = accumulateSplit(EMPTY_TOKEN_SPLIT, usage);
   const pdSum = Object.values(usage.prompt_details ?? {}).reduce((s, v) => s + (v ?? 0), 0);
   const tpdSum = Object.values(usage.tool_use_prompt_details ?? {}).reduce((s, v) => s + (v ?? 0), 0);
-  const attributedIn = split.audioIn + split.textIn + split.videoIn;
   const attributedOut = split.audioOut + (split.textOut - split.thoughtsOut) + split.videoOut;
-  const hasInputTotal = usage.prompt_token_count != null || usage.tool_use_prompt_token_count != null;
-  const inputTotal = (usage.prompt_token_count ?? 0) + (usage.tool_use_prompt_token_count ?? 0);
   if ((usage.prompt_token_count != null && pdSum > usage.prompt_token_count) ||
       (usage.tool_use_prompt_token_count != null && tpdSum > usage.tool_use_prompt_token_count) ||
-      (hasInputTotal && attributedIn > inputTotal) ||
       (usage.response_token_count != null && attributedOut > usage.response_token_count)) return null;
   const {
     audioInUSD,
@@ -577,12 +573,15 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   const promptTotal = num(usage.prompt_token_count);
   const toolPromptTotal = num(usage.tool_use_prompt_token_count);
   const responseTotal = num(usage.response_token_count);
-  let cachedTextIn = Math.min(textIn, modality(cd, "text"));
-  let cachedAudioIn = Math.min(audioIn, modality(cd, "audio"));
-  let cachedVideoIn = Math.min(videoIn, modality(cd, "video") + modality(cd, "image"));
+  // cached_content_token_count is a subset of prompt_token_count only (never
+  // tool_use_prompt_token_count), so cap and waterfall against prompt*In first.
+  let cachedTextIn = Math.min(promptTextIn, modality(cd, "text"));
+  let cachedAudioIn = Math.min(promptAudioIn, modality(cd, "audio"));
+  let cachedVideoIn = Math.min(promptVideoIn, modality(cd, "video") + modality(cd, "image"));
   const cachedFromDetails = cachedTextIn + cachedAudioIn + cachedVideoIn;
-  const hasInputTotal = usage.prompt_token_count != null || usage.tool_use_prompt_token_count != null;
-  const promptCap = hasInputTotal ? (promptTotal + toolPromptTotal) : (textIn + audioIn + videoIn);
+  const promptCap = usage.prompt_token_count != null
+    ? promptTotal
+    : (promptTextIn + promptAudioIn + promptVideoIn);
   const cachedIn = promptCap > 0
     ? Math.min(promptCap, Math.max(num(usage.cached_content_token_count), cachedFromDetails))
     : 0;
@@ -591,9 +590,9 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   let turnCacheEstimated = false;
   let remCached = Math.max(0, cachedIn - cachedFromDetails);
   if (remCached > 0) {
-    const remText = Math.max(0, textIn - cachedTextIn);
-    const remAudio = Math.max(0, audioIn - cachedAudioIn);
-    const remVideo = Math.max(0, videoIn - cachedVideoIn);
+    const remText = Math.max(0, promptTextIn - cachedTextIn);
+    const remAudio = Math.max(0, promptAudioIn - cachedAudioIn);
+    const remVideo = Math.max(0, promptVideoIn - cachedVideoIn);
     const mixed = (remText > 0 ? 1 : 0) + (remAudio > 0 ? 1 : 0) + (remVideo > 0 ? 1 : 0) > 1;
     const addText = Math.min(remText, remCached);
     cachedTextIn += addText;

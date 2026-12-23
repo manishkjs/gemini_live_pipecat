@@ -1,4 +1,11 @@
-import { accumulateSplit, calculateTurnCost, EMPTY_TOKEN_SPLIT, type TokenSplit, type UsageTokenData } from "./pricing.ts";
+import {
+  accumulateSplit,
+  calculateTurnCost,
+  EMPTY_TOKEN_SPLIT,
+  getLiveRateCard,
+  type TokenSplit,
+  type UsageTokenData,
+} from "./pricing.ts";
 
 export type UsageRecord = UsageTokenData & {
   event_id?: string;
@@ -49,10 +56,11 @@ export class UsageLedger {
         + (record.tool_use_prompt_token_count ?? 0)
         + (record.response_token_count ?? 0)
       );
-      split = accumulateSplit(split, record);
       if (engine === "live") {
-        const cost = calculateTurnCost(record.model ?? model, record);
+        const effectiveModel = record.model ?? model;
+        const cost = calculateTurnCost(effectiveModel, record);
         if (cost) {
+          split = accumulateSplit(split, record);
           costUSD += cost.totalUSD;
           estimated ||= cost.estimated;
           if (cost.incomplete) {
@@ -65,11 +73,18 @@ export class UsageLedger {
             maxUSD += cost.maxUSD;
           }
         } else {
+          // Only fold unpriced models into split; skip records rejected as malformed
+          // so header cost and observability drawer split stay in exact parity.
+          if (getLiveRateCard(effectiveModel) === null) {
+            split = accumulateSplit(split, record);
+          }
           estimated = true;
           complete = false;
           minUSD = null;
           maxUSD = null;
         }
+      } else {
+        split = accumulateSplit(split, record);
       }
     }
     return { tokens, split, costUSD, minUSD, maxUSD, estimated, complete, incomplete };
