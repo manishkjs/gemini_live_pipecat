@@ -460,11 +460,38 @@ def wrap_live_tool_handler(
           on_call_finished(call_id)
 
     final_claimed = False
+    final_delivered = False
     timed_out = False
     delivery_task: asyncio.Task[Any] | None = None
+    delivery_ceiling = (
+        max(2.0, float(timeout_secs)) if timeout_enabled and timeout_secs is not None else 0.0
+    )
+
+    released = False
+
+    def _release_once() -> None:
+      nonlocal released
+      if on_call_finished is not None and not final_delivered and not released:
+        released = True
+        on_call_finished(call_id)
+
+    async def _run_final_delivery(result: Any, properties: Any) -> Any:
+      nonlocal final_delivered
+      try:
+        coro = _invoke_result_callback(orig_callback, result, properties)
+        outcome = (
+            await asyncio.wait_for(coro, timeout=delivery_ceiling)
+            if delivery_ceiling > 0
+            else await coro
+        )
+        final_delivered = True
+        return outcome
+      except BaseException:
+        _release_once()
+        raise
 
     async def _tracked_callback(result: Any, *, properties: Any = None) -> Any:
-      nonlocal final_claimed, delivery_task
+      nonlocal final_claimed, final_delivered, delivery_task
       if timed_out:
         logger.debug(
             "Ignoring late result from timed-out Live tool '{}' (id={}).",
@@ -480,12 +507,16 @@ def wrap_live_tool_handler(
       if final_claimed:
         return None
       final_claimed = True
+      if not timeout_enabled:
+        # No handler deadline: await directly so external cancellation cancels
+        # the callback cleanly instead of detaching a shielded task.
+        outcome = await _invoke_result_callback(orig_callback, result, properties)
+        final_delivered = True
+        return outcome
       # Run final result_callback in an independent task so cancelling a slow
       # handler at the deadline never aborts Pipecat's already-settled
       # broadcast_frame (runner_item.settled=True) or triggers duplicate sends.
-      delivery_task = asyncio.create_task(
-          _invoke_result_callback(orig_callback, result, properties)
-      )
+      delivery_task = asyncio.create_task(_run_final_delivery(result, properties))
       return await asyncio.shield(delivery_task)
 
     wrapped_params = _replace_result_callback(params, _tracked_callback)
@@ -493,8 +524,7 @@ def wrap_live_tool_handler(
       try:
         return await handler(wrapped_params)
       finally:
-        if on_call_finished is not None and not final_claimed:
-          on_call_finished(call_id)
+        _release_once()
 
     assert timeout_secs is not None
     task = asyncio.create_task(handler(wrapped_params))
@@ -521,8 +551,8 @@ def wrap_live_tool_handler(
 
       if final_claimed:
         # Real final delivery already claimed Pipecat's result_callback; let
-        # delivery_task finish cleanly without sending a rejected/duplicate
-        # timeout response.
+        # delivery_task finish within its bounded ceiling without sending a
+        # rejected/duplicate timeout response.
         if delivery_task is not None and not delivery_task.done():
           done_deliv, _ = await asyncio.wait({delivery_task}, timeout=cancel_grace)
           if done_deliv:
@@ -552,6 +582,7 @@ def wrap_live_tool_handler(
           ),
       }
       await _invoke_result_callback(orig_callback, timeout_payload)
+      final_delivered = True
       return None
     except asyncio.CancelledError:
       for pending_task in (task, delivery_task):
@@ -561,10 +592,11 @@ def wrap_live_tool_handler(
             await asyncio.wait({pending_task}, timeout=0.25)
           except Exception:
             pass
+      _release_once()
       raise
     finally:
-      if on_call_finished is not None and not final_claimed:
-        on_call_finished(call_id)
+      if delivery_task is None or delivery_task.done():
+        _release_once()
 
   # functools.wraps copies handler.__dict__; strip _pipecat_timeout_secs so
   # Pipecat's LLMService._resolve_tool_option never re-arms silent cancellation.

@@ -1192,6 +1192,155 @@ class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
       await drain_task
     self.assertEqual([item[0] for item in svc._pending_tool_results], ["c1", "c2"])
 
+  async def test_tool_finishing_during_held_audio_flush_is_delivered_not_stranded(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._vad_disabled = False
+    svc._awaiting_session_ready = True
+    svc._session = None
+    svc._ready_for_realtime_input = False
+
+    await svc._send_user_audio(
+        InputAudioRawFrame(audio=b"\x01\x00" * 16000, sample_rate=16000, num_channels=1)
+    )
+    svc._in_flight_tool_calls = {"tc-mid-audio": "lookup"}
+    svc._record_tool_call_epoch("tc-mid-audio")
+
+    sent_tools = []
+    fired_tool = False
+
+    async def send_audio_with_mid_tool(**kwargs):
+      nonlocal fired_tool
+      if not fired_tool and kwargs.get("audio") is not None:
+        fired_tool = True
+        await svc._tool_result("tc-mid-audio", "lookup", {"ok": True})
+
+    s_resumed = SimpleNamespace(
+        id="s-audio-tool",
+        send_realtime_input=mock.AsyncMock(side_effect=send_audio_with_mid_tool),
+        send_tool_response=mock.AsyncMock(
+            side_effect=lambda function_responses: sent_tools.append(
+                function_responses.id
+            )
+        ),
+    )
+    svc._session_resumption_handle = "h-audio-tool"
+    svc._attempted_resumption_handle = "h-audio-tool"
+    await svc._handle_session_ready(s_resumed)
+
+    self.assertEqual(sent_tools, ["tc-mid-audio"])
+    self.assertEqual(getattr(svc, "_pending_tool_results", []), [])
+    self.assertFalse(svc._awaiting_session_ready)
+    self.assertEqual(svc._in_flight_tool_calls, {})
+
+  async def test_stale_handler_exception_retains_epoch_for_pipecat_error_result(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._in_flight_tool_calls = {"old-err": "boom"}
+    svc._record_tool_call_epoch("old-err")
+
+    async def failing_tool(params: FunctionCallParams):
+      raise RuntimeError("upstream failed")
+
+    svc.register_function("boom", failing_tool, timeout_secs=5.0)
+    sent = []
+    fresh = SimpleNamespace(
+        id="s-fresh-err",
+        send_tool_response=mock.AsyncMock(
+            side_effect=lambda function_responses: sent.append(function_responses)
+        ),
+    )
+    svc._session_resumption_handle = None
+    svc._attempted_resumption_handle = None
+    await svc._handle_session_ready(fresh)
+
+    params = FunctionCallParams(
+        function_name="boom",
+        tool_call_id="old-err",
+        arguments={},
+        llm=svc,
+        pipeline_worker=None,
+        context=None,
+        result_callback=mock.AsyncMock(),
+    )
+    with self.assertRaisesRegex(RuntimeError, "upstream failed"):
+      await svc._functions["boom"].handler(params)
+
+    await svc._tool_result("old-err", "boom", {"error": "upstream failed"})
+    self.assertEqual(sent, [])
+    self.assertNotIn("old-err", svc._tool_call_epoch)
+
+  async def test_delivery_task_failure_and_disabled_timeout_cancel_cleanup(self):
+    cb_started = asyncio.Event()
+    cb_cancelled = asyncio.Event()
+    released_1 = []
+
+    async def blocked_cb(result, *, properties=None):
+      cb_started.set()
+      try:
+        await asyncio.sleep(5.0)
+      except asyncio.CancelledError:
+        cb_cancelled.set()
+        raise
+
+    async def tool_1(params: FunctionCallParams):
+      await params.result_callback({"ok": True})
+
+    wrapped_1 = live_call_guards.wrap_live_tool_handler(
+        tool_1,
+        tool_name="t1",
+        timeout_secs=None,
+        on_call_finished=lambda cid: released_1.append(cid),
+    )
+    t1 = asyncio.create_task(
+        wrapped_1(
+            FunctionCallParams(
+                function_name="t1",
+                tool_call_id="tc-cancel-none",
+                arguments={},
+                llm=None,
+                pipeline_worker=None,
+                context=None,
+                result_callback=blocked_cb,
+            )
+        )
+    )
+    await asyncio.wait_for(cb_started.wait(), timeout=0.5)
+    t1.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await t1
+    await asyncio.wait_for(cb_cancelled.wait(), timeout=0.5)
+    self.assertEqual(released_1, ["tc-cancel-none"])
+
+    released_2 = []
+
+    async def raising_cb(result, *, properties=None):
+      raise RuntimeError("transport closed")
+
+    wrapped_2 = live_call_guards.wrap_live_tool_handler(
+        tool_1,
+        tool_name="t2",
+        timeout_secs=0.5,
+        on_call_finished=lambda cid: released_2.append(cid),
+    )
+    with self.assertRaisesRegex(RuntimeError, "transport closed"):
+      await wrapped_2(
+          FunctionCallParams(
+              function_name="t2",
+              tool_call_id="tc-raise-cb",
+              arguments={},
+              llm=None,
+              pipeline_worker=None,
+              context=None,
+              result_callback=raising_cb,
+          )
+      )
+    self.assertEqual(released_2, ["tc-raise-cb"])
+
   async def test_disabled_timeout_still_cleans_in_flight_tool_on_exception(self):
     released = []
 

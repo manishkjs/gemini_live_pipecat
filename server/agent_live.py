@@ -1662,9 +1662,29 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     and not getattr(self, "_disconnecting", False)
                 ):
                     pending.pop(0)
+            if (
+                pending
+                and getattr(self, "_session", None) is session
+                and not getattr(self, "_disconnecting", False)
+            ):
+                logger.warning(
+                    "[LiveToolQueue] Drain cap reached with {} overflow tool result(s) "
+                    "still pending; clearing overflow so live tool writes resume.",
+                    len(pending),
+                )
+                pending.clear()
         finally:
             self._draining_tool_results = False
             self._active_tool_drain_item = None
+            # Atomically flip _awaiting_session_ready=False as soon as the tool
+            # drain completes on the active session (zero await gap where a new
+            # tool result could queue after the drain already exited).
+            if (
+                getattr(self, "_session", None) is session
+                and not getattr(self, "_disconnecting", False)
+                and not getattr(self, "_is_reconnecting_session", False)
+            ):
+                self._awaiting_session_ready = False
 
     async def _handle_session_ready(self, session):
         self._avatar_mp4_buffer = bytearray()
@@ -1695,8 +1715,6 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             self._draining_held_session = session
         try:
             await super()._handle_session_ready(session)
-            if getattr(self, "_session", None) is session:
-                self._has_connected_once = True
             session_id = getattr(session, 'session_id', None) or getattr(session, 'id', None)
             if session_id:
                 logger.info(f"Session ID Established: {session_id}")
@@ -1706,8 +1724,16 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     await on_ready(self, resumed=bool(getattr(self, "_session_resumption_handle", None)))
                 except Exception as exc:
                     logger.warning(f"[Persona] on_session_ready failed: {exc}")
-            await self._flush_pending_tool_results(session, resumed=was_resumed)
+            # Flush held audio BEFORE pending tool results so any tool finishing
+            # during audio replay is drained atomically before _awaiting_session_ready
+            # flips to False.
             await self._flush_held_audio(session)
+            if getattr(self, "_draining_held_session", None) is session:
+                self._draining_held_audio = False
+                self._draining_held_session = None
+            await self._flush_pending_tool_results(session, resumed=was_resumed)
+            if getattr(self, "_session", None) is session:
+                self._has_connected_once = True
         finally:
             if getattr(self, "_draining_held_session", None) is session:
                 self._draining_held_audio = False
@@ -1967,15 +1993,21 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         except Exception as e:
             logger.error(f"❌ [FactStore Injection] Error sending client_content: {e}")
 
-    def _release_in_flight_tool_call(self, tool_call_id: str | None) -> None:
+    def _release_in_flight_tool_call(
+        self, tool_call_id: str | None, *, retire_epoch: bool = False
+    ) -> None:
         if not tool_call_id:
             return
         in_flight = getattr(self, "_in_flight_tool_calls", None)
         if isinstance(in_flight, dict):
             in_flight.pop(tool_call_id, None)
-        epochs = getattr(self, "_tool_call_epoch", None)
-        if isinstance(epochs, dict):
-            epochs.pop(tool_call_id, None)
+        # Keep _tool_call_epoch intact when only removing from the active
+        # sibling list (e.g. handler exception cleanup before Pipecat emits its
+        # error FunctionCallResultFrame); retire it once _tool_result finishes.
+        if retire_epoch:
+            epochs = getattr(self, "_tool_call_epoch", None)
+            if isinstance(epochs, dict):
+                epochs.pop(tool_call_id, None)
 
     def _record_tool_call_epoch(self, tool_call_id: str | None) -> None:
         if not tool_call_id:
@@ -2075,7 +2107,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             if pending_names:
                 payload = attach_still_coming_note(tool_result_message, pending_names)
         if is_final:
-            self._release_in_flight_tool_call(tool_call_id)
+            self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
         return payload
 
     async def _tool_result(
@@ -2095,7 +2127,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 tool_call_id,
             )
             if is_final:
-                self._release_in_flight_tool_call(tool_call_id)
+                self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
             return
         if self._should_queue_tool_result(from_drain=_from_drain):
             if (
@@ -2113,7 +2145,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     )
                 return
             if is_final:
-                self._release_in_flight_tool_call(tool_call_id)
+                self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
             return
         payload = self._prepare_tool_result_payload(
             tool_call_id,
@@ -2771,7 +2803,7 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
                 tool_call_id,
             )
             if is_final:
-                self._release_in_flight_tool_call(tool_call_id)
+                self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
             return
         if self._should_queue_tool_result(from_drain=_from_drain):
             if (
@@ -2789,7 +2821,7 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
                     )
                 return
             if is_final:
-                self._release_in_flight_tool_call(tool_call_id)
+                self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
             return
         prepared_payload = self._prepare_tool_result_payload(
             tool_call_id,
