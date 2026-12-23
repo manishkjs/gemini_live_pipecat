@@ -370,3 +370,127 @@ test('getGemini38TtsRateLabel rolls over on 2027-01-01 (D3)', () => {
   assert.equal(getGemini38TtsRateLabel('gemini-3.8-flash-lite-tts', '2027-01-01'), '$1.00 / 1M in · $12.00 / 1M audio out');
   assert.equal(getGemini38TtsRateLabel('gemini-3.1-flash-tts-preview', '2027-01-01'), null);
 });
+
+test('tool_use_prompt_token_count and details are priced with exact header/drawer parity', async () => {
+  const { UsageLedger } = await import('../src/lib/usage-ledger.ts');
+  const model = 'gemini-live-1';
+  const card = getLiveRateCard(model);
+  assert.ok(card);
+
+  const turnWithDetails = {
+    prompt_token_count: 1000,
+    tool_use_prompt_token_count: 400,
+    response_token_count: 200,
+    total_token_count: 1600,
+    prompt_details: { text: 1000 },
+    tool_use_prompt_details: { text: 400 },
+    response_details: { audio: 200 },
+  };
+  const costWithDetails = calculateTurnCost(model, turnWithDetails);
+  assert.ok(costWithDetails);
+  assert.equal(costWithDetails.estimated, false);
+  assert.equal(costWithDetails.residualTokens, 0);
+  const expectedDetailed = (1400 * card.textInPerMillion + 200 * card.audioOutPerMillion) / 1_000_000;
+  assert.ok(Math.abs(costWithDetails.totalUSD - expectedDetailed) < 1e-12);
+
+  // When tool_use_prompt_details is absent, tokens land in residualIn and stay priced honestly.
+  const turnWithoutToolDetails = {
+    prompt_token_count: 1000,
+    tool_use_prompt_token_count: 300,
+    response_token_count: 100,
+    total_token_count: 1400,
+    prompt_details: { text: 1000 },
+    response_details: { audio: 100 },
+  };
+  const costNoToolDetails = calculateTurnCost(model, turnWithoutToolDetails);
+  assert.ok(costNoToolDetails);
+  assert.equal(costNoToolDetails.estimated, true);
+  assert.equal(costNoToolDetails.residualTokens, 300);
+
+  // Header/drawer parity across both turns (< 1e-12).
+  let split = EMPTY_TOKEN_SPLIT;
+  split = accumulateSplit(split, turnWithDetails);
+  split = accumulateSplit(split, turnWithoutToolDetails);
+  const drawer = computeLiveCostBreakdown(card, split);
+  const drawerTotal = drawer.knownUSD + drawer.residualUSD + drawer.residualOutUSD;
+  assert.ok(Math.abs(drawerTotal - (costWithDetails.totalUSD + costNoToolDetails.totalUSD)) < 1e-12);
+
+  // UsageLedger validates and totals tool_use_prompt_token_count cleanly.
+  const ledger = new UsageLedger();
+  assert.equal(ledger.ingest({ event_id: 'bad-tool', prompt_token_count: 100, tool_use_prompt_token_count: -5 }), false);
+  assert.equal(ledger.ingest({ event_id: 't1', ...turnWithDetails }), true);
+  assert.equal(ledger.ingest({ event_id: 't2', ...turnWithoutToolDetails }), true);
+  const snap = ledger.snapshot('live', model);
+  assert.ok(Math.abs(snap.costUSD - drawerTotal) < 1e-12);
+
+  // Negative / over-attributed tool_use_prompt payloads return null.
+  assert.equal(calculateTurnCost(model, { ...turnWithDetails, tool_use_prompt_token_count: -1 }), null);
+  assert.equal(
+    calculateTurnCost(model, {
+      ...turnWithDetails,
+      tool_use_prompt_token_count: 100,
+      tool_use_prompt_details: { text: 150 },
+    }),
+    null,
+  );
+
+  // Cache waterfall stays strictly inside prompt_token_count (never steals from tool_use_prompt text).
+  const cachedAudioPlusToolText = {
+    prompt_token_count: 1000,
+    prompt_details: { audio: 1000 },
+    cached_content_token_count: 1000,
+    tool_use_prompt_token_count: 2000,
+    tool_use_prompt_details: { text: 2000 },
+    response_token_count: 100,
+    response_details: { audio: 100 },
+  };
+  const cachedSplit = accumulateSplit(EMPTY_TOKEN_SPLIT, cachedAudioPlusToolText);
+  assert.equal(cachedSplit.cachedAudioIn, 1000);
+  assert.equal(cachedSplit.cachedTextIn ?? 0, 0);
+  assert.equal(Boolean(cachedSplit.cacheSplitEstimated), false);
+  const cachedCost = calculateTurnCost(model, cachedAudioPlusToolText);
+  assert.ok(cachedCost);
+  const expectedCachedAudioUSD = (
+    1000 * card.cachedAudioInPerMillion
+    + 2000 * card.textInPerMillion
+    + 100 * card.audioOutPerMillion
+  ) / 1_000_000;
+  assert.ok(Math.abs(cachedCost.totalUSD - expectedCachedAudioUSD) < 1e-12);
+
+  // tool_use_prompt_details without tool_use_prompt_token_count stays in header/drawer parity.
+  const detailsWithoutCount = {
+    event_id: 'tool-det-only',
+    prompt_token_count: 1000,
+    prompt_details: { text: 1000 },
+    tool_use_prompt_token_count: null,
+    tool_use_prompt_details: { text: 400 },
+    response_token_count: 100,
+    response_details: { audio: 100 },
+  };
+  const ledger2 = new UsageLedger();
+  assert.equal(ledger2.ingest(detailsWithoutCount), true);
+  const snap2 = ledger2.snapshot('live', model);
+  const drawer2 = computeLiveCostBreakdown(card, snap2.split);
+  const drawer2Total = drawer2.knownUSD + drawer2.residualUSD + drawer2.residualOutUSD;
+  assert.equal(snap2.complete, true);
+  assert.equal(snap2.tokens, 1500);
+  assert.ok(Math.abs(snap2.costUSD - drawer2Total) < 1e-12);
+
+  // Malformed over-attributed record must not poison drawer split or tokens while header is 0.
+  const ledgerBad = new UsageLedger();
+  ledgerBad.ingest({
+    event_id: 'bad-over',
+    prompt_token_count: 100,
+    prompt_details: { text: 100 },
+    tool_use_prompt_token_count: 100,
+    tool_use_prompt_details: { text: 200 },
+    response_token_count: 100,
+    response_details: { audio: 100 },
+  });
+  const snapBad = ledgerBad.snapshot('live', model);
+  assert.equal(snapBad.complete, false);
+  assert.equal(snapBad.costUSD, 0);
+  assert.equal(snapBad.tokens, 0);
+  const drawerBad = computeLiveCostBreakdown(card, snapBad.split);
+  assert.equal(drawerBad.knownUSD + drawerBad.residualUSD + drawerBad.residualOutUSD, 0);
+});

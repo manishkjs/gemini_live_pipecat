@@ -1,4 +1,11 @@
-import { accumulateSplit, calculateTurnCost, EMPTY_TOKEN_SPLIT, type TokenSplit, type UsageTokenData } from "./pricing.ts";
+import {
+  accumulateSplit,
+  calculateTurnCost,
+  EMPTY_TOKEN_SPLIT,
+  getLiveRateCard,
+  type TokenSplit,
+  type UsageTokenData,
+} from "./pricing.ts";
 
 export type UsageRecord = UsageTokenData & {
   event_id?: string;
@@ -20,6 +27,7 @@ export class UsageLedger {
     if (record.phase === "interim") return false;
     for (const value of [
       record.prompt_token_count,
+      record.tool_use_prompt_token_count,
       record.response_token_count,
       record.total_token_count,
       record.duplex_audio_seconds,
@@ -43,11 +51,21 @@ export class UsageLedger {
     let estimated = false, complete = true, incomplete = false;
     let split: TokenSplit = { ...EMPTY_TOKEN_SPLIT };
     for (const record of this.records.values()) {
-      tokens += record.total_token_count ?? ((record.prompt_token_count ?? 0) + (record.response_token_count ?? 0));
-      split = accumulateSplit(split, record);
+      const toolDetailSum = Object.values(record.tool_use_prompt_details ?? {}).reduce(
+        (sum, val) => sum + (typeof val === "number" && Number.isSafeInteger(val) && val >= 0 ? val : 0),
+        0,
+      );
+      const recordTokens = record.total_token_count ?? (
+        (record.prompt_token_count ?? 0)
+        + (record.tool_use_prompt_token_count ?? toolDetailSum)
+        + (record.response_token_count ?? 0)
+      );
       if (engine === "live") {
-        const cost = calculateTurnCost(record.model ?? model, record);
+        const effectiveModel = record.model ?? model;
+        const cost = calculateTurnCost(effectiveModel, record);
         if (cost) {
+          tokens += recordTokens;
+          split = accumulateSplit(split, record);
           costUSD += cost.totalUSD;
           estimated ||= cost.estimated;
           if (cost.incomplete) {
@@ -60,11 +78,20 @@ export class UsageLedger {
             maxUSD += cost.maxUSD;
           }
         } else {
+          // Only fold unpriced models into split/tokens; skip records rejected as malformed
+          // so header cost and observability drawer split stay in exact parity.
+          if (getLiveRateCard(effectiveModel) === null) {
+            tokens += recordTokens;
+            split = accumulateSplit(split, record);
+          }
           estimated = true;
           complete = false;
           minUSD = null;
           maxUSD = null;
         }
+      } else {
+        tokens += recordTokens;
+        split = accumulateSplit(split, record);
       }
     }
     return { tokens, split, costUSD, minUSD, maxUSD, estimated, complete, incomplete };
