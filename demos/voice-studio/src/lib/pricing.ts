@@ -195,11 +195,13 @@ export function supportsLiveCacheDiscount(model: string): boolean {
 
 export interface UsageTokenData {
   prompt_token_count?: number | null;
+  tool_use_prompt_token_count?: number | null;
   response_token_count?: number | null;
   thoughts_token_count?: number | null;
   cached_content_token_count?: number | null;
   total_token_count?: number | null;
   prompt_details?: { text?: number; audio?: number; video?: number; image?: number };
+  tool_use_prompt_details?: { text?: number; audio?: number; video?: number; image?: number };
   response_details?: { text?: number; audio?: number; video?: number; image?: number };
   cache_details?: { text?: number; audio?: number; video?: number; image?: number };
   duplex_audio_seconds?: number | null;
@@ -377,6 +379,7 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
 
   const counters = [
     usage.prompt_token_count,
+    usage.tool_use_prompt_token_count,
     usage.response_token_count,
     usage.thoughts_token_count,
     usage.total_token_count,
@@ -385,14 +388,21 @@ export function calculateTurnCost(model: string, usage?: UsageTokenData | null):
   ];
   const details = [
     ...Object.values(usage.prompt_details ?? {}),
+    ...Object.values(usage.tool_use_prompt_details ?? {}),
     ...Object.values(usage.response_details ?? {}),
     ...Object.values(usage.cache_details ?? {}),
   ];
   if ([...counters, ...details].some(n => n != null && (!Number.isSafeInteger(n) || n < 0))) return null;
   const split = accumulateSplit(EMPTY_TOKEN_SPLIT, usage);
+  const pdSum = Object.values(usage.prompt_details ?? {}).reduce((s, v) => s + (v ?? 0), 0);
+  const tpdSum = Object.values(usage.tool_use_prompt_details ?? {}).reduce((s, v) => s + (v ?? 0), 0);
   const attributedIn = split.audioIn + split.textIn + split.videoIn;
   const attributedOut = split.audioOut + (split.textOut - split.thoughtsOut) + split.videoOut;
-  if ((usage.prompt_token_count != null && attributedIn > usage.prompt_token_count) ||
+  const hasInputTotal = usage.prompt_token_count != null || usage.tool_use_prompt_token_count != null;
+  const inputTotal = (usage.prompt_token_count ?? 0) + (usage.tool_use_prompt_token_count ?? 0);
+  if ((usage.prompt_token_count != null && pdSum > usage.prompt_token_count) ||
+      (usage.tool_use_prompt_token_count != null && tpdSum > usage.tool_use_prompt_token_count) ||
+      (hasInputTotal && attributedIn > inputTotal) ||
       (usage.response_token_count != null && attributedOut > usage.response_token_count)) return null;
   const {
     audioInUSD,
@@ -543,27 +553,36 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   const num = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0);
 
   const pd = (usage.prompt_details || {}) as Record<string, number>;
+  const tpd = (usage.tool_use_prompt_details || {}) as Record<string, number>;
   const rd = (usage.response_details || {}) as Record<string, number>;
   const cd = (usage.cache_details || {}) as Record<string, number>;
 
   const modality = (details: Record<string, number>, name: string) => Object.entries(details)
     .filter(([key]) => key.toLowerCase().replace(/^modality\./, "") === name)
     .reduce((sum, [, value]) => sum + num(value), 0);
-  const textIn = modality(pd, "text");
-  const audioIn = modality(pd, "audio");
-  const videoIn = modality(pd, "video") + modality(pd, "image");
+  const promptTextIn = modality(pd, "text");
+  const promptAudioIn = modality(pd, "audio");
+  const promptVideoIn = modality(pd, "video") + modality(pd, "image");
+  const toolTextIn = modality(tpd, "text");
+  const toolAudioIn = modality(tpd, "audio");
+  const toolVideoIn = modality(tpd, "video") + modality(tpd, "image");
+  const textIn = promptTextIn + toolTextIn;
+  const audioIn = promptAudioIn + toolAudioIn;
+  const videoIn = promptVideoIn + toolVideoIn;
   const textOut = modality(rd, "text");
   const audioOut = modality(rd, "audio");
   const videoOut = modality(rd, "video") + modality(rd, "image");
   const thoughtsOut = num(usage.thoughts_token_count);
 
   const promptTotal = num(usage.prompt_token_count);
+  const toolPromptTotal = num(usage.tool_use_prompt_token_count);
   const responseTotal = num(usage.response_token_count);
   let cachedTextIn = Math.min(textIn, modality(cd, "text"));
   let cachedAudioIn = Math.min(audioIn, modality(cd, "audio"));
   let cachedVideoIn = Math.min(videoIn, modality(cd, "video") + modality(cd, "image"));
   const cachedFromDetails = cachedTextIn + cachedAudioIn + cachedVideoIn;
-  const promptCap = usage.prompt_token_count != null ? promptTotal : textIn + audioIn + videoIn;
+  const hasInputTotal = usage.prompt_token_count != null || usage.tool_use_prompt_token_count != null;
+  const promptCap = hasInputTotal ? (promptTotal + toolPromptTotal) : (textIn + audioIn + videoIn);
   const cachedIn = promptCap > 0
     ? Math.min(promptCap, Math.max(num(usage.cached_content_token_count), cachedFromDetails))
     : 0;
@@ -590,13 +609,15 @@ export function accumulateSplit(acc: TokenSplit, usage?: UsageTokenData | null):
   const cachedUnattributedIn = remCached;
   const duplexAudioSeconds = num(usage.duplex_audio_seconds);
   const duplexAudioVideoSeconds = num(usage.duplex_audio_video_seconds);
+  const promptResidualIn = Math.max(0, promptTotal - promptTextIn - promptAudioIn - promptVideoIn);
+  const toolResidualIn = Math.max(0, toolPromptTotal - toolTextIn - toolAudioIn - toolVideoIn);
 
   const next: TokenSplit = {
     textIn: acc.textIn + textIn,
     audioIn: acc.audioIn + audioIn,
     cachedIn: acc.cachedIn + cachedIn,
     videoIn: acc.videoIn + videoIn,
-    residualIn: acc.residualIn + Math.max(0, promptTotal - textIn - audioIn - videoIn),
+    residualIn: acc.residualIn + promptResidualIn + toolResidualIn,
     // Per Google Gemini pricing, thoughts_token_count is billed at the Output Text rate ($4.50/1M)
     textOut: acc.textOut + textOut + thoughtsOut,
     audioOut: acc.audioOut + audioOut,

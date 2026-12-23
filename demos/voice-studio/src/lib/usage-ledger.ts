@@ -20,6 +20,7 @@ export class UsageLedger {
     if (record.phase === "interim") return false;
     for (const value of [
       record.prompt_token_count,
+      record.tool_use_prompt_token_count,
       record.response_token_count,
       record.total_token_count,
       record.duplex_audio_seconds,
@@ -43,7 +44,11 @@ export class UsageLedger {
     let estimated = false, complete = true, incomplete = false;
     let split: TokenSplit = { ...EMPTY_TOKEN_SPLIT };
     for (const record of this.records.values()) {
-      tokens += record.total_token_count ?? ((record.prompt_token_count ?? 0) + (record.response_token_count ?? 0));
+      tokens += record.total_token_count ?? (
+        (record.prompt_token_count ?? 0)
+        + (record.tool_use_prompt_token_count ?? 0)
+        + (record.response_token_count ?? 0)
+      );
       split = accumulateSplit(split, record);
       if (engine === "live") {
         const cost = calculateTurnCost(record.model ?? model, record);

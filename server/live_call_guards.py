@@ -1,0 +1,478 @@
+"""Reliability guards for Gemini Live WebSocket sessions.
+
+Provides bounded, stateless/lightweight primitives ported from the
+RealtimeHarness audit:
+  - Server-VAD reconnect audio hold buffer (`HeldAudio`) with sample-aligned
+    FIFO trimming and chunked flush pieces.
+  - `goAway.time_left` duration parsing across SDK wire types.
+  - Parallel tool-call quiet-chatter note attachment (`STILL_COMING_NOTE`).
+  - Per-call Live tool timeout wrapper that delivers a genuine JSON
+    `FunctionResponse` error payload on timeout instead of cancelling silently.
+  - Environment-configurable Live idle nudge and Web `/ws` call-duration limits.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+import dataclasses
+import datetime
+import functools
+import inspect
+import math
+import os
+import re
+from typing import Any
+
+from loguru import logger
+
+
+PCM16_BYTES_PER_SAMPLE = 2
+DEFAULT_HELD_AUDIO_MAX_SECS = 10.0
+DEFAULT_HELD_AUDIO_PIECE_SECS = 1.0
+DEFAULT_LIVE_TOOL_TIMEOUT_SECS = 15.0
+DEFAULT_LIVE_IDLE_MAX_NUDGES = 3
+DEFAULT_WEB_MAX_CALL_SECS = 1800.0
+MAX_PENDING_DIRECTIVES = 16
+
+STILL_COMING_NOTE = (
+    "Other tool calls from this turn are still running; wait for their "
+    "results before giving your final spoken answer unless the caller interrupts."
+)
+
+_DISABLE_TOKENS = frozenset({"0", "off", "false", "none", "disabled"})
+_DURATION_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(ms|s)?\s*$", re.IGNORECASE)
+_PIPECAT_HANDLER_ATTRS = (
+    "_pipecat_cancel_on_interruption",
+    "_pipecat_timeout_secs",
+    "_pipecat_cancellable_by_llm",
+    "_pipecat_cleanup",
+)
+_IDLE_CHECKIN_PROMPTS = (
+    "ask me if I am able to hear you",
+    "ask me if I am still here",
+)
+_IDLE_GOODBYE_PROMPT = (
+    "Tell me that you are not able to hear me, and you are disconnecting "
+    "the call and will call back again"
+)
+
+
+class HeldAudio:
+  """Bounded PCM16 audio ring buffer for server-VAD Live reconnects.
+
+  Retains at most ``max_secs`` of caller PCM16 audio while a server-VAD
+  Gemini Live WebSocket reconnects, trimming oldest complete audio frames
+  when full so 16-bit samples are never split across byte boundaries.
+
+  Attributes:
+    max_secs: Maximum audio duration retained before oldest frames are dropped.
+    sample_rate: Sample rate in Hz of currently buffered audio, or ``None``
+      when empty.
+    num_channels: Channel count of currently buffered audio.
+    lost_bytes: Total PCM bytes trimmed due to buffer cap or format change.
+  """
+
+  def __init__(self, max_secs: float = DEFAULT_HELD_AUDIO_MAX_SECS) -> None:
+    """Initializes an empty audio hold buffer."""
+    self.max_secs = max(0.0, float(max_secs))
+    self._buf = bytearray()
+    self.sample_rate: int | None = None
+    self.num_channels: int = 1
+    self.lost_bytes: int = 0
+
+  def __bool__(self) -> bool:
+    return bool(self._buf)
+
+  def __len__(self) -> int:
+    return len(self._buf)
+
+  def clear(self) -> None:
+    """Drops all buffered audio and resets counters."""
+    self._buf.clear()
+    self.sample_rate = None
+    self.num_channels = 1
+    self.lost_bytes = 0
+
+  def put(self, audio: bytes, sample_rate: int, num_channels: int = 1) -> None:
+    """Appends PCM16 audio, trimming oldest whole frames past ``max_secs``."""
+    if not audio or sample_rate <= 0 or num_channels <= 0 or self.max_secs <= 0:
+      return
+    frame_bytes = num_channels * PCM16_BYTES_PER_SAMPLE
+    aligned_len = len(audio) - (len(audio) % frame_bytes)
+    if aligned_len <= 0:
+      return
+    chunk = audio[:aligned_len]
+
+    if self.sample_rate is not None and (
+        sample_rate != self.sample_rate or num_channels != self.num_channels
+    ):
+      self.lost_bytes += len(self._buf)
+      self._buf.clear()
+
+    self.sample_rate = sample_rate
+    self.num_channels = num_channels
+    self._buf.extend(chunk)
+
+    max_frames = int(sample_rate * self.max_secs)
+    max_bytes = max_frames * frame_bytes
+    if max_bytes <= 0:
+      self.lost_bytes += len(self._buf)
+      self._buf.clear()
+      return
+
+    excess = len(self._buf) - max_bytes
+    if excess > 0:
+      trim = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
+      trim = min(trim, len(self._buf))
+      del self._buf[:trim]
+      self.lost_bytes += trim
+
+  def drain_pieces(
+      self, piece_secs: float = DEFAULT_HELD_AUDIO_PIECE_SECS
+  ) -> tuple[list[tuple[bytes, int]], int]:
+    """Drains buffered audio into frame-aligned ``(pcm_bytes, rate)`` chunks.
+
+    Args:
+      piece_secs: Maximum duration per returned chunk in seconds.
+
+    Returns:
+      Tuple of ``(pieces, lost_ms)`` where ``pieces`` is an ordered list of
+      ``(pcm_bytes, sample_rate)`` chunks and ``lost_ms`` is the duration in
+      milliseconds trimmed while buffered.
+    """
+    if not self._buf or self.sample_rate is None:
+      self.clear()
+      return [], 0
+
+    sample_rate = self.sample_rate
+    frame_bytes = self.num_channels * PCM16_BYTES_PER_SAMPLE
+    bytes_per_sec = sample_rate * frame_bytes
+    lost_ms = (
+        int(round((self.lost_bytes / bytes_per_sec) * 1000.0))
+        if bytes_per_sec > 0 and self.lost_bytes > 0
+        else 0
+    )
+
+    piece_frames = max(1, int(sample_rate * max(0.05, float(piece_secs))))
+    piece_bytes = piece_frames * frame_bytes
+    raw = bytes(self._buf)
+    self.clear()
+
+    pieces = [
+        (raw[offset : offset + piece_bytes], sample_rate)
+        for offset in range(0, len(raw), piece_bytes)
+    ]
+    return pieces, lost_ms
+
+
+def parse_go_away_seconds(
+    time_left: Any, *, default_secs: float = 5.0
+) -> float:
+  """Parses a Live ``goAway.time_left`` field into non-negative seconds.
+
+  Supports ``datetime.timedelta``, numeric seconds, protobuf duration strings
+  (e.g. ``"12s"``, ``"500ms"``, ``"12.5"``), and protobuf Duration-like objects
+  exposing ``seconds``/``nanos``. Returns ``default_secs`` when ``time_left``
+  is absent, boolean, non-finite, or unparseable.
+  """
+  if time_left is None or isinstance(time_left, bool):
+    return default_secs
+  if isinstance(time_left, datetime.timedelta):
+    return max(0.0, time_left.total_seconds())
+  if isinstance(time_left, (int, float)):
+    value = float(time_left)
+    return max(0.0, value) if math.isfinite(value) else default_secs
+  if isinstance(time_left, str):
+    match = _DURATION_RE.match(time_left)
+    if not match:
+      return default_secs
+    value = float(match.group(1))
+    if not math.isfinite(value):
+      return default_secs
+    unit = (match.group(2) or "s").lower()
+    if unit == "ms":
+      value /= 1000.0
+    return max(0.0, value)
+  seconds = getattr(time_left, "seconds", None)
+  nanos = getattr(time_left, "nanos", 0)
+  if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+    nanos_val = (
+        float(nanos)
+        if isinstance(nanos, (int, float)) and not isinstance(nanos, bool)
+        else 0.0
+    )
+    total = float(seconds) + nanos_val / 1e9
+    return max(0.0, total) if math.isfinite(total) else default_secs
+  return default_secs
+
+
+def still_open_tool_calls(
+    in_flight_tool_calls: Mapping[str, str],
+    completed_tool_calls: set[str] | frozenset[str],
+    current_tool_call_id: str,
+) -> tuple[str, ...]:
+  """Returns sorted names of sibling tool calls still pending in this turn."""
+  pending = [
+      name or call_id
+      for call_id, name in in_flight_tool_calls.items()
+      if call_id != current_tool_call_id and call_id not in completed_tool_calls
+  ]
+  return tuple(sorted(pending))
+
+
+def attach_still_coming_note(
+    payload: Mapping[str, Any], pending_tool_names: Sequence[str]
+) -> dict[str, Any]:
+  """Returns a shallow copy of ``payload`` annotated with pending sibling tools."""
+  enriched = dict(payload)
+  enriched["parallel_tools_pending"] = list(pending_tool_names)
+  enriched["parallel_tools_note"] = STILL_COMING_NOTE
+  return enriched
+
+
+def resolve_live_tool_timeout_secs(
+    explicit_timeout_secs: float | None = None,
+) -> float | None:
+  """Resolves the per-call Live tool timeout in seconds, or ``None`` if disabled."""
+  if explicit_timeout_secs is not None:
+    try:
+      val = float(explicit_timeout_secs)
+    except (TypeError, ValueError):
+      return DEFAULT_LIVE_TOOL_TIMEOUT_SECS
+    if not math.isfinite(val) or val <= 0:
+      return None
+    return val
+
+  raw = os.getenv("LIVE_TOOL_TIMEOUT_SECS")
+  if raw is None or not raw.strip():
+    return DEFAULT_LIVE_TOOL_TIMEOUT_SECS
+  cleaned = raw.strip().lower()
+  if cleaned in _DISABLE_TOKENS:
+    return None
+  try:
+    val = float(cleaned)
+  except ValueError:
+    logger.warning(
+        "Invalid LIVE_TOOL_TIMEOUT_SECS={!r}; using default {:.1f}s",
+        raw,
+        DEFAULT_LIVE_TOOL_TIMEOUT_SECS,
+    )
+    return DEFAULT_LIVE_TOOL_TIMEOUT_SECS
+  if not math.isfinite(val) or val <= 0:
+    return None
+  return val
+
+
+def resolve_live_idle_max_nudges() -> int:
+  """Resolves how many idle check-in prompts Live sends before ending a call."""
+  raw = os.getenv("LIVE_IDLE_MAX_NUDGES")
+  if raw is None or not raw.strip():
+    return DEFAULT_LIVE_IDLE_MAX_NUDGES
+  try:
+    parsed = int(raw.strip())
+  except ValueError:
+    logger.warning(
+        "Invalid LIVE_IDLE_MAX_NUDGES={!r}; using default {}",
+        raw,
+        DEFAULT_LIVE_IDLE_MAX_NUDGES,
+    )
+    return DEFAULT_LIVE_IDLE_MAX_NUDGES
+  return max(0, min(3, parsed))
+
+
+def idle_nudge_prompt(retry_count: int, max_nudges: int) -> str | None:
+  """Returns the idle nudge prompt for ``retry_count``, or ``None`` to hang up."""
+  clamped_max = max(0, min(3, int(max_nudges)))
+  if retry_count < 1 or retry_count > clamped_max:
+    return None
+  if retry_count == clamped_max:
+    return _IDLE_GOODBYE_PROMPT
+  idx = min(retry_count - 1, len(_IDLE_CHECKIN_PROMPTS) - 1)
+  return _IDLE_CHECKIN_PROMPTS[idx]
+
+
+def resolve_web_max_call_secs() -> float:
+  """Resolves maximum Web ``/ws`` session duration in seconds (``0`` disables)."""
+  raw = os.getenv("WEB_MAX_CALL_SECS")
+  if raw is None or not raw.strip():
+    return DEFAULT_WEB_MAX_CALL_SECS
+  cleaned = raw.strip().lower()
+  if cleaned in _DISABLE_TOKENS:
+    return 0.0
+  try:
+    val = float(cleaned)
+  except ValueError:
+    logger.warning(
+        "Invalid WEB_MAX_CALL_SECS={!r}; using default {:.0f}s",
+        raw,
+        DEFAULT_WEB_MAX_CALL_SECS,
+    )
+    return DEFAULT_WEB_MAX_CALL_SECS
+  if not math.isfinite(val) or val <= 0:
+    return 0.0
+  return val
+
+
+def _observe_cancelled_tool_task(
+    task: asyncio.Task[Any], tool_name: str
+) -> None:
+  """Consumes exceptions from a detached timed-out tool handler task."""
+  if task.cancelled():
+    return
+  exc = task.exception()
+  if exc is not None:
+    logger.debug(
+        "Timed-out Live tool handler '{}' unwound with {}: {}",
+        tool_name,
+        type(exc).__name__,
+        exc,
+    )
+
+
+async def _invoke_result_callback(
+    callback: Callable[..., Any],
+    result: Any,
+    properties: Any = None,
+) -> Any:
+  """Calls ``result_callback`` while supporting 1-arg test fakes."""
+  if properties is None:
+    return await callback(result)
+  try:
+    sig = inspect.signature(callback)
+    accepts_properties = "properties" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+  except (TypeError, ValueError):
+    accepts_properties = True
+  if accepts_properties:
+    return await callback(result, properties=properties)
+  return await callback(result)
+
+
+def _replace_result_callback(params: Any, callback: Callable[..., Any]) -> Any:
+  """Returns a copy of ``params`` bound to ``callback`` without mutating it."""
+  if dataclasses.is_dataclass(params):
+    return dataclasses.replace(params, result_callback=callback)
+  copy_fn = getattr(params, "copy", None)
+  if callable(copy_fn):
+    cloned = copy_fn()
+    cloned.result_callback = callback
+    return cloned
+  params.result_callback = callback
+  return params
+
+
+def wrap_live_tool_handler(
+    handler: Any,
+    *,
+    tool_name: str,
+    timeout_secs: float | None,
+    on_call_finished: Callable[[str | None], None] | None = None,
+) -> Any:
+  """Wraps a Live tool handler so timeouts emit a real JSON ``FunctionResponse``.
+
+  Pipecat's built-in ``function_call_timeout_secs`` emits
+  ``FunctionCallCancelFrame`` without sending a ``FunctionResponse`` to Gemini
+  Live, which can leave ``BLOCKING`` calls hung and conflicts with our
+  ``AntiCancel`` guard. Wrapping the handler ensures a timeout cancels the
+  handler with bounded cleanup and delivers a structured error dict through
+  ``params.result_callback`` so Gemini always receives a matching response.
+
+  Returns ``handler`` unchanged when ``timeout_secs`` is ``None``/non-positive,
+  already wrapped, or a ``DirectFunctionWrapper`` (which uses ``.invoke``).
+  """
+  if timeout_secs is None or timeout_secs <= 0 or not callable(handler):
+    return handler
+  if getattr(handler, "_live_timeout_wrapped", False):
+    return handler
+  # DirectFunctionWrapper is invoked via .invoke(args=..., params=...) rather
+  # than handler(params); leave it unwrapped so isinstance checks stay valid.
+  if hasattr(handler, "invoke") and hasattr(handler, "function"):
+    return handler
+
+  @functools.wraps(handler)
+  async def _timed_handler(params: Any) -> Any:
+    resolved_name = getattr(params, "function_name", None) or tool_name
+    call_id = getattr(params, "tool_call_id", None)
+    orig_callback = getattr(params, "result_callback", None)
+    if orig_callback is None:
+      return await handler(params)
+
+    final_settled = False
+    timed_out = False
+
+    async def _tracked_callback(result: Any, *, properties: Any = None) -> Any:
+      nonlocal final_settled
+      if timed_out:
+        logger.debug(
+            "Ignoring late result from timed-out Live tool '{}' (id={}).",
+            resolved_name,
+            call_id,
+        )
+        return None
+      is_final = (
+          True if properties is None else bool(getattr(properties, "is_final", True))
+      )
+      if is_final:
+        final_settled = True
+      return await _invoke_result_callback(orig_callback, result, properties)
+
+    wrapped_params = _replace_result_callback(params, _tracked_callback)
+    task = asyncio.create_task(handler(wrapped_params))
+    try:
+      done, _ = await asyncio.wait({task}, timeout=timeout_secs)
+      if done:
+        return task.result()
+
+      timed_out = True
+      task.cancel()
+      cancel_grace = min(0.25, max(0.05, timeout_secs / 10.0))
+      done_after_cancel, _ = await asyncio.wait({task}, timeout=cancel_grace)
+      if done_after_cancel:
+        _observe_cancelled_tool_task(task, resolved_name)
+      else:
+        task.add_done_callback(
+            lambda done_task, name=resolved_name: _observe_cancelled_tool_task(
+                done_task, name
+            )
+        )
+
+      logger.warning(
+          "Live tool '{}' (id={}) timed out after {:.1f}s; returning timeout "
+          "FunctionResponse so Gemini can continue.",
+          resolved_name,
+          call_id,
+          timeout_secs,
+      )
+      if not final_settled:
+        final_settled = True
+        timeout_payload = {
+            "error": "timeout",
+            "tool": resolved_name,
+            "message": (
+                f"Tool '{resolved_name}' timed out after {timeout_secs:g}s. "
+                "Briefly let the caller know and continue without waiting for it."
+            ),
+        }
+        await _invoke_result_callback(orig_callback, timeout_payload)
+      return None
+    except asyncio.CancelledError:
+      if not task.done():
+        task.cancel()
+        try:
+          await asyncio.wait({task}, timeout=0.25)
+        except Exception:
+          pass
+      raise
+    finally:
+      if on_call_finished is not None and not final_settled:
+        on_call_finished(call_id)
+
+  for attr in _PIPECAT_HANDLER_ATTRS:
+    if hasattr(handler, attr):
+      setattr(_timed_handler, attr, getattr(handler, attr))
+  setattr(_timed_handler, "_live_timeout_wrapped", True)
+  setattr(_timed_handler, "_live_timeout_secs", timeout_secs)
+  return _timed_handler

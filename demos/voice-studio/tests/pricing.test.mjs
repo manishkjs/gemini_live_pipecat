@@ -370,3 +370,67 @@ test('getGemini38TtsRateLabel rolls over on 2027-01-01 (D3)', () => {
   assert.equal(getGemini38TtsRateLabel('gemini-3.8-flash-lite-tts', '2027-01-01'), '$1.00 / 1M in · $12.00 / 1M audio out');
   assert.equal(getGemini38TtsRateLabel('gemini-3.1-flash-tts-preview', '2027-01-01'), null);
 });
+
+test('tool_use_prompt_token_count and details are priced with exact header/drawer parity', async () => {
+  const { UsageLedger } = await import('../src/lib/usage-ledger.ts');
+  const model = 'gemini-live-1';
+  const card = getLiveRateCard(model);
+  assert.ok(card);
+
+  const turnWithDetails = {
+    prompt_token_count: 1000,
+    tool_use_prompt_token_count: 400,
+    response_token_count: 200,
+    total_token_count: 1600,
+    prompt_details: { text: 1000 },
+    tool_use_prompt_details: { text: 400 },
+    response_details: { audio: 200 },
+  };
+  const costWithDetails = calculateTurnCost(model, turnWithDetails);
+  assert.ok(costWithDetails);
+  assert.equal(costWithDetails.estimated, false);
+  assert.equal(costWithDetails.residualTokens, 0);
+  const expectedDetailed = (1400 * card.textInPerMillion + 200 * card.audioOutPerMillion) / 1_000_000;
+  assert.ok(Math.abs(costWithDetails.totalUSD - expectedDetailed) < 1e-12);
+
+  // When tool_use_prompt_details is absent, tokens land in residualIn and stay priced honestly.
+  const turnWithoutToolDetails = {
+    prompt_token_count: 1000,
+    tool_use_prompt_token_count: 300,
+    response_token_count: 100,
+    total_token_count: 1400,
+    prompt_details: { text: 1000 },
+    response_details: { audio: 100 },
+  };
+  const costNoToolDetails = calculateTurnCost(model, turnWithoutToolDetails);
+  assert.ok(costNoToolDetails);
+  assert.equal(costNoToolDetails.estimated, true);
+  assert.equal(costNoToolDetails.residualTokens, 300);
+
+  // Header/drawer parity across both turns (< 1e-12).
+  let split = EMPTY_TOKEN_SPLIT;
+  split = accumulateSplit(split, turnWithDetails);
+  split = accumulateSplit(split, turnWithoutToolDetails);
+  const drawer = computeLiveCostBreakdown(card, split);
+  const drawerTotal = drawer.knownUSD + drawer.residualUSD + drawer.residualOutUSD;
+  assert.ok(Math.abs(drawerTotal - (costWithDetails.totalUSD + costNoToolDetails.totalUSD)) < 1e-12);
+
+  // UsageLedger validates and totals tool_use_prompt_token_count cleanly.
+  const ledger = new UsageLedger();
+  assert.equal(ledger.ingest({ event_id: 'bad-tool', prompt_token_count: 100, tool_use_prompt_token_count: -5 }), false);
+  assert.equal(ledger.ingest({ event_id: 't1', ...turnWithDetails }), true);
+  assert.equal(ledger.ingest({ event_id: 't2', ...turnWithoutToolDetails }), true);
+  const snap = ledger.snapshot('live', model);
+  assert.ok(Math.abs(snap.costUSD - drawerTotal) < 1e-12);
+
+  // Negative / over-attributed tool_use_prompt payloads return null.
+  assert.equal(calculateTurnCost(model, { ...turnWithDetails, tool_use_prompt_token_count: -1 }), null);
+  assert.equal(
+    calculateTurnCost(model, {
+      ...turnWithDetails,
+      tool_use_prompt_token_count: 100,
+      tool_use_prompt_details: { text: 150 },
+    }),
+    null,
+  );
+});

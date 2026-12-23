@@ -646,79 +646,128 @@ async def websocket_endpoint(
         avatar_custom_image = handoff["avatar_custom_image"]
         custom_voice_audio = handoff["custom_voice_audio"]
 
-        if bot_type == "gemini-live":
-            run_agent_live = (
-                load_pipeline(bot_type)
-                if bot_type in _PIPELINE_CACHE
-                else await asyncio.to_thread(load_pipeline, bot_type)
-            )
-            await run_agent_live(
-                websocket,
-                model=model,
-                voice=voice,
-                language=language,
-                system_instruction=system_instruction,
-                tts=tts,
-                tts_pace=tts_pace,
-                tools=effective_tools,
-                vad=vad,
-                vad_mode=vad_mode,
-                context_compression=context_compression,
-                context_compression_trigger_tokens=normalize_context_compression_trigger_tokens(context_compression_trigger_tokens),
-                thinking=thinking,
-                thinking_level=thinking_level,
-                custom_voice_key=custom_voice_key,
-                persona_id=persona_id,
-                avatar_enabled=avatar_enabled,
-                avatar_name=avatar_name,
-                avatar_custom_image=avatar_custom_image,
-                custom_voice_audio=custom_voice_audio,
-                emotion_enabled=emotion_enabled,
-                ignore_background=ignore_background,
-                voice_style=voice_style,
-                live_expressive=live_expressive,
-                proactive_audio=proactive_audio,
-                ambient_sound=ambient_sound,
-                ambient_volume=ambient_volume,
-                ambient_typing_on_tools=ambient_typing_on_tools,
-                noise_lane=noise_lane,
-                denoiser=denoiser,
-            )
-        elif bot_type == "tts-llm-stt":
-            run_agent = (
-                load_pipeline(bot_type)
-                if bot_type in _PIPELINE_CACHE
-                else await asyncio.to_thread(load_pipeline, bot_type)
-            )
-            await run_agent(
-                websocket,
-                tts_voice=tts_voice,
-                tts_pace=tts_pace,
-                llm_model=llm_model,
-                stt_model=stt_model,
-                stt_language=stt_language,
-                tts_model=tts_model,
-                tts_voice_prompt=tts_voice_prompt,
-                tts_style=tts_style,
-                tts_accent=tts_accent,
-                tts_pitch=tts_pitch,
-                tts_pace_label=tts_pace_label,
-                tts_expressive=tts_expressive,
-                system_instruction=system_instruction,
-                tools=effective_tools,
-                skip_stt=skip_stt,
-                vad=vad,
-                vad_mode=vad_mode,
-                custom_voice_key=custom_voice_key,
-                persona_id=persona_id,
-                emotion_enabled=emotion_enabled,
-                ignore_background=ignore_background,
-                ambient_sound=ambient_sound,
-                ambient_volume=ambient_volume,
-                ambient_typing_on_tools=ambient_typing_on_tools,
-                noise_lane=noise_lane,
-                denoiser=denoiser,
-            )
+        async def _run_web_pipeline() -> None:
+            if bot_type == "gemini-live":
+                run_agent_live = (
+                    load_pipeline(bot_type)
+                    if bot_type in _PIPELINE_CACHE
+                    else await asyncio.to_thread(load_pipeline, bot_type)
+                )
+                await run_agent_live(
+                    websocket,
+                    model=model,
+                    voice=voice,
+                    language=language,
+                    system_instruction=system_instruction,
+                    tts=tts,
+                    tts_pace=tts_pace,
+                    tools=effective_tools,
+                    vad=vad,
+                    vad_mode=vad_mode,
+                    context_compression=context_compression,
+                    context_compression_trigger_tokens=normalize_context_compression_trigger_tokens(context_compression_trigger_tokens),
+                    thinking=thinking,
+                    thinking_level=thinking_level,
+                    custom_voice_key=custom_voice_key,
+                    persona_id=persona_id,
+                    avatar_enabled=avatar_enabled,
+                    avatar_name=avatar_name,
+                    avatar_custom_image=avatar_custom_image,
+                    custom_voice_audio=custom_voice_audio,
+                    emotion_enabled=emotion_enabled,
+                    ignore_background=ignore_background,
+                    voice_style=voice_style,
+                    live_expressive=live_expressive,
+                    proactive_audio=proactive_audio,
+                    ambient_sound=ambient_sound,
+                    ambient_volume=ambient_volume,
+                    ambient_typing_on_tools=ambient_typing_on_tools,
+                    noise_lane=noise_lane,
+                    denoiser=denoiser,
+                )
+            elif bot_type == "tts-llm-stt":
+                run_agent = (
+                    load_pipeline(bot_type)
+                    if bot_type in _PIPELINE_CACHE
+                    else await asyncio.to_thread(load_pipeline, bot_type)
+                )
+                await run_agent(
+                    websocket,
+                    tts_voice=tts_voice,
+                    tts_pace=tts_pace,
+                    llm_model=llm_model,
+                    stt_model=stt_model,
+                    stt_language=stt_language,
+                    tts_model=tts_model,
+                    tts_voice_prompt=tts_voice_prompt,
+                    tts_style=tts_style,
+                    tts_accent=tts_accent,
+                    tts_pitch=tts_pitch,
+                    tts_pace_label=tts_pace_label,
+                    tts_expressive=tts_expressive,
+                    system_instruction=system_instruction,
+                    tools=effective_tools,
+                    skip_stt=skip_stt,
+                    vad=vad,
+                    vad_mode=vad_mode,
+                    custom_voice_key=custom_voice_key,
+                    persona_id=persona_id,
+                    emotion_enabled=emotion_enabled,
+                    ignore_background=ignore_background,
+                    ambient_sound=ambient_sound,
+                    ambient_volume=ambient_volume,
+                    ambient_typing_on_tools=ambient_typing_on_tools,
+                    noise_lane=noise_lane,
+                    denoiser=denoiser,
+                )
+
+        from live_call_guards import resolve_web_max_call_secs
+
+        web_max_call_secs = resolve_web_max_call_secs()
+        if web_max_call_secs > 0:
+            async def _hang_up_web_session() -> None:
+                try:
+                    from pipecat.frames.frames import OutputTransportMessageFrame
+                    from pipecat.serializers.protobuf import ProtobufFrameSerializer
+
+                    payload = await ProtobufFrameSerializer().serialize(
+                        OutputTransportMessageFrame(
+                            message={
+                                "label": "rtvi-ai",
+                                "type": "error",
+                                "data": {
+                                    "error": (
+                                        f"Session reached the {int(web_max_call_secs)}s "
+                                        "maximum call duration and was closed."
+                                    ),
+                                    "fatal": True,
+                                },
+                            }
+                        )
+                    )
+                    if payload:
+                        await websocket.send_bytes(
+                            payload if isinstance(payload, bytes) else payload.encode("utf-8")
+                        )
+                except Exception:
+                    pass
+                try:
+                    await websocket.close(code=1000, reason="Max call duration reached")
+                except Exception:
+                    pass
+
+            if await _run_with_call_limit(
+                _run_web_pipeline(),
+                limit_secs=web_max_call_secs,
+                hang_up=_hang_up_web_session,
+                on_force_close=lambda: websocket.close(code=1000, reason="Max call duration reached"),
+                log_prefix="[web]",
+            ):
+                _safe_print(
+                    f"[web] Session {session_id} reached its {web_max_call_secs:.0f}s limit"
+                )
+        else:
+            await _run_web_pipeline()
     except Exception as e:
         diagnostic_buffer.append_raw_log_entry(f"Session failed: {type(e).__name__}: {e}", "ERROR")
         _safe_print(f"Exception in run_bot: {e}")
@@ -1726,6 +1775,7 @@ async def _run_with_call_limit(
     grace_secs: float = 5.0,
     cancel_grace_secs: float = 5.0,
     on_force_close: Any = None,
+    log_prefix: str = "[vobiz]",
 ) -> bool:
     """Await ``call`` for at most ``limit_secs``; return True if the limit ended it.
 
@@ -1744,7 +1794,7 @@ async def _run_with_call_limit(
         try:
             await asyncio.wait_for(hang_up(), timeout=grace_secs)
         except Exception as exc:
-            _safe_print(f"[vobiz] Hangup at call limit failed: {type(exc).__name__}: {exc}")
+            _safe_print(f"{log_prefix} Hangup at call limit failed: {type(exc).__name__}: {exc}")
         if not runner.done():
             await asyncio.wait({runner}, timeout=grace_secs)
         if runner.done():
