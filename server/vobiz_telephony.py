@@ -119,6 +119,7 @@ _MAX_STORED_SESSIONS = 500
 _ENDED_SESSION_TTL_SECS = 86400.0
 _DEFAULT_RINGING_TTL_SECS = 180.0
 _DEFAULT_CONNECTED_TTL_SECS = 3600.0
+_DEFAULT_MAX_CALL_SECS = 900.0
 _DEFAULT_MAX_CONCURRENT_CALLS = 3
 _DEFAULT_RATE_LIMIT_PER_IP = 5
 _DEFAULT_RATE_LIMIT_IP_WINDOW_SECS = 600.0
@@ -309,6 +310,8 @@ class VobizConfig:
     rate_limit_number_window_secs: float = _DEFAULT_RATE_LIMIT_NUMBER_WINDOW_SECS
     ringing_ttl_secs: float = _DEFAULT_RINGING_TTL_SECS
     connected_ttl_secs: float = _DEFAULT_CONNECTED_TTL_SECS
+    # Hard cap on a connected call: a voicemail greeting or on-hold music never goes idle.
+    max_call_secs: float = _DEFAULT_MAX_CALL_SECS
     default_persona: str = "ai-companion"
     default_engine: str = "live"
     default_model: str = "gemini-3.8-live"
@@ -397,6 +400,9 @@ class VobizConfig:
         connected_ttl_secs = _parse_positive_float(
             os.getenv("VOBIZ_CONNECTED_TTL_SECS"), _DEFAULT_CONNECTED_TTL_SECS
         )
+        max_call_secs = _parse_positive_float(
+            os.getenv("VOBIZ_MAX_CALL_SECS"), _DEFAULT_MAX_CALL_SECS
+        )
         default_persona = (os.getenv("VOBIZ_DEFAULT_PERSONA") or "ai-companion").strip() or "ai-companion"
         try:
             default_engine = normalize_telephony_engine(os.getenv("VOBIZ_DEFAULT_ENGINE"), default="live")
@@ -447,6 +453,7 @@ class VobizConfig:
             rate_limit_number_window_secs=rate_limit_number_window_secs,
             ringing_ttl_secs=ringing_ttl_secs,
             connected_ttl_secs=connected_ttl_secs,
+            max_call_secs=max_call_secs,
             default_persona=default_persona,
             default_engine=default_engine,
             default_model=default_model,
@@ -581,6 +588,7 @@ def encode_signed_session_hint(
         "amb": session.ambient_sound,
         "av": session.ambient_volume,
         "at": session.ambient_typing_on_tools,
+        "ex": session.expressive,
         "cn": session.caller_name,
         "l": session.language,
         "exp": int(time.time()) + max(30, int(ttl_secs)),
@@ -959,12 +967,15 @@ class VobizCallSession:
     ambient_sound: str = "office"
     ambient_volume: float = 0.10
     ambient_typing_on_tools: bool = True
+    expressive: bool = True
     caller_name: Optional[str] = None
     language: Optional[str] = None
     ended_at: Optional[str] = None
     ended_monotonic: Optional[float] = None
     error: Optional[str] = None
     ws_connected: bool = False
+    ws_owner: Optional[str] = None
+    hydrated_from_hint: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize call state for ``GET/DELETE /api/telephony/vobiz/calls/{session_id}``."""
@@ -1150,8 +1161,10 @@ class VobizCallStore:
             ambient_sound=str(payload.get("amb") or "office"),
             ambient_volume=float(payload["av"]) if isinstance(payload.get("av"), (int, float)) else 0.10,
             ambient_typing_on_tools=bool(payload.get("at", True)),
+            expressive=bool(payload.get("ex", True)),
             caller_name=payload.get("cn"),
             language=payload.get("l"),
+            hydrated_from_hint=True,
         )
         self._prune_locked()
         self._sessions[session_id] = session
@@ -1177,6 +1190,7 @@ class VobizCallStore:
         ambient_sound: str = "office",
         ambient_volume: float = 0.10,
         ambient_typing_on_tools: bool = True,
+        expressive: bool = True,
         caller_name: Optional[str] = None,
         language: Optional[str] = None,
         call_uuid: Optional[str] = None,
@@ -1207,6 +1221,7 @@ class VobizCallStore:
             ambient_sound=ambient_sound,
             ambient_volume=ambient_volume,
             ambient_typing_on_tools=ambient_typing_on_tools,
+            expressive=expressive,
             caller_name=caller_name,
             language=language,
         )
@@ -1262,6 +1277,7 @@ class VobizCallStore:
         *,
         hint: Optional[str] = None,
         signing_secret: str = "",
+        ws_owner: Optional[str] = None,
     ) -> Optional[VobizCallSession]:
         """Validate WebSocket token and claim the single active media stream slot."""
         if not session_id or not token:
@@ -1280,6 +1296,7 @@ class VobizCallStore:
             if session.status in ("ended", "failed") or session.ws_connected:
                 return None
             session.ws_connected = True
+            session.ws_owner = ws_owner
             return session
 
     def set_call_uuid(self, session_id: str, call_uuid: Optional[str]) -> Optional[VobizCallSession]:
@@ -1319,6 +1336,30 @@ class VobizCallStore:
                 session.status = "connected"
             return session
 
+    def release_ws(
+        self,
+        session_id: str,
+        *,
+        remote_status: Optional[str] = None,
+        discard_if_hydrated: bool = False,
+        ws_owner: Optional[str] = None,
+    ) -> Optional[VobizCallSession]:
+        """Clear ``ws_connected`` without ending a call owned elsewhere or by a newer socket."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return None
+            if ws_owner is not None and session.ws_owner != ws_owner:
+                return session
+            session.ws_connected = False
+            session.ws_owner = None
+            if discard_if_hydrated and session.hydrated_from_hint:
+                self._sessions.pop(session_id, None)
+                return None
+            if remote_status == "connected" and session.status not in ("ended", "failed"):
+                session.status = "connected"
+            return session
+
     def mark_ended(
         self,
         session_id: str,
@@ -1331,6 +1372,7 @@ class VobizCallStore:
             if session is None:
                 return None
             session.ws_connected = False
+            session.ws_owner = None
             if failed:
                 session.status = "failed"
             elif session.status != "failed":

@@ -611,7 +611,9 @@ class TestLiveWebSocketWireContracts(unittest.IsolatedAsyncioTestCase):
             captured_sockets.append(ws)
             yield ws
 
-        fake_creds = SimpleNamespace(token="fake-bearer-token", valid=True, quota_project_id="test-proj")
+        fake_creds = SimpleNamespace(
+            token="fake-bearer-token", valid=True, expired=False, quota_project_id="test-proj"
+        )
         svc = object.__new__(agent_live.CustomGeminiLiveVertexLLMService)
         svc._language_code = "en-US"
         svc._transcription_language_code = "en-US"

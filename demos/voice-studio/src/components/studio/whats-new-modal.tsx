@@ -22,9 +22,29 @@ export interface WhatsNewRelease {
 
 export const WHATS_NEW_TIMELINE: readonly WhatsNewRelease[] = [
   {
+    date: "2026-12-22",
+    label: "Dec 22, 2026",
+    isLatest: true,
+    items: [
+      {
+        id: "expressive-mode",
+        title: "Expressive Mode for Gemini Live and Cascade",
+        summary:
+          "On by default. The voice reacts to the caller's mood with changes in pitch, pace, and loudness, and each persona has its own performance direction.",
+        tone: "live",
+      },
+      {
+        id: "faster-call-path",
+        title: "Faster call path",
+        summary:
+          "Calls open with half the session-store round trips, Cascade starts speaking at the first clause of a long sentence, and the server no longer pauses audio for memory cleanup.",
+        tone: "accent",
+      },
+    ],
+  },
+  {
     date: "2026-12-17",
     label: "Dec 17, 2026",
-    isLatest: true,
     items: [
       {
         id: "gemini-live-1",

@@ -1009,6 +1009,7 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
         self._on_ignored_turn = on_ignored_turn
         self._seen_user_speech = False
         self._turn_open_in_aggregator = False
+        self._user_turn_confirmed = False
         self._open_vad_segments: list[TurnSnapshot] = []
         self._closed_turn_segments: deque[list[TurnSnapshot]] = deque(maxlen=16)
         self._committed_msgs: deque[dict[str, Any]] = deque(maxlen=128)
@@ -1287,7 +1288,7 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                     self._insert_committed_message(head.context.messages, head.message)
                     self._unanswered_addressed_turn = True
                     self._last_addressed_context = head.context
-                    logger.info(
+                    logger.bind(private=True).info(
                         "[CascadeBackgroundGate] Responding (p_asst={:.2f}, p_bg={:.2f}, latency={}ms, reason={}, text={!r}).",
                         decision.addressed_probability,
                         decision.background_probability,
@@ -1297,7 +1298,7 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
                     )
                 else:
                     self._finish_ignored_turn(head.turn_origin)
-                    logger.info(
+                    logger.bind(private=True).info(
                         "[CascadeBackgroundGate] Ignored background turn (p_asst={:.2f}, p_bg={:.2f}, latency={}ms, reason={}, text={!r}).",
                         decision.addressed_probability,
                         decision.background_probability,
@@ -1336,6 +1337,9 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
             # any pending recovery state before the `DOWNSTREAM`-only fast return.
             self._unanswered_addressed_turn = False
             self._cancel_recovery_task()
+            if not self._user_turn_confirmed:
+                self._turn_open_in_aggregator = False
+                self._open_vad_segments.clear()
 
         if not self._evaluator.enabled or direction != FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
@@ -1352,6 +1356,12 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
             return
 
         if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame)):
+            if isinstance(frame, UserStartedSpeakingFrame):
+                self._user_turn_confirmed = True
+            elif not self._user_turn_confirmed and self._open_vad_segments:
+                # Prior VAD burst ended without ever opening an aggregator turn
+                # (e.g. suppressed by the raw-VAD prefill shield); drop stale audio.
+                self._open_vad_segments.clear()
             self._turn_open_in_aggregator = True
             self._cancel_recovery_task()
             await self.push_frame(frame, direction)
@@ -1370,6 +1380,7 @@ class CascadeBackgroundSpeechGate(FrameProcessor):
         if isinstance(frame, UserStoppedSpeakingFrame):
             self._seen_user_speech = True
             self._turn_open_in_aggregator = False
+            self._user_turn_confirmed = False
             self._seal_emotion_utterance_id()
             if self._open_vad_segments:
                 self._closed_turn_segments.append(list(self._open_vad_segments))

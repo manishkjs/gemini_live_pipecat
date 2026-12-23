@@ -35,6 +35,13 @@ import {
   LIVE_MODEL_GROUPS,
   LIVE_VOICE_STYLE_PRESETS,
   resolveNoiseLane,
+  clampContextCompressionTokens,
+  isExtendedThinkingOnlyLiveModel,
+  MAX_CONTEXT_COMPRESSION_TOKENS,
+  MIN_CONTEXT_COMPRESSION_TOKENS,
+  resolveEffectiveLiveModel,
+  resolveThinkingLevel,
+  supportsLiveThinkingLevel,
   THINKING_LEVELS,
   TTS_ACCENT_OPTIONS,
   TTS_PACE_OPTIONS,
@@ -378,7 +385,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
     hasCustomBackendOrigin(settings.backendUrl, getDefaultBackendUrl()),
   );
   const [compressionDraft, setCompressionDraft] = useState<string>(
-    String(Math.max(5000, settings.contextCompressionTokens ?? 5000)),
+    String(clampContextCompressionTokens(settings.contextCompressionTokens)),
   );
   const compressionFocusedRef = useRef(false);
 
@@ -388,7 +395,9 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
 
   useEffect(() => {
     if (!compressionFocusedRef.current) {
-      setCompressionDraft(String(Math.max(5000, settings.contextCompressionTokens ?? 5000)));
+      setCompressionDraft(
+        String(clampContextCompressionTokens(settings.contextCompressionTokens)),
+      );
     }
   }, [settings.contextCompressionTokens]);
 
@@ -536,6 +545,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
   };
 
   const isChirpTts = settings.ttsModel === "google-tts";
+  const isGemini38Tts = supportsGemini38LibraryVoices(settings.ttsModel);
   const canSkipStt = supportsCascadeAudioInput(settings.llmModel);
   const liveCard = isLivePricingEligible(settings.engine, settings.model)
     ? getLiveRateCard(settings.model)
@@ -652,14 +662,6 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       ) {
                         updateBool("avatarEnabled", false);
                       }
-                      if (
-                        isGeminiLiveDuplexModel(nextModel) &&
-                        (!settings.thinkingLevel ||
-                          settings.thinkingLevel === "off" ||
-                          settings.thinkingLevel === "minimal")
-                      ) {
-                        update("thinkingLevel", "medium");
-                      }
                     }}
                   >
                     {LIVE_MODEL_GROUPS.map((group) => (
@@ -729,6 +731,65 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     Connects directly from your browser to Google&apos;s Live Interactions WebRTC edge using a short-lived, server-minted token (API key stays on the server). Optimized for English; billed per second while connected, plus background thinking tokens.
                   </div>
                 )}
+
+                {(() => {
+                  const effectiveModel = resolveEffectiveLiveModel(settings);
+                  const thinkingSupported = supportsLiveThinkingLevel(effectiveModel);
+                  const extendedOnly = isExtendedThinkingOnlyLiveModel(effectiveModel);
+                  const effectiveThinking = thinkingSupported
+                    ? (resolveThinkingLevel({ model: effectiveModel, thinkingLevel: settings.thinkingLevel }) ?? "off")
+                    : "off";
+                  const forcedByMedia = effectiveModel !== settings.model;
+                  return (
+                    <div className="cfg-field">
+                      <label htmlFor="cfg-thinking-level">
+                        Thinking / Reasoning Level
+                      </label>
+                      <select
+                        id="cfg-thinking-level"
+                        className="cfg-select"
+                        value={effectiveThinking}
+                        disabled={active || !thinkingSupported}
+                        onChange={(e) => update("thinkingLevel", e.target.value)}
+                      >
+                        {THINKING_LEVELS.map(([val, lbl]) => {
+                          const unsupportedOnDuplex = isGeminiLiveDuplex && (val === "off" || val === "minimal");
+                          const unsupportedOnExtended = extendedOnly && (val === "off" || val === "minimal");
+                          const unsupported = unsupportedOnDuplex || unsupportedOnExtended;
+                          return (
+                            <option key={val} value={val} disabled={unsupported}>
+                              {unsupportedOnDuplex
+                                ? `${lbl} (not supported on Duplex 1)`
+                                : unsupportedOnExtended
+                                  ? `${lbl} (not supported on Extended Thinking)`
+                                  : lbl}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      {(isGemini4Live || isGeminiLive1) && thinkingSupported && (
+                        <div className="cfg-help">
+                          {isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} is merged: Minimal (default) / Off uses fast Talker-Only; Low / Medium /
+                          High routes to Thinker-Talker async reasoning.
+                        </div>
+                      )}
+                      {isGeminiLiveDuplex && (
+                        <div className="cfg-help">
+                          Gemini Live Duplex 1 requires Low, Medium (default), or High for parallel background reasoning.
+                        </div>
+                      )}
+                      {!thinkingSupported && (
+                        <div className="cfg-help">
+                          {forcedByMedia
+                            ? "Active avatar or 3.8-only clone voice routes through base Gemini 3.8 Live (thinking disabled)."
+                            : settings.model.includes("2.5")
+                              ? "Gemini 2.5 Live uses numeric thinking_budget rather than thinking_level (select Gemini Live 1 or Extended Thinking)."
+                              : "Base Gemini 3.8 Live does not accept thinking levels (select an Extended Thinking model or Gemini Live 1)."}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {supportsVoiceLibrary && (
                   <div className="cfg-grid-2">
@@ -909,6 +970,31 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                       ))}
                     </select>
                   </div>
+                </div>
+
+                <div className="cfg-switch-row">
+                  <div>
+                    <div className="cfg-switch-label" id="lbl-live-expressive">
+                      Expressive Mode
+                    </div>
+                    <div className="cfg-help">
+                      Directs the voice to react to the caller's mood with changes in pitch, pace, and loudness, tuned for each persona.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    id="cfg-live-expressive"
+                    className="switch-btn"
+                    aria-checked={settings.liveExpressive ?? true}
+                    aria-labelledby="lbl-live-expressive"
+                    disabled={active}
+                    onClick={() => updateBool("liveExpressive", !(settings.liveExpressive ?? true))}
+                  >
+                    <span className="switch-track" aria-hidden="true">
+                      <span className="switch-thumb" />
+                    </span>
+                  </button>
                 </div>
 
                 {supportsVoiceLibrary && (() => {
@@ -1656,8 +1742,41 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                     </div>
                   )}
 
+                  {isGemini38Tts && (
+                    <div className="cfg-switch-row">
+                      <div>
+                        <div className="cfg-switch-label" id="lbl-tts-expressive">
+                          Expressive Mode (Style &amp; Vocal Tags)
+                        </div>
+                        <div className="cfg-help">
+                          Lets the LLM emit per-turn <code>[[emotion, pitch, pace]]</code> cues and inline vocal tags (such as laughs, sighs, and pauses). On by default. Turn it off if you want the steadiest voice across turns.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        id="cfg-tts-expressive"
+                        className="switch-btn"
+                        aria-checked={settings.ttsExpressive ?? true}
+                        aria-labelledby="lbl-tts-expressive"
+                        disabled={active}
+                        onClick={() => updateBool("ttsExpressive", !(settings.ttsExpressive ?? true))}
+                      >
+                        <span className="switch-track" aria-hidden="true">
+                          <span className="switch-thumb" />
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
                   <p className="cfg-help">
-                    Auto-matched to {castRole}. Tune delivery style, pace, accent, and pitch for Gemini TTS.
+                    {!isGemini38Tts
+                      ? `Auto-matched to ${castRole}. Tune delivery style, pace, accent, and pitch for Gemini TTS.`
+                      : (settings.ttsExpressive ?? true)
+                        ? `Auto-matched to ${castRole}. In Expressive Mode the LLM directs each reply; Style, Pace, and Pitch are used only when it gives no direction.`
+                        : supportsGeminiClone(settings.ttsModel) && isGeminiClonedVoice(settings.voice)
+                          ? `Auto-matched to ${castRole}. Style, Pace, and Pitch apply to the whole call.`
+                          : `Auto-matched to ${castRole}. With Expressive Mode off, prebuilt and library voices use one steady delivery and ignore Style, Pace, and Pitch.`}
                   </p>
                 </div>
               )}
@@ -1666,7 +1785,7 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 <div className="cfg-label-row">
                   <label htmlFor="cfg-tts-pace">Speaking rate</label>
                   <span className="mono-pill" id="cfg-pace-val">
-                    {(settings.ttsPace ?? 1.0).toFixed(2)}x
+                    {isChirpTts ? `${(settings.ttsPace ?? 1.0).toFixed(2)}x` : "Chirp only"}
                   </span>
                 </div>
                 <input
@@ -1677,9 +1796,14 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                   max="2.0"
                   step="0.05"
                   value={settings.ttsPace ?? 1.0}
-                  disabled={active}
+                  disabled={active || !isChirpTts}
                   onChange={(e) => updateNumber("ttsPace", parseFloat(e.target.value))}
                 />
+                {!isChirpTts && (
+                  <p className="cfg-help">
+                    Gemini TTS ignores numeric speaking rate. Use the Pace dropdown above, or switch to Chirp 3 HD for numeric speed.
+                  </p>
+                )}
               </div>
             </section>
           )}
@@ -2052,13 +2176,14 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                 {settings.contextCompression && (
                   <div className="cfg-field">
                     <label htmlFor="cfg-compression-tokens">
-                      Trigger Tokens Threshold (min 5,000)
+                      Trigger Tokens Threshold (5,000–128,000)
                     </label>
                     <input
                       type="number"
                       id="cfg-compression-tokens"
                       className="cfg-input"
-                      min={5000}
+                      min={MIN_CONTEXT_COMPRESSION_TOKENS}
+                      max={MAX_CONTEXT_COMPRESSION_TOKENS}
                       step={500}
                       disabled={active}
                       value={compressionDraft}
@@ -2071,59 +2196,24 @@ export default function SettingsDialog({ studio }: SettingsDialogProps) {
                         const trimmed = raw.trim();
                         if (trimmed !== "") {
                           const num = Number(trimmed);
-                          if (Number.isSafeInteger(num) && num >= 5000) {
+                          if (
+                            Number.isSafeInteger(num) &&
+                            num >= MIN_CONTEXT_COMPRESSION_TOKENS &&
+                            num <= MAX_CONTEXT_COMPRESSION_TOKENS
+                          ) {
                             updateNumber("contextCompressionTokens", num);
                           }
                         }
                       }}
                       onBlur={() => {
                         compressionFocusedRef.current = false;
-                        const num = Number(compressionDraft.trim());
-                        const clamped =
-                          Number.isFinite(num) && num >= 5000 ? Math.round(num) : 5000;
+                        const clamped = clampContextCompressionTokens(compressionDraft);
                         setCompressionDraft(String(clamped));
                         updateNumber("contextCompressionTokens", clamped);
                       }}
                     />
                   </div>
                 )}
-
-                <div className="cfg-field">
-                  <label htmlFor="cfg-thinking-level">
-                    Gemini Live Thinking / Reasoning Level
-                  </label>
-                  <select
-                    id="cfg-thinking-level"
-                    className="cfg-select"
-                    value={
-                      isGeminiLiveDuplex && (!settings.thinkingLevel || settings.thinkingLevel === "off" || settings.thinkingLevel === "minimal")
-                        ? "medium"
-                        : (settings.thinkingLevel ?? "off")
-                    }
-                    disabled={active}
-                    onChange={(e) => update("thinkingLevel", e.target.value)}
-                  >
-                    {THINKING_LEVELS.map(([val, lbl]) => {
-                      const unsupportedOnDuplex = isGeminiLiveDuplex && (val === "off" || val === "minimal");
-                      return (
-                        <option key={val} value={val} disabled={unsupportedOnDuplex}>
-                          {unsupportedOnDuplex ? `${lbl} (not supported on Duplex 1)` : lbl}
-                        </option>
-                      );
-                    })}
-                  </select>
-                  {(isGemini4Live || isGeminiLive1) && (
-                    <div className="cfg-help">
-                      {isGeminiLive1 ? "Gemini Live 1" : "Gemini 4 Live"} is merged: Off / Minimal uses fast Talker-Only; Low / Medium /
-                      High routes to Thinker-Talker async reasoning.
-                    </div>
-                  )}
-                  {isGeminiLiveDuplex && (
-                    <div className="cfg-help">
-                      Gemini Live Duplex 1 requires Low, Medium (default), or High for parallel background reasoning.
-                    </div>
-                  )}
-                </div>
               </>
             )}
 

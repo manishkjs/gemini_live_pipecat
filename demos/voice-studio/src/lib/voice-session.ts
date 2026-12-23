@@ -329,6 +329,8 @@ export type SessionSettings = {
   ttsPitch?: string;
   ttsPaceLabel?: string;
   ttsVoicePrompt?: string;
+  /** Enable per-turn [[emotion, pitch, pace]] style cues and inline vocal tags on Gemini 3.8 TTS. Defaults to true. */
+  ttsExpressive?: boolean;
   tts?: boolean;
   skipStt?: boolean;
   vad?: boolean;
@@ -354,6 +356,8 @@ export type SessionSettings = {
   noiseLane?: NoiseLaneMode;
   /** Preferred denoiser backend (`auto`, `krisp`, `aic`, `dpdfnet`, `none`). */
   denoiser?: DenoiserBackend;
+  /** Add persona voice-performance direction to Gemini Live. Defaults to true. */
+  liveExpressive?: boolean;
   /** Optional vocal delivery style prompt for Gemini 4 Live (preset or custom natural language). */
   voiceStyle?: string;
   /** Optional proactive audio flag (`proactivity.proactive_audio`) for Gemini 4 Live. */
@@ -383,8 +387,40 @@ export function newSessionId(): string {
 }
 
 /** Resolve the reasoning tier to send, or null when the model default should stand. */
-export function resolveThinkingLevel(settings: SessionSettings): ThinkingLevel | null {
+export function supportsLiveThinkingLevel(model: string): boolean {
+  const lower = normalizeLiveModelId(model);
+  if (lower.includes("3.8") && !lower.includes("thinking")) return false;
+  if (lower.includes("2.5")) return false;
+  return true;
+}
+
+export function isExtendedThinkingOnlyLiveModel(model: string): boolean {
+  const lower = normalizeLiveModelId(model);
+  return lower.includes("3.8") && lower.includes("thinking");
+}
+
+export function resolveEffectiveLiveModel(settings: SessionSettings): string {
+  const aiStudioNativeClone =
+    supportsAiStudioLiveVoiceKey(settings.model) &&
+    !isAvatarActive(settings) &&
+    isGeminiClonedVoice(settings.voice);
+  const requiresGemini38Live =
+    !isGeminiLive1Model(settings.model) &&
+    !isGeminiLiveDuplexModel(settings.model) &&
+    (isAvatarActive(settings) ||
+      isLiveCustomVoice(settings.voice) ||
+      (isGeminiClonedVoice(settings.voice) && !aiStudioNativeClone));
+  return requiresGemini38Live ? "gemini-3.8-live" : settings.model;
+}
+
+export function resolveThinkingLevel(
+  settings: Pick<SessionSettings, "model" | "thinkingLevel">,
+): ThinkingLevel | null {
+  if (!supportsLiveThinkingLevel(settings.model)) return null;
   const level = settings.thinkingLevel;
+  if (isGeminiLiveDuplexModel(settings.model) || isExtendedThinkingOnlyLiveModel(settings.model)) {
+    return level && level !== "off" && level !== "minimal" ? level : "medium";
+  }
   if (!level || level === "off") return null;
   return level;
 }
@@ -394,6 +430,27 @@ export function getDefaultBackendUrl(): string {
     return window.location.origin;
   }
   return "http://localhost:7860";
+}
+
+export const MIN_CONTEXT_COMPRESSION_TOKENS = 5000;
+export const MAX_CONTEXT_COMPRESSION_TOKENS = 128000;
+export const DEFAULT_CONTEXT_COMPRESSION_TOKENS = 16000;
+
+export function clampContextCompressionTokens(raw: unknown): number {
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    return DEFAULT_CONTEXT_COMPRESSION_TOKENS;
+  }
+  if (typeof raw === "string" && raw.trim() === "") {
+    return DEFAULT_CONTEXT_COMPRESSION_TOKENS;
+  }
+  const num = typeof raw === "number" ? raw : Number(raw.trim());
+  if (!Number.isFinite(num)) {
+    return DEFAULT_CONTEXT_COMPRESSION_TOKENS;
+  }
+  return Math.min(
+    MAX_CONTEXT_COMPRESSION_TOKENS,
+    Math.max(MIN_CONTEXT_COMPRESSION_TOKENS, Math.round(num)),
+  );
 }
 
 export const DEFAULT_SETTINGS: SessionSettings = {
@@ -414,14 +471,15 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   ttsPitch: "Default",
   ttsPaceLabel: "Natural",
   ttsVoicePrompt: "Empathetic yet firm collections specialist. Calm, reassuring Indian English cadence.",
+  ttsExpressive: true,
   tts: false,
   skipStt: false,
   vad: true,
   vadMode: "both",
   contextCompression: false,
-  contextCompressionTokens: 5000,
+  contextCompressionTokens: DEFAULT_CONTEXT_COMPRESSION_TOKENS,
   toolsJson: "",
-  thinkingLevel: "off",
+  thinkingLevel: "minimal",
   customVoiceKey: "",
   customVoiceAudio: "",
   avatarEnabled: false,
@@ -431,6 +489,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   ignoreBackground: false,
   noiseLane: "split",
   denoiser: "auto",
+  liveExpressive: true,
   voiceStyle: "",
   proactiveAudio: false,
   ambientSound: "office",
@@ -1349,19 +1408,10 @@ export function buildConnectUrl(settings: SessionSettings): URL {
   const effectiveVadStr = effectiveVadMode === "gemini" ? "false" : "true";
   const ignoreBackgroundStr = settings.ignoreBackground ? "true" : "false";
   if (settings.engine === "live") {
-    const aiStudioNativeClone =
-      supportsAiStudioLiveVoiceKey(settings.model) &&
-      !isAvatarActive(settings) &&
-      isGeminiClonedVoice(settings.voice);
-    const requiresGemini38Live =
-      !isGeminiLive1Model(settings.model) &&
-      !isGeminiLiveDuplexModel(settings.model) &&
-      (isAvatarActive(settings) ||
-        isLiveCustomVoice(settings.voice) ||
-        (isGeminiClonedVoice(settings.voice) && !aiStudioNativeClone));
+    const effectiveModel = resolveEffectiveLiveModel(settings);
     const params: Record<string, string> = {
       bot_type: "gemini-live",
-      model: requiresGemini38Live ? "gemini-3.8-live" : settings.model,
+      model: effectiveModel,
       voice: settings.voice,
       language: settings.language,
       tts: settings.tts ? "true" : "false",
@@ -1385,11 +1435,15 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (usesExternalTts(settings) && !isAvatarActive(settings)) {
       params.tts_pace = String(settings.ttsPace ?? 1.0);
     }
-    const thinkingLevel = resolveThinkingLevel(settings);
+    const thinkingLevel = resolveThinkingLevel({
+      model: params.model,
+      thinkingLevel: settings.thinkingLevel,
+    });
     if (thinkingLevel) {
       params.thinking = "true";
       params.thinking_level = thinkingLevel;
     }
+    params.live_expressive = settings.liveExpressive === false ? "false" : "true";
     if (settings.voiceStyle?.trim()) {
       params.voice_style = settings.voiceStyle.trim();
     }
@@ -1434,6 +1488,9 @@ export function buildConnectUrl(settings: SessionSettings): URL {
     if (settings.ttsPitch) cascadeParams.tts_pitch = settings.ttsPitch;
     if (settings.ttsPaceLabel) cascadeParams.tts_pace_label = settings.ttsPaceLabel;
     if (settings.ttsVoicePrompt?.trim()) cascadeParams.tts_voice_prompt = settings.ttsVoicePrompt.trim();
+    if (supportsGemini38LibraryVoices(settings.ttsModel)) {
+      cascadeParams.tts_expressive = settings.ttsExpressive === false ? "false" : "true";
+    }
     if (isAmbientMixerActive(settings)) {
       cascadeParams.ambient_sound = settings.ambientSound ?? "off";
       cascadeParams.ambient_volume = normalizeAmbientVolume(settings.ambientVolume).toFixed(2);
@@ -1512,8 +1569,9 @@ export function buildConnectRequest(settings: SessionSettings) {
     body.tools = parseToolsOverride(settings.toolsJson.trim());
   }
   if (settings.contextCompression) {
-    const rawTokens = settings.contextCompressionTokens ?? 5000;
-    body.context_compression_trigger_tokens = Math.max(5000, isNaN(rawTokens) ? 5000 : rawTokens);
+    body.context_compression_trigger_tokens = clampContextCompressionTokens(
+      settings.contextCompressionTokens,
+    );
   }
   if (isAvatarActive(settings) && settings.avatarName === "custom" && settings.avatarCustomImage?.trim()) {
     body.avatar_custom_image = settings.avatarCustomImage.trim();

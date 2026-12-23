@@ -597,6 +597,7 @@ def build_interaction_context(
     prompt_source: str,
     raw_instruction: Optional[str],
     voice_style: Optional[str],
+    live_expressive: bool = False,
     include_google_search: bool = False,
 ) -> tuple[str, list[dict[str, Any]], dict[str, ToolHandler], str, bool]:
     """Build system instruction, Live Interactions tool schemas, and executable handlers."""
@@ -622,6 +623,10 @@ def build_interaction_context(
             instruction_input = preset
 
     composed = arch.compose_system_prompt(instruction_input, engine="live") or ""
+    if live_expressive:
+        from persona_prompt_cards.voice_notes import live_delivery_prompt
+
+        composed = f"{composed}\n\n{live_delivery_prompt(clean_persona)}".strip()
     clean_style = (voice_style or "").strip()[:MAX_VOICE_STYLE_CHARS]
     if clean_style:
         composed = f"{composed}\n\nVocal delivery style: {clean_style}".strip()
@@ -735,6 +740,7 @@ async def create_duplex_session(
     prompt_source: str = "preset",
     system_instruction: Optional[str] = None,
     voice_style: Optional[str] = None,
+    live_expressive: Optional[bool] = None,
     avatar_enabled: bool = False,
     custom_voice_audio: Optional[str] = None,
     include_google_search: bool = False,
@@ -762,6 +768,7 @@ async def create_duplex_session(
         prompt_source=prompt_source,
         raw_instruction=system_instruction,
         voice_style=voice_style,
+        live_expressive=bool(live_expressive),
         include_google_search=include_google_search,
     )
     resolved_voice = normalize_duplex_voice(voice, gender=default_gender)

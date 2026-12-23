@@ -52,6 +52,13 @@ docs-site/
 temp.md
 **/temp.md
 
+# Local runtime state & logs (never bake into Cloud Run source uploads)
+server/data/
+server/rag_last_result.txt
+server/user_memories*.json
+*.log
+**/*.log
+
 # Voice cloning keys and reference WAV samples live in gs://deep-clock-339817-v2v-demo-keys (mounted at /keys)
 **/voice_cloning_key_*.txt
 # Gemini 3.8 TTS cloned voice keys (voicekey_...) and reference WAV samples are credentials/biometric data

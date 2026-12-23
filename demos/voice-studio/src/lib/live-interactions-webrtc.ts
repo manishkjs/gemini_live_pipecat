@@ -733,6 +733,7 @@ export async function createDuplexWebRtcSession(
               prompt_source: settings.instructions?.trim() ? "custom" : "preset",
               system_instruction: instructions,
               voice_style: settings.voiceStyle ?? "",
+              live_expressive: settings.liveExpressive ?? true,
               avatar_enabled: false,
             }),
           },

@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -297,8 +298,77 @@ def _get_cached_genai_client_cert_ssl_ctx():
         return _genai_ssl_ctx_value
 
 
+class _CachedSslModule:
+    """Stand-in for the ``ssl`` module inside ``google.genai._api_client``.
+
+    google-genai 3.x builds its default contexts with ``ssl.create_default_context``
+    instead of the helper patched below, so each client parsed the CA bundle three
+    times again (about 19 ms of blocked event loop). Contexts are cached per calling
+    transport because httpx, aiohttp and websockets each configure their own ALPN.
+    """
+
+    def __init__(self, module: Any):
+        self._module = module
+        self._lock = threading.Lock()
+        self._contexts: dict[tuple[Any, ...], tuple[float, Any]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def create_default_context(self, *args: Any, **kwargs: Any) -> Any:
+        """Return a context cached per transport and CA settings for ten minutes."""
+        caller = sys._getframe(1).f_code.co_name
+        key = (caller, args, tuple(sorted(kwargs.items())))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._contexts.get(key)
+            if cached is None or now >= cached[0]:
+                context = self._module.create_default_context(*args, **kwargs)
+                cached = (now + _GENAI_SSL_CTX_TTL_SECS, context)
+                self._contexts[key] = cached
+            return cached[1]
+
+
+class _CachedHttpx2Module:
+    """Stand-in for ``httpx2`` inside ``google.genai._api_client``.
+
+    When ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` are unset (e.g. Cloud Run slim images),
+    google-genai 3.x calls ``httpx2.create_ssl_context()`` instead of ``ssl.create_default_context``,
+    rebuilding the OS truststore context on every client. Cache default contexts for ten minutes.
+    """
+
+    def __init__(self, module: Any):
+        self._module = module
+        self._lock = threading.Lock()
+        self._contexts: dict[tuple[Any, ...], tuple[float, Any]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def create_ssl_context(self, *args: Any, **kwargs: Any) -> Any:
+        """Return a cached httpx2 SSL context when arguments are hashable."""
+        try:
+            key = (
+                args,
+                tuple(sorted(kwargs.items())),
+                os.environ.get("SSL_CERT_FILE"),
+                os.environ.get("SSL_CERT_DIR"),
+            )
+            hash(key)
+        except TypeError:
+            return self._module.create_ssl_context(*args, **kwargs)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._contexts.get(key)
+            if cached is None or now >= cached[0]:
+                context = self._module.create_ssl_context(*args, **kwargs)
+                cached = (now + _GENAI_SSL_CTX_TTL_SECS, context)
+                self._contexts[key] = cached
+            return cached[1]
+
+
 def _install_genai_ssl_ctx_cache_patch() -> None:
-    """Patch google.genai._api_client._get_client_cert_ssl_ctx to use a TTL cache."""
+    """Cache the SSL contexts that every google-genai client would otherwise rebuild."""
     global _orig_genai_get_client_cert_ssl_ctx
     try:
         from google.genai import _api_client
@@ -307,6 +377,15 @@ def _install_genai_ssl_ctx_cache_patch() -> None:
         if current is not None and current is not _get_cached_genai_client_cert_ssl_ctx:
             _orig_genai_get_client_cert_ssl_ctx = current
             _api_client._get_client_cert_ssl_ctx = _get_cached_genai_client_cert_ssl_ctx
+        if not isinstance(_api_client.ssl, _CachedSslModule):
+            _api_client.ssl = _CachedSslModule(_api_client.ssl)
+        httpx2_mod = getattr(_api_client, "httpx2", None)
+        if (
+            httpx2_mod is not None
+            and hasattr(httpx2_mod, "create_ssl_context")
+            and not isinstance(httpx2_mod, _CachedHttpx2Module)
+        ):
+            _api_client.httpx2 = _CachedHttpx2Module(httpx2_mod)
     except Exception:
         pass
 

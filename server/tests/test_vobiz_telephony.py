@@ -724,6 +724,7 @@ class TestVobizEndpointsAndWebSocket(unittest.TestCase):
                     "ambient_sound": "office",
                     "ambient_volume": 0.15,
                     "ambient_typing_on_tools": True,
+                    "expressive": False,
                 },
             )
             r2 = self.client.post(
@@ -737,6 +738,8 @@ class TestVobizEndpointsAndWebSocket(unittest.TestCase):
                 json={"to": "+919876543212"},
             )
             self.assertEqual((r1.status_code, r2.status_code, r3.status_code), (200, 200, 429))
+            self.assertIs(get_call_store().get(r1.json()["session_id"]).expressive, False)
+            self.assertIs(get_call_store().get(r2.json()["session_id"]).expressive, True)
 
             # GET/DELETE also enforce X-Vobiz-Pin
             sid1 = r1.json()["session_id"]
@@ -763,6 +766,7 @@ class TestVobizEndpointsAndWebSocket(unittest.TestCase):
             self.assertEqual(hydrated.ambient_sound, "office")
             self.assertAlmostEqual(hydrated.ambient_volume, 0.15)
             self.assertTrue(hydrated.ambient_typing_on_tools)
+            self.assertIs(hydrated.expressive, False)
             self.assertEqual(hydrated.noise_lane, "split_lane")
 
             # Tampered hint is rejected when store is empty

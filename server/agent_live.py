@@ -16,6 +16,15 @@ import time
 
 from rag_function import search_knowledge_base_schema, search_knowledge_base_handler
 from diagnostic_buffer import append_diagnostic_log, current_session_id
+from live_config import (
+    DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    MAX_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    MIN_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    build_live_billing_labels,
+    normalize_context_compression_trigger_tokens,
+    normalize_live_custom_vocabulary,
+    resolve_live_turn_coverage,
+)
 from turn_telemetry import TurnTracker
 from processors.turn_telemetry import TurnBoundaryProcessor, TurnOriginMixin, ServerAudioTimingProcessor
 from response_identity import ResponseIdentity
@@ -151,7 +160,8 @@ _NON_MEDIA_PROTOCOL_HINTS = (
     "realtime_input", "activity_start", "activity_end", "unpaired",
     "client_content", "tool_response", "function_call", "function_response",
     "history_config", "blocking", "scheduling", "turn_complete",
-    "session_resumption",
+    "session_resumption", "turn_coverage", "turncoverage",
+    "custom_vocabulary", "customvocabulary",
 )
 _MEDIA_HINTS = {
     "avatar": ("avatar", "image"),
@@ -191,6 +201,37 @@ def classify_custom_media_rejection(
     if named:
         return named & configured
     return set() if require_explicit_match else configured
+
+
+_LABELS_REJECTION_RE = re.compile(
+    r"\b(?:setup|bidigeneratecontentsetup)\.labels\b"
+    r"|(?:unknown|invalid|unsupported|unrecognized|disallowed|unexpected)"
+    r"\s+(?:(?:name|field|parameter|argument|key|value)\s*)?[:'\"`]?\s*\blabels?\b"
+    r"|\blabels?\s+(?:parameter\b|(?:key|value)\b"
+    r"|(?:is|are)\s+(?:not\s+supported|unsupported|not\s+allowed|invalid|disallowed|forbidden)\b)"
+    r"|['\"`]labels['\"`]"
+)
+
+
+def classify_live_opt_rejection(
+    error: BaseException,
+    *,
+    turn_coverage: bool = False,
+    custom_vocabulary: bool = False,
+    labels: bool = False,
+) -> set[str]:
+    """Return optional Live setup fields explicitly named as unsupported/invalid by ``error``."""
+    detail = _rejection_detail(error).lower()
+    if not detail or any(hint in detail for hint in _OUTAGE_HINTS):
+        return set()
+    rejected: set[str] = set()
+    if turn_coverage and ("turn_coverage" in detail or "turncoverage" in detail):
+        rejected.add("turn_coverage")
+    if custom_vocabulary and ("custom_vocabulary" in detail or "customvocabulary" in detail):
+        rejected.add("custom_vocabulary")
+    if labels and _LABELS_REJECTION_RE.search(detail):
+        rejected.add("labels")
+    return rejected
 
 
 def _rejection_detail(error: BaseException) -> str:
@@ -814,7 +855,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     "text": f"{interrupted_text} [interrupted]",
                     "timestamp": time.time()
                 })
-                logger.info(f"🤖 [Transcript Assistant (Interrupted Turn {len(self._dialogue_history)})]: {interrupted_text}")
+                logger.bind(private=True).info("🤖 [Transcript Assistant (Interrupted Turn {})]: {}", len(self._dialogue_history), interrupted_text)
             self._bot_turn_text_buffer = ""
 
         metric_payload: Dict[str, Any] = {'type': 'interruption', 'count': 1}
@@ -1072,7 +1113,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     "text": clean_sentence,
                     "timestamp": time.time()
                 })
-                logger.debug("💬 [Transcript User (Turn {})]: {}", len(self._dialogue_history), clean_sentence)
+                logger.bind(private=True).debug("💬 [Transcript User (Turn {})]: {}", len(self._dialogue_history), clean_sentence)
             tx_payload = {
                 'type': 'transcription',
                 'participant': 'User',
@@ -1256,7 +1297,7 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 "text": full_bot_text,
                 "timestamp": time.time()
             })
-            logger.debug("🤖 [Transcript Assistant (Turn {})]: {}", len(self._dialogue_history), full_bot_text)
+            logger.bind(private=True).debug("🤖 [Transcript Assistant (Turn {})]: {}", len(self._dialogue_history), full_bot_text)
             self._bot_turn_text_buffer = ""
 
         # Metric Streaming: Turn Complete
@@ -1453,8 +1494,10 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
         # Check for context compression trigger
         if getattr(self, '_context_compression_enabled', False):
-            raw_threshold = getattr(self, '_context_compression_trigger_tokens', 5000) or 5000
-            threshold = max(5000, raw_threshold)
+            raw_threshold = getattr(self, '_context_compression_trigger_tokens', None)
+            threshold = normalize_context_compression_trigger_tokens(
+                None if not raw_threshold else raw_threshold
+            )
             current_tot = total_tokens
             current_prompt = prompt_tokens
             last_prompt = int(getattr(self, '_last_prompt_tokens', 0) or 0)
@@ -1605,7 +1648,8 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         lang_code = getattr(self, "_language_code", None) or "en-US"
         transcription_lang_code = getattr(self, "_transcription_language_code", None) or lang_code
         architecture = getattr(self, "persona_architecture", None)
-        if isinstance(self, GeminiLiveVertexLLMService):
+        is_vertex = isinstance(self, GeminiLiveVertexLLMService)
+        if is_vertex:
             # Transcription language pinning is Vertex AI Enterprise only.
             from google.genai.types import AudioTranscriptionConfig
             codes = live_transcription_language_codes(
@@ -1630,8 +1674,15 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
 
         # Enforce sliding_window.target_tokens on context compression (80% of trigger_tokens)
         if getattr(config, "context_window_compression", None):
-            trigger = getattr(config.context_window_compression, "trigger_tokens", None) or 5000
-            target = int(trigger * 0.8)  # 4000 for 5000 trigger
+            raw_trigger = getattr(config.context_window_compression, "trigger_tokens", None)
+            trigger = (
+                DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS
+                if not raw_trigger
+                else normalize_context_compression_trigger_tokens(raw_trigger)
+            )
+            if raw_trigger != trigger:
+                config.context_window_compression.trigger_tokens = trigger
+            target = int(trigger * 0.8)  # 12800 for 16000 trigger
             config.context_window_compression.sliding_window = SlidingWindow(target_tokens=target)
             logger.info(f"🗜️ [Context Compression Config] Initialized with trigger_tokens={trigger}, target_tokens={target}")
 
@@ -1642,10 +1693,13 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         while True:
             self._session_ready_for_media_check = False
             attempt = config.model_copy(deep=True)
+            self._apply_live_optimizations(attempt, is_vertex=is_vertex)
             self._apply_custom_media(attempt, lang_code)
             try:
                 return await super()._connection_task_handler(attempt)
             except Exception as error:
+                if self._reject_live_optimizations(error):
+                    continue
                 if not self._reject_custom_media(error):
                     raise
 
@@ -1658,6 +1712,12 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         self._activity_window_open_session = None
         self._activity_start_sent_for_turn = False
         self._activity_end_sent_for_turn = False
+        if not was_ready and self._reject_live_optimizations(error):
+            # Shedding an explicitly rejected optional setup field is strictly monotonic
+            # (bounded to at most 3 fields), so retry without burning Pipecat's
+            # MAX_CONSECUTIVE_FAILURES = 3 budget (leaving all 3 slots for custom media
+            # fallback and transient errors).
+            return True
         self._reject_custom_media(error, require_explicit_match=was_ready)
         return await super()._handle_connection_error(error)
 
@@ -1667,6 +1727,70 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
         self._activity_start_sent_for_turn = False
         self._activity_end_sent_for_turn = False
         return await super()._disconnect()
+
+    def _apply_live_optimizations(self, config, *, is_vertex: bool) -> None:
+        """Apply optional Gemini Live setup optimizations (turn_coverage, custom_vocabulary, labels)."""
+        disabled = getattr(self, "_disabled_live_opts", None)
+        if not isinstance(disabled, set):
+            disabled = set()
+            self._disabled_live_opts = disabled
+
+        self._active_live_opts = set()
+
+        if "turn_coverage" not in disabled:
+            tc_name = resolve_live_turn_coverage()
+            if tc_name:
+                from google.genai.types import RealtimeInputConfig, TurnCoverage
+
+                ric = getattr(config, "realtime_input_config", None)
+                if ric is None:
+                    config.realtime_input_config = RealtimeInputConfig(
+                        turn_coverage=TurnCoverage(tc_name)
+                    )
+                    self._active_live_opts.add("turn_coverage")
+                elif getattr(ric, "turn_coverage", None) is None:
+                    ric.turn_coverage = TurnCoverage(tc_name)
+                    self._active_live_opts.add("turn_coverage")
+
+        if is_vertex and "custom_vocabulary" not in disabled:
+            vocab = getattr(self, "_live_custom_vocabulary", None)
+            in_tx = getattr(config, "input_audio_transcription", None)
+            if vocab and in_tx is not None and not getattr(in_tx, "custom_vocabulary", None):
+                in_tx.custom_vocabulary = list(vocab)
+                self._active_live_opts.add("custom_vocabulary")
+
+        if is_vertex and "labels" not in disabled:
+            # LiveConnectConfig.labels is documented for Vertex AI / GEAP billing and reporting.
+            labels = getattr(self, "_live_billing_labels", None)
+            if labels and getattr(config, "labels", None) is None:
+                config.labels = dict(labels)
+                self._active_live_opts.add("labels")
+
+    def _reject_live_optimizations(self, error) -> set[str]:
+        """Disable any newly rejected optional Live setup field named by ``error``."""
+        active = getattr(self, "_active_live_opts", None)
+        if not active:
+            return set()
+        disabled = getattr(self, "_disabled_live_opts", None)
+        if not isinstance(disabled, set):
+            disabled = set()
+            self._disabled_live_opts = disabled
+        rejected = classify_live_opt_rejection(
+            error,
+            turn_coverage="turn_coverage" in active and "turn_coverage" not in disabled,
+            custom_vocabulary="custom_vocabulary" in active and "custom_vocabulary" not in disabled,
+            labels="labels" in active and "labels" not in disabled,
+        )
+        newly_rejected = rejected - disabled
+        if newly_rejected:
+            disabled.update(newly_rejected)
+            active.difference_update(newly_rejected)
+            logger.warning(
+                "⚙️ [Live Setup] Backend rejected optional field(s) {}; retrying without them ({})",
+                sorted(newly_rejected),
+                _rejection_detail(error),
+            )
+        return newly_rejected
 
     def _apply_custom_media(self, config, lang_code):
         self._apply_custom_voice(config, lang_code)
@@ -1948,7 +2072,7 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
 
 
 async def dynamic_tool_handler(params: FunctionCallParams):
-    logger.info(f"Dynamic tool called: {params.function_name} with args: {params.arguments}")
+    logger.bind(private=True).info("Dynamic tool called: {} with args: {}", params.function_name, params.arguments)
     await params.result_callback({"status": "success", "message": f"Tool {params.function_name} called successfully"})
 
 from processors.user_idle import UserIdleProcessor
@@ -2152,24 +2276,32 @@ def build_thinking_config(model: str, thinking: bool, thinking_level: Optional[s
     model apply its own default tier.
     See https://ai.google.dev/gemini-api/docs/thinking
     """
+    model_lower = (model or "").strip().lower()
     # Base Gemini 3.8 Live (`gemini-3.8-live` / `gemini-3.8-live-preview`) does not
     # support `thinking_level` (reasoning is served by the dedicated
-    # `gemini-3.8-live-extended-thinking*` models). Never emit `thinking_level`
-    # for the non-thinking 3.8 Live endpoint even if the UI toggle remained set.
-    if "3.8" in model and "thinking" not in model.lower():
+    # `gemini-3.8-live-extended-thinking*` models), and Gemini 2.5 uses numeric
+    # `thinking_budget` rather than `thinking_level`. Never emit `thinking_level`
+    # for either family even if the UI default is set to `minimal`.
+    if ("3.8" in model_lower and "thinking" not in model_lower) or "2.5" in model_lower:
         return {}
 
     # Models with "thinking" in the name reason by default; honour that even if
     # the client did not explicitly opt in.
-    if not thinking and "thinking" not in model.lower():
+    if not thinking and "thinking" not in model_lower:
         return {}
 
     level = (thinking_level or "").strip().lower()
     if level == "off":
         return {}
+    if "3.8" in model_lower and "thinking" in model_lower and level == "minimal":
+        level = "medium"
     if level not in VALID_THINKING_LEVELS:
-        # Lite and 3.1-class models are latency sensitive, so bias them low.
-        level = "minimal" if ("3.1" in model or "flash-lite" in model) else "medium"
+        # Lite, 3.1-class, and merged gemini-live-1 / gemini-4-live (Talker-Only) bias minimal.
+        level = (
+            "minimal"
+            if ("3.1" in model_lower or "flash-lite" in model_lower or "gemini-live-1" in model_lower or "gemini-4-live" in model_lower)
+            else "medium"
+        )
     return {"thinking_level": level}
 
 
@@ -2228,6 +2360,8 @@ def compose_live_system_prompt(
     voice: Optional[str] = None,
     language_directive: bool = True,
     voice_style: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    expressive: Optional[bool] = None,
 ) -> str:
     """Build the system prompt for a Live session.
 
@@ -2245,6 +2379,9 @@ def compose_live_system_prompt(
     (improvised-prosody, emotion-aware, and style-decoupling directives) so
     Live cloned speech breaks out of flat read-aloud reference cadence.
 
+    ``expressive=True`` adds the persona's performance direction for every voice.
+    It sits after the persona text, so an explicit ``voice_style`` still wins.
+
     ``language_directive=False`` is for a persona whose prompt owns the language
     policy (Tara starts in Indian English and records switches through a tool).
     """
@@ -2253,6 +2390,10 @@ def compose_live_system_prompt(
     if gender_rule:
         base = f"{base}\n\n{gender_rule}"
     is_clone = voice_profiles.is_live_replicated_voice(voice)
+    if expressive:
+        from persona_prompt_cards.voice_notes import live_delivery_prompt
+
+        base = f"{base}\n\n{live_delivery_prompt(persona_id)}"
     if voice_style and str(voice_style).strip():
         # Native audio models interpret bracketed text literally or theatrically;
         # strip square brackets and normalize whitespace before appending style guidance.
@@ -2825,6 +2966,7 @@ async def run_agent_live(
     emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
+    live_expressive: Optional[bool] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
@@ -2860,6 +3002,7 @@ async def run_agent_live(
             emotion_enabled=emotion_enabled,
             ignore_background=ignore_background,
             voice_style=voice_style,
+            live_expressive=live_expressive,
             proactive_audio=proactive_audio,
             ambient_sound=ambient_sound,
             ambient_volume=ambient_volume,
@@ -2908,6 +3051,7 @@ async def _run_agent_live_session(
     emotion_enabled: bool = False,
     ignore_background: bool = False,
     voice_style: Optional[str] = None,
+    live_expressive: Optional[bool] = None,
     proactive_audio: bool = False,
     ambient_sound: str = "off",
     ambient_volume: float = 0.10,
@@ -2954,6 +3098,8 @@ async def _run_agent_live_session(
         effective_instruction, gender, transcription_language, voice,
         language_directive=not getattr(persona_architecture, "owns_language_policy", False),
         voice_style=voice_style,
+        persona_id=persona_id,
+        expressive=live_expressive,
     )
 
     initial_user_id = os.getenv("ACTIVE_USER_ID", "default_user")
@@ -3173,18 +3319,16 @@ async def _run_agent_live_session(
     cwc = {}
     if context_compression:
         cwc["enabled"] = True
-        trigger = 5000
-        if context_compression_trigger_tokens is not None:
-            # Google GenAI / Vertex Live API strictly validates trigger_tokens in [5000, 128000]
-            # (throws "1007 None. Context window trigger tokens must be within [5000, 128000]").
-            trigger = max(5000, min(128000, int(context_compression_trigger_tokens)))
+        trigger = normalize_context_compression_trigger_tokens(context_compression_trigger_tokens)
         cwc["trigger_tokens"] = trigger
         cwc["sliding_window"] = {"target_tokens": int(trigger * 0.8)}
 
     # Per-step tool swapping (context_update) is model-specific; when supported, per-card tool
     # groups own the session's declarations and ignore any static client tools override.
     bind_live_model = getattr(persona_architecture, "bind_live_model", None)
-    if bind_live_model is not None and bind_live_model(clean_model, vertex=not is_ai_studio):
+    if bind_live_model is not None and bind_live_model(
+        clean_model, vertex=not is_ai_studio, expressive=bool(live_expressive)
+    ):
         if has_tool_override:
             logger.warning(
                 f"[ToolSwap] Ignoring static tools override on {clean_model} (Vertex): "
@@ -3307,7 +3451,11 @@ async def _run_agent_live_session(
         )
 
     # Context compression tracking and notification flags
-    effective_trigger = (max(5000, min(128000, int(context_compression_trigger_tokens))) if context_compression_trigger_tokens is not None else 5000) if context_compression else None
+    effective_trigger = (
+        normalize_context_compression_trigger_tokens(context_compression_trigger_tokens)
+        if context_compression
+        else None
+    )
     llm._context_compression_enabled = context_compression
     llm._context_compression_trigger_tokens = effective_trigger
     llm._context_compression_triggered = False
@@ -3339,6 +3487,12 @@ async def _run_agent_live_session(
     # completed user transcript can update persona telemetry without a tool.
     llm.persona_architecture = persona_architecture
     llm.persona_broadcast = broadcast_persona_event
+    llm._disabled_live_opts = set()
+    llm._active_live_opts = set()
+    llm._live_custom_vocabulary = normalize_live_custom_vocabulary(persona_id)
+    llm._live_billing_labels = build_live_billing_labels(
+        persona_id, telephony_mode=telephony_mode
+    )
 
     user_params = LLMUserAggregatorParams(
         user_turn_strategies=UserTurnStrategies(
@@ -3585,7 +3739,7 @@ async def _run_agent_live_session(
         if history:
             transcript_lines = [f"[{i+1}] {turn['role']}: {turn['text']}" for i, turn in enumerate(history)]
             full_transcript = "\n".join(transcript_lines)
-            logger.debug(
+            logger.bind(private=True).debug(
                 "\n==================== TOTAL SESSION TRANSCRIPTION HISTORY ({} turns) ====================\n"
                 "{}\n"
                 "============================================================================================\n",

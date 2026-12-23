@@ -255,6 +255,8 @@ gcloud run deploy v2v-demo \
   --max-instances 100 \
   --concurrency 80 \
   --session-affinity \
+  --port 7860 \
+  --startup-probe httpGet.path=/readyz,httpGet.port=7860,periodSeconds=2,timeoutSeconds=2,failureThreshold=30 \
   --timeout 3600 \
   --service-account $SERVICE_ACCOUNT \
   --add-volume=name=voice-keys,type=cloud-storage,bucket=$KEYS_BUCKET,readonly=true \

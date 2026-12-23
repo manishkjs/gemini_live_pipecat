@@ -1,6 +1,31 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath, URL } from "node:url";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+
+/** Write .br and .gz copies of built JS and CSS; server/static_assets.py serves them. */
+function precompressAssets(): Plugin {
+  let assetsDir = "";
+  return {
+    name: "precompress-assets",
+    apply: "build",
+    configResolved(config) {
+      assetsDir = join(config.root, config.build.outDir, config.build.assetsDir);
+    },
+    closeBundle() {
+      for (const name of readdirSync(assetsDir)) {
+        if (!/\.(js|css)$/.test(name)) continue;
+        const path = join(assetsDir, name);
+        const source = readFileSync(path);
+        const params = { [constants.BROTLI_PARAM_QUALITY]: constants.BROTLI_MAX_QUALITY };
+        writeFileSync(`${path}.br`, brotliCompressSync(source, { params }));
+        writeFileSync(`${path}.gz`, gzipSync(source, { level: 9 }));
+      }
+    },
+  };
+}
 
 export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
@@ -32,6 +57,7 @@ export default defineConfig({
   },
   plugins: [
     react(),
+    precompressAssets(),
     {
       name: "sni-mismatch-handler",
       configureServer(server) {

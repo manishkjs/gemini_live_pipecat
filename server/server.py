@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import warnings
 warnings.filterwarnings("ignore", message=".*grpcio < 1.83.0.*", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*vertexai.preview.rag.*")
@@ -27,8 +28,13 @@ from fastapi.middleware.cors import CORSMiddleware
 load_dotenv(override=True)
 import diagnostic_buffer
 import iap_auth
+from live_config import (
+    DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+    normalize_context_compression_trigger_tokens,
+)
 import voice_profiles
 import session_access
+from static_assets import PrecompressedStaticFiles
 
 
 _PIPELINE_CACHE: dict[str, Any] = {}
@@ -137,7 +143,22 @@ def warm_media_pipelines():
         _safe_print(f"Warmup IAP certs skipped: {exc!r}")
 
 
+# True once warmup finished (or failed: calls then load lazily, so waiting longer is pointless).
+_WARMUP_FINISHED = False
+
+
+def _freeze_startup_objects() -> None:
+    """Move warm imports and models out of the garbage collector's reach.
+
+    A full collection walks about 240,000 startup objects and stops the event loop,
+    and every live call's audio, for over 100 ms. None of them are ever freed.
+    """
+    gc.collect()
+    gc.freeze()
+
+
 async def _warm_in_background():
+    global _WARMUP_FINISHED
     started = time.monotonic()
     try:
         await asyncio.to_thread(warm_media_pipelines)
@@ -147,9 +168,12 @@ async def _warm_in_background():
             await warm_vobiz_http_client()
         except Exception:
             pass
+        _freeze_startup_objects()
         _safe_print(f"Media pipelines warmed in {time.monotonic() - started:.1f}s")
     except Exception as exc:  # Warmup is an optimization; a call will retry the import.
         _safe_print(f"Media pipeline warmup failed (will load on first call): {exc!r}")
+    finally:
+        _WARMUP_FINISHED = True
 
 
 from system_prompt import SYSTEM_PROMPT, tts_prompt
@@ -158,6 +182,9 @@ from system_prompt import SYSTEM_PROMPT, tts_prompt
 async def lifespan(app: FastAPI):
     """Handles FastAPI startup and shutdown."""
     global _LIFESPAN_ACTIVE
+    from log_privacy import configure_process_logging
+
+    configure_process_logging()
     if iap_auth.is_iap_required() and not iap_auth.is_iap_enforced():
         raise RuntimeError(
             "IAP_AUDIENCE must be set on Cloud Run unless ALLOW_UNAUTHENTICATED_CLOUD_RUN=1"
@@ -194,6 +221,7 @@ _LOCAL_HOST_REGEX = re.compile(
 _BCP47_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$")
 _IAP_EXEMPT_PATHS = frozenset({
     "/healthz",
+    "/readyz",
     "/api/telephony/vobiz/answer",
     "/api/telephony/vobiz/hangup",
 })
@@ -487,6 +515,17 @@ async def healthz() -> Dict[str, str]:
     """Lightweight unauthenticated liveness endpoint (zero upstream calls)."""
     return {"status": "ok"}
 
+
+@app.get("/readyz")
+async def readyz() -> JSONResponse:
+    """Report 503 until warmup finishes, for use as the Cloud Run startup probe.
+
+    ``/healthz`` stays a pure liveness check so the port still opens immediately.
+    """
+    if _WARMUP_FINISHED:
+        return JSONResponse({"status": "ready"})
+    return JSONResponse({"status": "warming"}, status_code=503)
+
 @app.websocket("/ws")
 async def websocket_endpoint(
     websocket: WebSocket,
@@ -503,6 +542,8 @@ async def websocket_endpoint(
     tts_accent: Optional[str] = None,
     tts_pitch: Optional[str] = None,
     tts_pace_label: Optional[str] = None,
+    tts_expressive: Optional[bool] = None,
+    live_expressive: Optional[bool] = None,
     tts_voice_prompt: Optional[str] = None,
     llm_model: str = "gemini-3.5-flash-lite",
     stt_model: str = "gemini-transcribe-live-1-aistudio",
@@ -511,7 +552,7 @@ async def websocket_endpoint(
     skip_stt: bool = False,
     vad: bool = True,
     context_compression: bool = True,
-    context_compression_trigger_tokens: Optional[int] = 5000,
+    context_compression_trigger_tokens: Optional[int] = DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
     thinking: bool = False,
     thinking_level: Optional[str] = None,
     vad_mode: Optional[str] = None,
@@ -578,27 +619,19 @@ async def websocket_endpoint(
     try:
         if connection_id:
             try:
-                joined = await asyncio.to_thread(session_access.consume_join, session_id, connection_id)
-            except SharedStoreError as store_err:
-                _safe_print(f"Shared session store error during consume_join: {store_err}")
-                await websocket.close(code=1011, reason="Session store temporarily unavailable")
-                return
-            if not joined:
-                await websocket.close(code=1008, reason="Invalid or expired connection")
-                return
-            try:
-                if voice_profile_id:
-                    handoff, custom_voice_key = await asyncio.gather(
-                        asyncio.to_thread(session_access.take_handoff, session_id),
-                        asyncio.to_thread(voice_profiles.consume, voice_profile_id),
-                    )
-                else:
-                    handoff = await asyncio.to_thread(session_access.take_handoff, session_id)
-                    custom_voice_key = None
+                handoff = await asyncio.to_thread(session_access.claim, session_id, connection_id)
+                if handoff is None:
+                    await websocket.close(code=1008, reason="Invalid or expired connection")
+                    return
+                custom_voice_key = (
+                    await asyncio.to_thread(voice_profiles.consume, voice_profile_id)
+                    if voice_profile_id
+                    else None
+                )
                 await asyncio.to_thread(session_access.open_connection, session_id)
                 opened_session = True
             except SharedStoreError as store_err:
-                _safe_print(f"Shared session store error during handoff: {store_err}")
+                _safe_print(f"Shared session store error while opening the call: {store_err}")
                 await websocket.close(code=1011, reason="Session store temporarily unavailable")
                 return
         else:
@@ -631,7 +664,7 @@ async def websocket_endpoint(
                 vad=vad,
                 vad_mode=vad_mode,
                 context_compression=context_compression,
-                context_compression_trigger_tokens=max(5000, context_compression_trigger_tokens) if context_compression_trigger_tokens is not None else 5000,
+                context_compression_trigger_tokens=normalize_context_compression_trigger_tokens(context_compression_trigger_tokens),
                 thinking=thinking,
                 thinking_level=thinking_level,
                 custom_voice_key=custom_voice_key,
@@ -643,6 +676,7 @@ async def websocket_endpoint(
                 emotion_enabled=emotion_enabled,
                 ignore_background=ignore_background,
                 voice_style=voice_style,
+                live_expressive=live_expressive,
                 proactive_audio=proactive_audio,
                 ambient_sound=ambient_sound,
                 ambient_volume=ambient_volume,
@@ -669,6 +703,7 @@ async def websocket_endpoint(
                 tts_accent=tts_accent,
                 tts_pitch=tts_pitch,
                 tts_pace_label=tts_pace_label,
+                tts_expressive=tts_expressive,
                 system_instruction=system_instruction,
                 tools=effective_tools,
                 skip_stt=skip_stt,
@@ -904,6 +939,8 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "emotion_enabled",
             "ignore_background",
             "ambient_typing_on_tools",
+            "tts_expressive",
+            "live_expressive",
         ):
             if field in body and not isinstance(body[field], bool):
                 raise ValueError(f"Invalid {field}")
@@ -959,6 +996,8 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             if managed_per_card:
                 serialized_tools = None
             else:
+                # Validate via normalize_tool_definitions, then strip/canonicalize keys and
+                # required arrays without injecting omitted empty fields (preserves wire contract).
                 cleaned_tools = (
                     _strip_additional_properties(tools_data)
                     if isinstance(tools_data, (dict, list))
@@ -986,6 +1025,8 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             "ignore_background",
             "proactive_audio",
             "ambient_typing_on_tools",
+            "tts_expressive",
+            "live_expressive",
         ):
             if field in body:
                 params_dict[field] = "true" if body[field] else "false"
@@ -1014,15 +1055,35 @@ async def bot_connect(request: Request) -> Dict[Any, Any]:
             if raw_typing not in ("true", "false", "1", "0"):
                 raise ValueError("Invalid ambient_typing_on_tools")
             params_dict["ambient_typing_on_tools"] = "true" if raw_typing in ("true", "1") else "false"
+        for field in ("tts_expressive", "live_expressive"):
+            if field in params_dict:
+                raw_expressive = params_dict[field].strip().lower()
+                if raw_expressive not in ("true", "false", "1", "0"):
+                    raise ValueError(f"Invalid {field}")
+                params_dict[field] = "true" if raw_expressive in ("true", "1") else "false"
         if "context_compression_trigger_tokens" in body:
-            try:
-                raw_val = int(body["context_compression_trigger_tokens"])
-                # Preserve the existing minimum and invalid-value fallback.
-                params_dict["context_compression_trigger_tokens"] = str(max(5000, raw_val))
-            except (ValueError, TypeError, OverflowError):
-                params_dict["context_compression_trigger_tokens"] = "5000"
+            params_dict["context_compression_trigger_tokens"] = str(
+                normalize_context_compression_trigger_tokens(body["context_compression_trigger_tokens"])
+            )
+        elif "context_compression_trigger_tokens" in params_dict:
+            params_dict["context_compression_trigger_tokens"] = str(
+                normalize_context_compression_trigger_tokens(params_dict["context_compression_trigger_tokens"])
+            )
         if "thinking_level" in body:
-            params_dict["thinking_level"] = body["thinking_level"]
+            if body["thinking_level"] is None:
+                params_dict.pop("thinking_level", None)
+            else:
+                cleaned_tl = str(body["thinking_level"]).strip()
+                if cleaned_tl:
+                    params_dict["thinking_level"] = cleaned_tl
+                else:
+                    params_dict.pop("thinking_level", None)
+        elif "thinking_level" in params_dict:
+            cleaned_tl = str(params_dict["thinking_level"]).strip()
+            if cleaned_tl:
+                params_dict["thinking_level"] = cleaned_tl
+            else:
+                params_dict.pop("thinking_level", None)
         if "vad_mode" in body and body["vad_mode"]:
             params_dict["vad_mode"] = body["vad_mode"]
         from audio_denoisers import DENOISER_CHOICES, NOISE_LANE_MODES
@@ -1314,7 +1375,7 @@ async def create_live_interaction_session(request: Request):
         ):
             if field in body and body[field] is not None and not isinstance(body[field], str):
                 raise ValueError(f"Invalid {field}: expected string.")
-        for field in ("avatar_enabled", "include_google_search"):
+        for field in ("avatar_enabled", "include_google_search", "live_expressive"):
             if field in body and not isinstance(body[field], bool):
                 raise ValueError(f"Invalid {field}: expected boolean.")
 
@@ -1329,6 +1390,7 @@ async def create_live_interaction_session(request: Request):
             prompt_source=body.get("prompt_source") or "preset",
             system_instruction=body.get("system_instruction"),
             voice_style=body.get("voice_style"),
+            live_expressive=body.get("live_expressive"),
             avatar_enabled=bool(body.get("avatar_enabled", False)),
             custom_voice_audio=body.get("custom_voice_audio"),
             include_google_search=bool(body.get("include_google_search", False)),
@@ -1480,6 +1542,226 @@ def _resolve_vobiz_public_base_url(request: Request, config) -> str:
         return config.public_base_url
     scheme, host = _resolve_request_scheme_and_host(request)
     return f"{scheme}://{host}".rstrip("/")
+
+
+async def _phone_registry_call(method: str, *args: Any, timeout_secs: float = 6.0, **kwargs: Any) -> Any:
+    """Run a cross-instance phone registry operation; return ``None`` if disabled or unreachable.
+
+    Callers decide failure policy: status polling degrades gracefully, while dial
+    reservation and media ownership fail closed when the shared registry is enabled.
+    """
+    from phone_registry import get_phone_registry
+
+    registry = get_phone_registry()
+    if not registry.enabled:
+        return None
+    cancel_event = kwargs.get("cancel_event")
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(getattr(registry, method), *args, **kwargs), timeout=timeout_secs
+        )
+    except asyncio.CancelledError:
+        if cancel_event is not None:
+            cancel_event.set()
+        raise
+    except Exception as exc:
+        if cancel_event is not None:
+            cancel_event.set()
+        _safe_print(f"[vobiz] Shared call registry {method} failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+async def _reserve_shared_call_slot(
+    session_id: str,
+    *,
+    timeout_secs: float = 6.0,
+    **reserve_kwargs: Any,
+) -> Optional[tuple[bool, str]]:
+    """Reserve a shared dial slot, reconciling late or ambiguous commits on failure."""
+    from phone_registry import get_phone_registry
+
+    registry = get_phone_registry()
+    if not registry.enabled:
+        return None
+    cancel_event = threading.Event()
+    reserve_task = asyncio.create_task(
+        asyncio.to_thread(
+            registry.reserve,
+            session_id,
+            cancel_event=cancel_event,
+            **reserve_kwargs,
+        )
+    )
+
+    def _schedule_reconcile() -> None:
+        cancel_event.set()
+
+        async def _reconcile_late_reserve() -> None:
+            needs_cleanup = False
+            try:
+                outcome = await asyncio.wait_for(reserve_task, timeout=15.0)
+                needs_cleanup = bool(outcome and outcome[0])
+            except Exception as late_exc:
+                _safe_print(
+                    f"[vobiz] Late reserve cleanup observed error: "
+                    f"{type(late_exc).__name__}: {late_exc}"
+                )
+                needs_cleanup = True
+            if needs_cleanup:
+                await _phone_registry_call("finish", session_id, timeout_secs=3.0)
+
+        reconcile_task = asyncio.create_task(_reconcile_late_reserve())
+        _BG_WARM_TASKS.add(reconcile_task)
+        reconcile_task.add_done_callback(_BG_WARM_TASKS.discard)
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(reserve_task), timeout=timeout_secs)
+    except asyncio.CancelledError:
+        _schedule_reconcile()
+        raise
+    except Exception as exc:
+        _safe_print(f"[vobiz] Shared call registry reserve failed: {type(exc).__name__}: {exc}")
+        _schedule_reconcile()
+        return None
+
+
+async def _claim_shared_call_ownership(
+    session_id: str,
+    *,
+    owner: str,
+    hold_secs: float,
+    allow_unreserved: bool = False,
+    max_concurrent: Optional[int] = None,
+    timeout_secs: float = 3.0,
+) -> Optional[str]:
+    """Claim shared call ownership with timeout/cancellation and ambiguous-write reconciliation."""
+    from phone_registry import get_phone_registry
+
+    registry = get_phone_registry()
+    if not registry.enabled:
+        return "disabled"
+    cancel_event = threading.Event()
+    claim_task = asyncio.create_task(
+        asyncio.to_thread(
+            registry.mark_connected,
+            session_id,
+            owner=owner,
+            hold_secs=hold_secs,
+            allow_unreserved=allow_unreserved,
+            max_concurrent=max_concurrent,
+            cancel_event=cancel_event,
+        )
+    )
+
+    def _schedule_reconcile() -> None:
+        cancel_event.set()
+
+        async def _reconcile_late_claim() -> None:
+            needs_cleanup = False
+            try:
+                late_status = await asyncio.wait_for(claim_task, timeout=15.0)
+                needs_cleanup = late_status == "connected"
+            except Exception as late_exc:
+                _safe_print(
+                    f"[vobiz] Late mark_connected cleanup observed error: "
+                    f"{type(late_exc).__name__}: {late_exc}"
+                )
+                # Write may have committed before the response was lost; owner-scoped
+                # finish is a safe no-op if it did not commit or another owner holds it.
+                needs_cleanup = True
+            if needs_cleanup:
+                await _phone_registry_call("finish", session_id, owner=owner, timeout_secs=3.0)
+
+        reconcile_task = asyncio.create_task(_reconcile_late_claim())
+        _BG_WARM_TASKS.add(reconcile_task)
+        reconcile_task.add_done_callback(_BG_WARM_TASKS.discard)
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(claim_task), timeout=timeout_secs)
+    except asyncio.CancelledError:
+        _schedule_reconcile()
+        raise
+    except Exception as exc:
+        _safe_print(
+            f"[vobiz] Shared call registry mark_connected failed: {type(exc).__name__}: {exc}"
+        )
+        _schedule_reconcile()
+        return None
+
+
+def _observe_finished_task(task: asyncio.Task[Any], label: str) -> None:
+    """Retrieve a finished background task's exception so asyncio never logs it unhandled."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _safe_print(f"[vobiz] {label} failed: {type(exc).__name__}: {exc}")
+
+
+async def _cancel_and_bound_task(task: asyncio.Task[Any], timeout_secs: float, label: str) -> None:
+    """Cancel ``task`` and wait up to ``timeout_secs``; retain and observe if it lingers."""
+    if task.done():
+        _observe_finished_task(task, label)
+        return
+    task.cancel()
+    await asyncio.wait({task}, timeout=timeout_secs)
+    if task.done():
+        _observe_finished_task(task, label)
+        return
+    _safe_print(f"[vobiz] {label} did not finish within {timeout_secs:.1f}s after cancel; detaching")
+    _BG_WARM_TASKS.add(task)
+
+    def _cleanup(done_task: asyncio.Task[Any]) -> None:
+        _BG_WARM_TASKS.discard(done_task)
+        _observe_finished_task(done_task, label)
+
+    task.add_done_callback(_cleanup)
+
+
+async def _run_with_call_limit(
+    call: Any,
+    *,
+    limit_secs: float,
+    hang_up: Any,
+    grace_secs: float = 5.0,
+    cancel_grace_secs: float = 5.0,
+    on_force_close: Any = None,
+) -> bool:
+    """Await ``call`` for at most ``limit_secs``; return True if the limit ended it.
+
+    At the limit the carrier is asked to hang up, which ends the media stream and lets
+    the pipeline close itself. If that does not happen, the media transport is closed
+    and the pipeline is cancelled with a bounded shutdown wait.
+    """
+    runner = asyncio.ensure_future(call)
+    cleaned = False
+    try:
+        done, _ = await asyncio.wait({runner}, timeout=limit_secs)
+        if done:
+            cleaned = True
+            runner.result()
+            return False
+        try:
+            await asyncio.wait_for(hang_up(), timeout=grace_secs)
+        except Exception as exc:
+            _safe_print(f"[vobiz] Hangup at call limit failed: {type(exc).__name__}: {exc}")
+        if not runner.done():
+            await asyncio.wait({runner}, timeout=grace_secs)
+        if runner.done():
+            cleaned = True
+            _observe_finished_task(runner, "Call pipeline during limit grace")
+            return True
+        if on_force_close is not None:
+            try:
+                await asyncio.wait_for(on_force_close(), timeout=min(1.0, max(0.1, cancel_grace_secs)))
+            except Exception:
+                pass
+        cleaned = True
+        await _cancel_and_bound_task(runner, cancel_grace_secs, "Call pipeline after limit")
+        return True
+    finally:
+        if not cleaned:
+            await _cancel_and_bound_task(runner, cancel_grace_secs, "Call pipeline cleanup")
 
 
 @app.get("/api/telephony/vobiz/status")
@@ -1639,6 +1921,13 @@ async def create_vobiz_outbound_call(request: Request):
             ambient_typing_on_tools = raw_typing
         else:
             raise ValueError("Invalid ambient_typing_on_tools: expected boolean.")
+        raw_expressive = body.get("expressive")
+        if raw_expressive is None:
+            expressive = True
+        elif isinstance(raw_expressive, bool):
+            expressive = raw_expressive
+        else:
+            raise ValueError("Invalid expressive: expected boolean.")
         caller_name = (body.get("caller_name") or "").strip()[:120] or None
         language = (body.get("language") or "").strip()[:32] or None
     except ValueError as exc:
@@ -1695,6 +1984,7 @@ async def create_vobiz_outbound_call(request: Request):
         tone=tone,
         stt_model=stt_model,
         tts_model=tts_model,
+        expressive=expressive,
         ambient_sound=ambient_sound,
         ambient_volume=ambient_volume,
         ambient_typing_on_tools=ambient_typing_on_tools,
@@ -1702,6 +1992,33 @@ async def create_vobiz_outbound_call(request: Request):
         language=language,
         status="ringing",
     )
+    from phone_registry import get_phone_registry
+
+    registry_enabled = get_phone_registry().enabled
+    # Hold the initial ringing reservation only for the ringing window; mark_connected
+    # atomically extends the lease to max_call_secs once an instance owns the audio stream.
+    try:
+        reserved = await _reserve_shared_call_slot(
+            session.session_id,
+            client_ip=_extract_client_ip(request),
+            to_number=normalized_to,
+            max_concurrent=config.max_concurrent_calls,
+            per_ip_limit=config.rate_limit_per_ip,
+            ip_window_secs=config.rate_limit_ip_window_secs,
+            per_number_limit=config.rate_limit_per_number,
+            number_window_secs=config.rate_limit_number_window_secs,
+            hold_secs=config.ringing_ttl_secs + 30.0,
+        )
+    except BaseException:
+        store.mark_ended(session.session_id, error="Dial request cancelled", failed=True)
+        raise
+    if registry_enabled and reserved is None:
+        detail = "Call coordination store is temporarily unavailable. Retry shortly."
+        store.mark_ended(session.session_id, error=detail, failed=True)
+        return JSONResponse(status_code=503, content={"error": detail, "detail": detail})
+    if reserved is not None and not reserved[0]:
+        store.mark_ended(session.session_id, error=reserved[1], failed=True)
+        return JSONResponse(status_code=429, content={"error": reserved[1], "detail": reserved[1]})
 
     session_hint = encode_signed_session_hint(session, config.signing_secret)
     signed_qs = urlencode(
@@ -1721,6 +2038,7 @@ async def create_vobiz_outbound_call(request: Request):
     except VobizAPIError as exc:
         err_msg = str(exc)
         store.mark_ended(session.session_id, error=err_msg, failed=True)
+        await _phone_registry_call("finish", session.session_id)
         return JSONResponse(
             status_code=502,
             content={"error": err_msg, "detail": err_msg, "session_id": session.session_id},
@@ -1728,6 +2046,7 @@ async def create_vobiz_outbound_call(request: Request):
     except Exception as exc:
         err_msg = f"Unable to reach Vobiz API: {type(exc).__name__}"
         store.mark_ended(session.session_id, error=err_msg, failed=True)
+        await _phone_registry_call("finish", session.session_id)
         return JSONResponse(
             status_code=502,
             content={"error": err_msg, "detail": err_msg, "session_id": session.session_id},
@@ -1747,9 +2066,17 @@ async def get_vobiz_call_state(session_id: str, request: Request):
     if pin_err is not None:
         return pin_err
 
-    session = get_call_store().get(session_id)
+    store = get_call_store()
+    session = store.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Vobiz call session not found")
+    if not session.ws_connected and session.status not in ("ended", "failed"):
+        # The carrier may have connected this call's audio to another instance.
+        shared_state = await _phone_registry_call("state", session_id, timeout_secs=1.5)
+        if shared_state == "ended":
+            store.mark_ended(session_id)
+        elif shared_state == "connected":
+            store.mark_connected(session_id)
     return session.to_public_dict()
 
 
@@ -1776,6 +2103,7 @@ async def hangup_vobiz_call_session(session_id: str, request: Request):
             _safe_print(f"[vobiz] Best-effort hangup error for {session_id}: {exc}")
 
     updated = store.mark_ended(session_id)
+    await _phone_registry_call("finish", session_id)
     return (updated or session).to_public_dict()
 
 
@@ -1882,6 +2210,7 @@ async def vobiz_hangup_webhook(request: Request):
             )
             if not valid and (config.webhook_token or config.is_public_base_url):
                 raise HTTPException(status_code=403, detail="Invalid or missing telephony token")
+        await _phone_registry_call("finish", session_id)
         return {"status": "ended", "session_id": session_id}
 
     if call_uuid:
@@ -1895,6 +2224,7 @@ async def vobiz_hangup_webhook(request: Request):
             if not valid:
                 raise HTTPException(status_code=403, detail="Invalid or missing telephony token")
             store.mark_ended(existing.session_id)
+            await _phone_registry_call("finish", existing.session_id)
             return {"status": "ended", "session_id": existing.session_id}
 
     return {"status": "ended", "session_id": None}
@@ -1939,24 +2269,33 @@ async def vobiz_websocket_endpoint(
     await websocket.accept()
     config = VobizConfig.from_env()
     store = get_call_store()
+    conn_owner = os.urandom(12).hex()
 
     session = store.authorize_ws(
         session_id,
         token,
         hint=hint,
         signing_secret=config.signing_secret,
+        ws_owner=conn_owner,
     )
     if session is None:
         await websocket.close(code=1008, reason="Invalid or expired telephony session")
         return
 
+    from phone_registry import get_phone_registry
+
+    registry_enabled = get_phone_registry().enabled
     opened_capacity = False
+    owns_local_session = False
+    should_finish_shared = False
+    release_remote_status: Optional[str] = None
     try:
         try:
             session_access.open_anonymous_connection(session.session_id)
             opened_capacity = True
         except RuntimeError:
-            store.mark_ended(session.session_id, error="Session capacity reached", failed=True)
+            if not registry_enabled and not session.hydrated_from_hint:
+                store.mark_ended(session.session_id, error="Session capacity reached", failed=True)
             await websocket.close(code=1013, reason="Session capacity reached")
             return
 
@@ -1976,17 +2315,83 @@ async def vobiz_websocket_endpoint(
                     websocket, timeout_secs=config.start_event_timeout_secs
                 )
             except asyncio.TimeoutError:
-                store.mark_ended(
-                    session.session_id,
-                    error="Timed out waiting for Vobiz start event",
-                    failed=True,
+                remote_state = (
+                    await _phone_registry_call("state", session.session_id, timeout_secs=1.0)
+                    if registry_enabled
+                    else None
                 )
+                if remote_state == "connected" or session.hydrated_from_hint:
+                    release_remote_status = remote_state
+                else:
+                    store.mark_ended(
+                        session.session_id,
+                        error="Timed out waiting for Vobiz start event",
+                        failed=True,
+                    )
                 await websocket.close(code=1008, reason="Timed out waiting for start event")
                 return
 
             if start_event is None:
-                store.mark_ended(session.session_id)
+                remote_state = (
+                    await _phone_registry_call("state", session.session_id, timeout_secs=1.0)
+                    if registry_enabled
+                    else None
+                )
+                if remote_state == "connected" or session.hydrated_from_hint:
+                    release_remote_status = remote_state
+                else:
+                    store.mark_ended(session.session_id)
                 return
+
+            # Atomically claim active ownership AFTER the carrier start event arrives so
+            # hangups during ringing, duplicate carrier WebSockets, expired outbound leases,
+            # and slow/failed shared ownership decisions cannot launch a second audio pipeline.
+            if registry_enabled:
+                hold_secs = config.max_call_secs + 30.0
+                is_inbound = session.direction == "inbound"
+                claim_status = await _claim_shared_call_ownership(
+                    session.session_id,
+                    owner=conn_owner,
+                    hold_secs=hold_secs,
+                    allow_unreserved=is_inbound,
+                    max_concurrent=config.max_concurrent_calls if is_inbound else None,
+                    timeout_secs=3.0,
+                )
+                if claim_status == "ended":
+                    if not session.hydrated_from_hint:
+                        store.mark_ended(session.session_id)
+                    await websocket.close(code=1008, reason="Call already ended")
+                    return
+                if claim_status == "already_connected":
+                    release_remote_status = "connected"
+                    await websocket.close(code=1008, reason="Call already active")
+                    return
+                if claim_status == "unknown":
+                    if not session.hydrated_from_hint:
+                        store.mark_ended(
+                            session.session_id,
+                            error="Call reservation expired",
+                            failed=True,
+                        )
+                    await websocket.close(code=1008, reason="Call reservation expired")
+                    return
+                if claim_status == "capacity_reached":
+                    if not session.hydrated_from_hint:
+                        store.mark_ended(
+                            session.session_id,
+                            error="Concurrent call limit reached",
+                            failed=True,
+                        )
+                    await websocket.close(code=1013, reason="Concurrent call limit reached")
+                    return
+                if claim_status != "connected":
+                    # Ownership could not be verified due to a store failure/timeout.
+                    # Reject ONLY this uncertain socket without sending a carrier hangup or
+                    # marking the origin record failed, because another instance may own it.
+                    await websocket.close(code=1011, reason="Unable to verify call ownership")
+                    return
+                should_finish_shared = True
+            owns_local_session = True
 
             from vobiz_telephony import VobizFrameSerializer
 
@@ -2031,8 +2436,9 @@ async def vobiz_websocket_endpoint(
                     pass
 
         if session.engine == "live":
-            await pipeline_runner(
+            call = pipeline_runner(
                 websocket,
+                live_expressive=session.expressive,
                 model=session.model or config.default_model,
                 voice=session.voice or config.default_voice,
                 language=session.language,
@@ -2050,12 +2456,13 @@ async def vobiz_websocket_endpoint(
                 telephony_mode=True,
             )
         else:
-            await pipeline_runner(
+            call = pipeline_runner(
                 websocket,
                 stt_model=session.stt_model or "gemini-transcribe-live-1-aistudio",
                 tts_model=session.tts_model or "gemini-3.8-flash-lite-tts",
                 tts_voice=session.voice or "Gemini-Clone-Female",
                 tts_pace=1.0,
+                tts_expressive=session.expressive,
                 llm_model=session.model or "gemini-3.5-flash-lite",
                 stt_language=session.language or "hi-IN",
                 system_instruction=system_instruction,
@@ -2069,19 +2476,45 @@ async def vobiz_websocket_endpoint(
                 transport_serializer=serializer,
                 telephony_mode=True,
             )
+
+        async def hang_up() -> None:
+            if vobiz_client is not None and effective_call_id:
+                await vobiz_client.hangup_call(effective_call_id)
+
+        async def force_close_ws() -> None:
+            await websocket.close(code=1000, reason="Call time limit reached")
+
+        if await _run_with_call_limit(
+            call,
+            limit_secs=config.max_call_secs,
+            hang_up=hang_up,
+            on_force_close=force_close_ws,
+        ):
+            _safe_print(f"[vobiz] Call {session.session_id} reached its {config.max_call_secs:.0f}s limit")
     except Exception as exc:
         diagnostic_buffer.append_raw_log_entry(
             f"Vobiz telephony session failed: {type(exc).__name__}: {exc}", "ERROR"
         )
         _safe_print(f"[vobiz] Session {session.session_id} failed: {exc}")
-        store.mark_ended(session.session_id, error=str(exc), failed=True)
+        if owns_local_session:
+            store.mark_ended(session.session_id, error=str(exc), failed=True)
     finally:
-        store.mark_ended(session.session_id)
+        if owns_local_session:
+            store.mark_ended(session.session_id)
+        else:
+            store.release_ws(
+                session.session_id,
+                remote_status=release_remote_status,
+                discard_if_hydrated=True,
+                ws_owner=conn_owner,
+            )
         if opened_capacity:
             try:
                 session_access.release_local_connection(session.session_id)
             except Exception as close_err:
                 _safe_print(f"[vobiz] Error releasing telephony capacity: {close_err}")
+        if should_finish_shared:
+            await _phone_registry_call("finish", session.session_id, owner=conn_owner)
 
 async def diagnostic_session(request: Request, session_id: str = Query(min_length=1, max_length=128)):
     from shared_session_store import SharedStoreError
@@ -2173,7 +2606,7 @@ possible_dist_dirs = [
 client_dist_dir = next((d for d in possible_dist_dirs if os.path.isdir(os.path.join(d, "assets"))), None)
 
 if client_dist_dir:
-    app.mount("/assets", StaticFiles(directory=os.path.join(client_dist_dir, "assets")), name="assets")
+    app.mount("/assets", PrecompressedStaticFiles(directory=os.path.join(client_dist_dir, "assets")), name="assets")
     
     personas_dir = os.path.join(client_dist_dir, "personas")
     if os.path.exists(personas_dir):
@@ -2203,10 +2636,28 @@ if client_dist_dir:
 
 async def main():
     port = int(os.environ.get("PORT", 7860))
-    config = uvicorn.Config(app, host="0.0.0.0", port=port)
+    # PCM barely compresses (87% of its size remains), yet deflating every frame took
+    # two thirds of WebSocket CPU time, so per-message compression is off.
+    config = uvicorn.Config(app, host="0.0.0.0", port=port, ws_per_message_deflate=False)
     server = uvicorn.Server(config)
     await server.serve()
 
 
+def run() -> None:
+    """Start the server on uvloop when available.
+
+    ``asyncio.run(main())`` silently ignores uvicorn's own uvloop selection.
+    """
+    from log_privacy import configure_process_logging
+
+    configure_process_logging()
+    try:
+        import uvloop
+    except ImportError:
+        asyncio.run(main())
+    else:
+        uvloop.run(main())
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    run()

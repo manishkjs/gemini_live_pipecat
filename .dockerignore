@@ -44,6 +44,11 @@ __pycache__
 logs
 **/*.log
 
+# Local runtime state (never bake into Docker image)
+server/data/
+server/rag_last_result.txt
+server/user_memories*.json
+
 # Ignore git
 .git
 .gitignore

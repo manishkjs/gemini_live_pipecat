@@ -2733,6 +2733,11 @@
   accent-color: var(--accent);
 }
 
+.cfg-range:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .cfg-rate-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

@@ -262,6 +262,46 @@ class TestNoPerPartStyleOn38(unittest.TestCase):
             os.environ.pop("GEMINI_38_TTS_STYLE", None)
             self.assertFalse(make_service(voice_id="Puck", model="gemini-3.8-flash-tts")._use_speech_style)
 
+    def test_tts_expressive_arg_overrides_env_and_prompt(self):
+        from agent import compose_cascade_system_prompt
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_38_TTS_STYLE", None)
+            os.environ.pop("GEMINI_38_VOCAL_TAGS", None)
+            svc_on = make_service(
+                voice_id="en-in-csagent-4",
+                model="gemini-3.8-flash-lite-tts",
+                language_code="hi-IN",
+                tts_expressive=True,
+            )
+            self.assertTrue(svc_on._use_speech_style)
+            self.assertTrue(svc_on._use_vocal_tags)
+            cap = self._captured_contents(svc_on, "[[warm, natural pace]] Namaste! <laugh>")
+            self.assertEqual(cap["contents"][0].parts[0].speech_metadata.style, "warm, natural pace")
+            self.assertIn("<laugh>", cap["contents"][0].parts[0].text)
+            prompt_on = compose_cascade_system_prompt(
+                "You are helpful.",
+                clean_tts_model="gemini-3.8-flash-lite-tts",
+                tts_expressive=True,
+            )
+            self.assertIn(tts_script.GEMINI_38_EXPRESSIVE_SPEECH_PROMPT, prompt_on)
+
+        with patch.dict(os.environ, {"GEMINI_38_TTS_STYLE": "1", "GEMINI_38_VOCAL_TAGS": "1"}):
+            svc_off = make_service(
+                voice_id="en-in-csagent-4",
+                model="gemini-3.8-flash-lite-tts",
+                language_code="hi-IN",
+                tts_expressive=False,
+            )
+            self.assertFalse(svc_off._use_speech_style)
+            self.assertFalse(svc_off._use_vocal_tags)
+            prompt_off = compose_cascade_system_prompt(
+                "You are helpful.",
+                clean_tts_model="gemini-3.8-flash-lite-tts",
+                tts_expressive=False,
+            )
+            self.assertIn(tts_script.GEMINI_38_SPEECH_PROMPT, prompt_off)
+
     def test_38_clone_sends_constant_natural_baseline_on_flash_and_lite(self):
         from agent import DEFAULT_CLONE_TTS_BASELINE_STYLE
 

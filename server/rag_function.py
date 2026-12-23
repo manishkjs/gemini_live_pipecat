@@ -140,7 +140,7 @@ async def search_knowledge_base_handler(params: FunctionCallParams):
         await params.result_callback({"content": "Knowledge base service unavailable."})
         return
 
-    logger.info(f"[RAG] Query: {query}, Records: {total_records}, Location: {location}")
+    logger.bind(private=True).info("[RAG] Query: {}, Records: {}, Location: {}", query, total_records, location)
 
     try:
         # Query RAG corpus

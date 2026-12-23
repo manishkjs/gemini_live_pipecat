@@ -100,7 +100,7 @@ class AudioAccumulator(FrameProcessor):
 
             if transcription.strip():
                 clean_tx = transcription.strip()
-                logger.info(f"Parallel STT result: {clean_tx}")
+                logger.info(f"Parallel STT result: {len(clean_tx)} characters")
                 # Keep context.messages strictly append-only (never overwrite target_msg["content"]):
                 # mutating prior audio turns into text invalidates Gemini implicit prefix caching on
                 # subsequent turns. Only update the UI transcript bubble.

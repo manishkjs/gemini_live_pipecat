@@ -22,12 +22,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_DB_ID = "v2v-demo-visits"
 FIRESTORE_INLINE_MAX_CHARS = 32_768
 FIRESTORE_CHUNK_CHARS = 500_000
 FIRESTORE_MAX_BATCH_WRITES = 8
+FIRESTORE_UPDATE_ATTEMPTS = 6
 HANDOFF_FIELDS = ("instructions", "tools", "avatar_custom_image", "custom_voice_audio")
 MEDIA_FIELDS = ("avatar_custom_image", "custom_voice_audio")
 
@@ -98,6 +99,14 @@ class SQLiteSharedStore:
                     profile_id TEXT PRIMARY KEY,
                     secret_key TEXT NOT NULL,
                     expires_wall REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS shared_documents (
+                    name TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL
                 )
                 """
             )
@@ -381,6 +390,80 @@ class SQLiteSharedStore:
         with self._lock, contextlib.closing(self._connect()) as conn:
             conn.execute("DELETE FROM live_interactions WHERE interaction_id = ?", (interaction_id,))
 
+    def claim_session_with_record(
+        self, session_id: str, join: str, now_wall: Optional[float] = None
+    ) -> tuple[Optional[Dict[str, Optional[str]]], Optional[Dict[str, Any]]]:
+        """Atomically consume the single-use join token and return ``(handoff, session_record)``."""
+        now = time.time() if now_wall is None else now_wall
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if row is None or row["expires_wall"] <= now:
+                    if row is not None:
+                        conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+                    conn.execute("COMMIT")
+                    return None, None
+                stored = row["join_token"]
+                if (
+                    not isinstance(stored, str)
+                    or not secrets.compare_digest(stored, join)
+                    or row["join_expires_wall"] <= now
+                ):
+                    conn.execute("COMMIT")
+                    return None, None
+                data = dict(row)
+                result = {field: data.get(field) for field in HANDOFF_FIELDS}
+                nulls = ", ".join(f"{field} = NULL" for field in HANDOFF_FIELDS)
+                conn.execute(
+                    f"UPDATE sessions SET join_token = NULL, {nulls} WHERE session_id = ?",
+                    (session_id,),
+                )
+                conn.execute("COMMIT")
+                data["join_token"] = None
+                for field in HANDOFF_FIELDS:
+                    data[field] = None
+                return result, data
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim_session(
+        self, session_id: str, join: str, now_wall: Optional[float] = None
+    ) -> Optional[Dict[str, Optional[str]]]:
+        """Consume the single-use join token and return its handoff, or ``None`` if invalid."""
+        handoff, _ = self.claim_session_with_record(session_id, join, now_wall=now_wall)
+        return handoff
+
+    def read_document(self, name: str) -> Dict[str, Any]:
+        """Return a small shared JSON document, or ``{}`` when it does not exist."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT payload_json FROM shared_documents WHERE name = ?", (name,)).fetchone()
+        return json.loads(row["payload_json"]) if row else {}
+
+    def update_document(
+        self, name: str, update: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]
+    ) -> None:
+        """Atomically apply ``update`` to a shared document; returning ``None`` leaves it unchanged."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT payload_json FROM shared_documents WHERE name = ?", (name,)
+                ).fetchone()
+                new = update(json.loads(row["payload_json"]) if row else {})
+                if new is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO shared_documents (name, payload_json) VALUES (?, ?)",
+                        (name, json.dumps(new)),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
 
 class FirestoreSharedStore:
     """Cloud Run shared store backed by Firestore REST API with batched 500 KB blob chunking."""
@@ -444,7 +527,7 @@ class FirestoreSharedStore:
             headers["Content-Type"] = "application/json"
         try:
             resp = iap_auth.get_shared_http_client().request(
-                method, url, content=data, headers=headers, timeout=5.0
+                method, url, content=data, headers=headers, timeout=2.5 if method == "GET" else 5.0
             )
         except Exception as exc:
             raise SharedStoreError(f"Firestore request failed ({method}): {exc}") from exc
@@ -483,7 +566,11 @@ class FirestoreSharedStore:
     def _get_doc(self, doc_path: str) -> Optional[Dict[str, Any]]:
         url = f"https://firestore.googleapis.com/v1/{doc_path}"
         try:
-            res = self._request("GET", url)
+            try:
+                res = self._request("GET", url)
+            except SharedStoreError:
+                # One slow read used to end the call before it started; reads are safe to repeat.
+                res = self._request("GET", url)
             if res is None:
                 raise SharedStoreError("Firestore GET returned None")
             return res
@@ -872,6 +959,82 @@ class FirestoreSharedStore:
             self._commit_batched(blob_deletes, best_effort=True)
         return assembled
 
+    def _collect_handoff(
+        self, session_id: str, data: Dict[str, Any], now: float
+    ) -> tuple[Dict[str, Optional[str]], Dict[str, Any], List[Dict[str, Any]]]:
+        """Return (handoff values, fields to clear, blob deletes) for a session document."""
+        join_alive = (data.get("join_expires_wall") or 0) > now
+        result: Dict[str, Optional[str]] = {f: None for f in HANDOFF_FIELDS}
+        clear_fields: Dict[str, Any] = {}
+        blob_deletes: List[Dict[str, Any]] = []
+        for field in HANDOFF_FIELDS:
+            chunk_count = int(data.get(f"{field}_chunks") or 0)
+            inline_val = data.get(field)
+            if inline_val is None and chunk_count <= 0:
+                continue
+            clear_fields[field] = None
+            clear_fields[f"{field}_chunks"] = 0
+            gen = str(data.get(self._field_gen_key(field)) or "")
+            for idx in range(chunk_count):
+                blob_deletes.append({"delete": self._blob_doc(session_id, field, idx, gen=gen)})
+            if field in MEDIA_FIELDS and not join_alive:
+                continue
+            result[field] = (
+                self._fetch_chunks(session_id, field, chunk_count, gen) if chunk_count > 0 else inline_val
+            )
+        return result, clear_fields, blob_deletes
+
+    def _clear_fields(self, doc_path: str, doc: Dict[str, Any], fields: Dict[str, Any]) -> bool:
+        """Null out ``fields`` only if the document is unchanged since it was read."""
+        return self._commit(
+            [
+                {
+                    "update": {"name": doc_path, "fields": self._encode_fields(fields)},
+                    "updateMask": {"fieldPaths": list(fields)},
+                    "currentDocument": {"updateTime": doc["updateTime"]},
+                }
+            ]
+        )
+
+    def claim_session_with_record(
+        self, session_id: str, join: str, now_wall: Optional[float] = None
+    ) -> tuple[Optional[Dict[str, Optional[str]]], Optional[Dict[str, Any]]]:
+        """Consume the join token, take the handoff, and return the session record in 1 GET + 1 write."""
+        now = time.time() if now_wall is None else now_wall
+        doc_path = self._session_doc(session_id)
+        doc = self._get_doc(doc_path)
+        if doc is None:
+            return None, None
+        data = self._decode_fields(doc)
+        stored = data.get("join_token")
+        if (
+            not isinstance(stored, str)
+            or not secrets.compare_digest(stored, join)
+            or (data.get("join_expires_wall") or 0) <= now
+            or (data.get("expires_wall") or 0) <= now
+        ):
+            return None, None
+        result, clear_fields, blob_deletes = self._collect_handoff(session_id, data, now)
+        if not self._clear_fields(doc_path, doc, {"join_token": None, **clear_fields}):
+            return None, None  # Another instance consumed the token first.
+        if blob_deletes:
+            self._commit_batched(blob_deletes, best_effort=True)
+        record = {**data, "join_token": None}
+        for field in HANDOFF_FIELDS:
+            record[field] = None
+        return result, record
+
+    def claim_session(
+        self, session_id: str, join: str, now_wall: Optional[float] = None
+    ) -> Optional[Dict[str, Optional[str]]]:
+        """Consume the join token and take the handoff in one read and one write.
+
+        Doing this as ``consume_join`` then ``take_handoff`` costs four sequential
+        Firestore round trips while the caller waits for the call to open.
+        """
+        handoff, _ = self.claim_session_with_record(session_id, join, now_wall=now_wall)
+        return handoff
+
     def take_handoff(self, session_id: str, now_wall: Optional[float] = None) -> Dict[str, Optional[str]]:
         now = time.time() if now_wall is None else now_wall
         empty: Dict[str, Optional[str]] = {f: None for f in HANDOFF_FIELDS}
@@ -883,51 +1046,45 @@ class FirestoreSharedStore:
         if (data.get("expires_wall") or 0) <= now:
             self.delete_session(session_id)
             return empty
-        join_alive = (data.get("join_expires_wall") or 0) > now
-        result: Dict[str, Optional[str]] = {f: None for f in HANDOFF_FIELDS}
-        mask: List[str] = []
-        clear_fields: Dict[str, Any] = {}
-        blob_deletes: List[Dict[str, Any]] = []
-        has_any_stored = False
-
-        for field in HANDOFF_FIELDS:
-            chunk_count = int(data.get(f"{field}_chunks") or 0)
-            inline_val = data.get(field)
-            if inline_val is None and chunk_count <= 0:
-                continue
-            has_any_stored = True
-            clear_fields[field] = None
-            clear_fields[f"{field}_chunks"] = 0
-            mask.extend([field, f"{field}_chunks"])
-            is_media = field in MEDIA_FIELDS
-            gen = str(data.get(self._field_gen_key(field)) or "")
-            for idx in range(chunk_count):
-                blob_deletes.append({"delete": self._blob_doc(session_id, field, idx, gen=gen)})
-            if chunk_count > 0:
-                if not is_media or join_alive:
-                    assembled = self._fetch_chunks(session_id, field, chunk_count, gen)
-                    if assembled is not None:
-                        result[field] = assembled
-            elif not is_media or join_alive:
-                result[field] = inline_val
-
-        if not has_any_stored:
+        result, clear_fields, blob_deletes = self._collect_handoff(session_id, data, now)
+        if not clear_fields or not self._clear_fields(doc_path, doc, clear_fields):
             return empty
-
-        if not self._commit(
-            [
-                {
-                    "update": {"name": doc_path, "fields": self._encode_fields(clear_fields)},
-                    "updateMask": {"fieldPaths": mask},
-                    "currentDocument": {"updateTime": doc["updateTime"]},
-                }
-            ]
-        ):
-            return empty
-
         if blob_deletes:
             self._commit_batched(blob_deletes, best_effort=True)
         return result
+
+    def _shared_doc(self, name: str) -> str:
+        return f"{self._db_path}/documents/studio_shared/{_doc_key(name)}"
+
+    def read_document(self, name: str) -> Dict[str, Any]:
+        """Return a small shared JSON document, or ``{}`` when it does not exist."""
+        doc = self._get_doc(self._shared_doc(name))
+        raw = self._decode_fields(doc).get("payload_json") if doc else None
+        return json.loads(raw) if isinstance(raw, str) else {}
+
+    def update_document(
+        self, name: str, update: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]
+    ) -> None:
+        """Atomically apply ``update`` to a shared document; returning ``None`` leaves it unchanged.
+
+        ``update`` can run more than once when instances race for the same document.
+        """
+        doc_path = self._shared_doc(name)
+        for attempt in range(FIRESTORE_UPDATE_ATTEMPTS):
+            if attempt:
+                time.sleep(0.02 * (2**attempt) * (1 + secrets.randbelow(100) / 100))
+            doc = self._get_doc(doc_path)
+            raw = self._decode_fields(doc).get("payload_json") if doc else None
+            new = update(json.loads(raw) if isinstance(raw, str) else {})
+            if new is None:
+                return
+            write = {
+                "update": {"name": doc_path, "fields": self._encode_fields({"payload_json": json.dumps(new)})},
+                "currentDocument": {"updateTime": doc["updateTime"]} if doc else {"exists": False},
+            }
+            if self._commit([write]):
+                return
+        raise SharedStoreError(f"Shared document {name!r} stayed contended")
 
     def clear_handoff_payloads(self, session_id: str) -> None:
         doc_path = self._session_doc(session_id)

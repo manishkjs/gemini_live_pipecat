@@ -34,6 +34,7 @@ export interface VobizCallRequest {
   readonly voice: string;
   readonly stt_model?: string;
   readonly tts_model?: string;
+  readonly expressive?: boolean;
   readonly ambient_sound?: string;
   readonly ambient_volume?: number;
   readonly ambient_typing_on_tools?: boolean;
