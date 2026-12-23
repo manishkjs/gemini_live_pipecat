@@ -1602,18 +1602,41 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                 for item in pending
                 if item[0] != tool_call_id or item is active_item
             ]
+        else:
+            # Coalesce repeated non-final progress updates for the same call ID
+            # so noisy progress streams never crowd out terminal responses.
+            pending[:] = [
+                item
+                for item in pending
+                if item[0] != tool_call_id or item[3] or item is active_item
+            ]
         if len(pending) >= MAX_PENDING_TOOL_RESULTS:
-            drop_idx = (
-                1
-                if (active_item is not None and pending and pending[0] is active_item and len(pending) > 1)
-                else 0
+            # Shed oldest non-final progress entry before ever shedding a final.
+            non_final_idx = next(
+                (
+                    idx
+                    for idx, item in enumerate(pending)
+                    if not item[3] and item is not active_item
+                ),
+                None,
             )
+            if non_final_idx is not None:
+                drop_idx = non_final_idx
+            else:
+                drop_idx = (
+                    1
+                    if (active_item is not None and pending and pending[0] is active_item and len(pending) > 1)
+                    else 0
+                )
             dropped = pending.pop(drop_idx)
+            if dropped[3]:
+                self._release_in_flight_tool_call(dropped[0], retire_epoch=True)
             logger.warning(
-                "[LiveToolQueue] Pending tool result queue full ({}); dropped oldest result '{}' (id={}).",
+                "[LiveToolQueue] Pending tool result queue full ({}); dropped oldest result '{}' (id={}, final={}).",
                 MAX_PENDING_TOOL_RESULTS,
                 dropped[1],
                 dropped[0],
+                dropped[3],
             )
         pending.append((tool_call_id, tool_name, dict(tool_result_message), is_final, spoken))
 
@@ -1627,20 +1650,33 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             in_flight = getattr(self, "_in_flight_tool_calls", None)
             if isinstance(in_flight, dict):
                 in_flight.clear()
+            if (
+                getattr(self, "_session", None) is session
+                and not getattr(self, "_disconnecting", False)
+                and not getattr(self, "_is_reconnecting_session", False)
+            ):
+                self._awaiting_session_ready = False
             return
         if not isinstance(pending, list) or not pending:
+            if (
+                getattr(self, "_session", None) is session
+                and not getattr(self, "_disconnecting", False)
+                and not getattr(self, "_is_reconnecting_session", False)
+            ):
+                self._awaiting_session_ready = False
             return
         self._draining_tool_results = True
+        self._draining_tool_session = session
         try:
-            for _ in range(MAX_PENDING_TOOL_RESULTS * 2):
+            async def _send_head() -> bool:
                 if (
                     not pending
                     or getattr(self, "_disconnecting", False)
                     or getattr(self, "_session", None) is not session
                 ):
-                    break
-                # Peek head without removing until send succeeds so cancellation
-                # mid-write preserves untouched queued entries for the next resume.
+                    return False
+                # Peek-then-pop gives at-least-once delivery across mid-write
+                # cancellation so untouched queued entries are never lost.
                 item = pending[0]
                 cid, name, payload, is_final, spoken = item
                 self._active_tool_drain_item = item
@@ -1662,19 +1698,53 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                     and not getattr(self, "_disconnecting", False)
                 ):
                     pending.pop(0)
+                return True
+
+            for _ in range(MAX_PENDING_TOOL_RESULTS * 2):
+                if not await _send_head():
+                    break
+
+            # If the write cap was reached under heavy progress traffic, shed
+            # non-final progress updates and finish draining queued terminal
+            # (is_final=True) responses so no completed tool is silently dropped.
             if (
                 pending
                 and getattr(self, "_session", None) is session
                 and not getattr(self, "_disconnecting", False)
             ):
-                logger.warning(
-                    "[LiveToolQueue] Drain cap reached with {} overflow tool result(s) "
-                    "still pending; clearing overflow so live tool writes resume.",
-                    len(pending),
-                )
-                pending.clear()
+                finals_only = [item for item in pending if item[3]]
+                dropped_progress = len(pending) - len(finals_only)
+                if dropped_progress:
+                    logger.warning(
+                        "[LiveToolQueue] Drain cap reached; shed {} queued progress "
+                        "update(s) to finish delivering {} terminal response(s).",
+                        dropped_progress,
+                        len(finals_only),
+                    )
+                pending[:] = finals_only
+                for _ in range(MAX_PENDING_TOOL_RESULTS):
+                    # Shed any new progress entries arriving during terminal flush.
+                    pending[:] = [item for item in pending if item[3]]
+                    if not await _send_head():
+                        break
+                if (
+                    pending
+                    and getattr(self, "_session", None) is session
+                    and not getattr(self, "_disconnecting", False)
+                ):
+                    logger.warning(
+                        "[LiveToolQueue] Terminal drain cap reached with {} overflow "
+                        "result(s); releasing and clearing overflow.",
+                        len(pending),
+                    )
+                    for overflow in pending:
+                        if overflow[3]:
+                            self._release_in_flight_tool_call(overflow[0], retire_epoch=True)
+                    pending.clear()
         finally:
-            self._draining_tool_results = False
+            if getattr(self, "_draining_tool_session", None) is session:
+                self._draining_tool_results = False
+                self._draining_tool_session = None
             self._active_tool_drain_item = None
             # Atomically flip _awaiting_session_ready=False as soon as the tool
             # drain completes on the active session (zero await gap where a new
@@ -2110,16 +2180,20 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
         return payload
 
-    async def _tool_result(
+    def _intercept_tool_result(
         self,
         tool_call_id: str,
         tool_name: str,
-        tool_result_message: dict,
+        tool_result_message: Any,
         *,
-        is_final: bool = True,
-        spoken: bool = True,
-        _from_drain: bool = False,
-    ):
+        is_final: bool,
+        spoken: bool,
+        from_drain: bool,
+    ) -> bool:
+        """Drop stale-epoch results or queue results while reconnecting/draining.
+
+        Returns True when the caller must stop (result was dropped or queued).
+        """
         if self._is_stale_tool_call_epoch(tool_call_id):
             logger.debug(
                 "[LiveToolEpoch] Dropping stale pre-reset tool result '{}' (id={}).",
@@ -2128,8 +2202,8 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
             )
             if is_final:
                 self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
-            return
-        if self._should_queue_tool_result(from_drain=_from_drain):
+            return True
+        if self._should_queue_tool_result(from_drain=from_drain):
             if (
                 getattr(self, "_is_reconnecting_session", False)
                 or getattr(self, "_awaiting_session_ready", False)
@@ -2143,9 +2217,30 @@ class GeminiSessionLoggerMixin(TurnOriginMixin):
                         is_final=is_final,
                         spoken=spoken,
                     )
-                return
+                return True
             if is_final:
                 self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
+            return True
+        return False
+
+    async def _tool_result(
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        tool_result_message: dict,
+        *,
+        is_final: bool = True,
+        spoken: bool = True,
+        _from_drain: bool = False,
+    ):
+        if self._intercept_tool_result(
+            tool_call_id,
+            tool_name,
+            tool_result_message,
+            is_final=is_final,
+            spoken=spoken,
+            from_drain=_from_drain,
+        ):
             return
         payload = self._prepare_tool_result_payload(
             tool_call_id,
@@ -2796,32 +2891,14 @@ class CustomGeminiLiveLLMService(GeminiSessionLoggerMixin, GeminiLiveLLMService)
                 spoken=spoken,
                 _from_drain=_from_drain,
             )
-        if self._is_stale_tool_call_epoch(tool_call_id):
-            logger.debug(
-                "[LiveToolEpoch] Dropping stale pre-reset tool result '{}' (id={}).",
-                tool_name,
-                tool_call_id,
-            )
-            if is_final:
-                self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
-            return
-        if self._should_queue_tool_result(from_drain=_from_drain):
-            if (
-                getattr(self, "_is_reconnecting_session", False)
-                or getattr(self, "_awaiting_session_ready", False)
-                or getattr(self, "_draining_tool_results", False)
-            ):
-                if isinstance(tool_result_message, dict):
-                    self._queue_pending_tool_result(
-                        tool_call_id,
-                        tool_name,
-                        tool_result_message,
-                        is_final=is_final,
-                        spoken=spoken,
-                    )
-                return
-            if is_final:
-                self._release_in_flight_tool_call(tool_call_id, retire_epoch=True)
+        if self._intercept_tool_result(
+            tool_call_id,
+            tool_name,
+            tool_result_message,
+            is_final=is_final,
+            spoken=spoken,
+            from_drain=_from_drain,
+        ):
             return
         prepared_payload = self._prepare_tool_result_payload(
             tool_call_id,

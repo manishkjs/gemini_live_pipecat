@@ -1341,6 +1341,144 @@ class TestRealPipecatMROInvariants(unittest.IsolatedAsyncioTestCase):
       )
     self.assertEqual(released_2, ["tc-raise-cb"])
 
+  async def test_timeout_response_delivery_is_bounded_by_delivery_ceiling(self):
+    released = []
+
+    async def hung_tool(params: FunctionCallParams):
+      await asyncio.sleep(5.0)
+
+    async def hung_cb(result, *, properties=None):
+      await asyncio.sleep(10.0)
+
+    wrapped = live_call_guards.wrap_live_tool_handler(
+        hung_tool,
+        tool_name="hung_both",
+        timeout_secs=0.05,
+        on_call_finished=lambda cid: released.append(cid),
+    )
+    params = FunctionCallParams(
+        function_name="hung_both",
+        tool_call_id="tc-hung-cb",
+        arguments={},
+        llm=None,
+        pipeline_worker=None,
+        context=None,
+        result_callback=hung_cb,
+    )
+    # Patch asyncio.wait_for ceiling inside live_call_guards only via timeout check:
+    # delivery_ceiling is max(2.0, timeout_secs)=2.0s; verify it terminates cleanly
+    # within 2.5s and releases in-flight tracking instead of hanging forever.
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(wrapped(params), timeout=2.8)
+    elapsed = asyncio.get_running_loop().time() - started
+    self.assertGreaterEqual(elapsed, 1.9)
+    self.assertEqual(released, ["tc-hung-cb"])
+
+  async def test_tool_drain_sheds_progress_spam_and_delivers_terminal_finals(
+      self,
+  ):
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._is_reconnecting_session = True
+    svc._awaiting_session_ready = True
+    svc._session = None
+    svc._in_flight_tool_calls = {"old": "lookup", "extra": "status"}
+    svc._record_tool_call_epoch("old")
+    svc._record_tool_call_epoch("extra")
+    await svc._tool_result("old", "lookup", {"ok": True}, is_final=True)
+
+    sent_ids = []
+    writes = 0
+
+    async def spam_progress_on_send(function_responses):
+      nonlocal writes
+      writes += 1
+      sent_ids.append((function_responses.id, bool(function_responses.will_continue)))
+      if writes <= 70:
+        await svc._tool_result(
+            "noisy", "stream", {"step": writes}, is_final=False
+        )
+      if writes == 64:
+        await svc._tool_result("extra", "status", {"done": True}, is_final=True)
+
+    s_resumed = SimpleNamespace(
+        id="s-spam",
+        send_tool_response=mock.AsyncMock(side_effect=spam_progress_on_send),
+    )
+    svc._session_resumption_handle = "h-spam"
+    svc._attempted_resumption_handle = "h-spam"
+    svc._is_reconnecting_session = False
+    await svc._handle_session_ready(s_resumed)
+
+    self.assertIn(("old", False), sent_ids)
+    self.assertIn(("extra", False), sent_ids)
+    self.assertEqual(svc._pending_tool_results, [])
+    self.assertFalse(svc._awaiting_session_ready)
+
+  async def test_real_pipecat_handle_function_call_result_end_to_end_and_thinker_talker_epoch(
+      self,
+  ):
+    from pipecat.frames.frames import FunctionCallResultFrame
+
+    svc = self._make_real_live_service()
+    svc._has_connected_once = True
+    svc._vad_disabled = False
+    svc._awaiting_session_ready = True
+    svc._session = None
+    svc._ready_for_realtime_input = False
+    svc._tool_call_id_to_name = {"c1": "t1", "c2": "t2"}
+    svc._in_flight_tool_calls = {"c1": "t1", "c2": "t2"}
+    svc._record_tool_call_epoch("c1")
+    svc._record_tool_call_epoch("c2")
+
+    await svc._send_user_audio(
+        InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1)
+    )
+    await svc._handle_function_call_result(
+        FunctionCallResultFrame(function_name="t1", tool_call_id="c1", arguments={}, result={"v": 1})
+    )
+
+    wire = []
+    fired_c2 = False
+
+    async def on_audio(**kwargs):
+      nonlocal fired_c2
+      if kwargs.get("audio") is not None:
+        wire.append(("audio", len(kwargs["audio"].data)))
+        if not fired_c2:
+          fired_c2 = True
+          await svc._handle_function_call_result(
+              FunctionCallResultFrame(function_name="t2", tool_call_id="c2", arguments={}, result={"v": 2})
+          )
+
+    async def on_tool(function_responses):
+      wire.append(("tool", function_responses.id))
+
+    s2 = SimpleNamespace(
+        id="s2-e2e",
+        send_realtime_input=mock.AsyncMock(side_effect=on_audio),
+        send_tool_response=mock.AsyncMock(side_effect=on_tool),
+    )
+    svc._session_resumption_handle = "h-e2e"
+    svc._attempted_resumption_handle = "h-e2e"
+    await svc._handle_session_ready(s2)
+
+    self.assertEqual(wire, [("audio", 320), ("tool", "c1"), ("tool", "c2")])
+    self.assertEqual(svc._pending_tool_results, [])
+    self.assertFalse(svc._awaiting_session_ready)
+    self.assertEqual(svc._in_flight_tool_calls, {})
+
+    # Thinker-Talker stale epoch drop verification.
+    svc._settings = SimpleNamespace(
+        model="models/gemini-4-live", thinking={"thinking_level": "medium"}
+    )
+    svc._record_tool_call_epoch("stale-tt")
+    svc._live_conversation_epoch = 2
+    svc._in_flight_tool_calls["stale-tt"] = "tt_tool"
+    await svc._tool_result("stale-tt", "tt_tool", {"ok": True})
+    self.assertEqual(len(wire), 3)
+    self.assertNotIn("stale-tt", svc._tool_call_epoch)
+
   async def test_disabled_timeout_still_cleans_in_flight_tool_on_exception(self):
     released = []
 

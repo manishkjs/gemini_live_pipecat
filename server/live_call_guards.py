@@ -581,8 +581,16 @@ def wrap_live_tool_handler(
               "Briefly let the caller know and continue without waiting for it."
           ),
       }
-      await _invoke_result_callback(orig_callback, timeout_payload)
-      final_delivered = True
+      try:
+        await _run_final_delivery(timeout_payload, None)
+      except TimeoutError:
+        logger.warning(
+            "Live tool '{}' (id={}) timeout FunctionResponse delivery exceeded "
+            "{:.1f}s ceiling; released in-flight tracking.",
+            resolved_name,
+            call_id,
+            delivery_ceiling,
+        )
       return None
     except asyncio.CancelledError:
       for pending_task in (task, delivery_task):
